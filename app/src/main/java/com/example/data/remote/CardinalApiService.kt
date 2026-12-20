@@ -130,7 +130,19 @@ interface CardinalApiService {
   @POST("chats/{id}/leave")
   suspend fun leaveChat(@Path("id") id: Long): Response<ApiEnvelope<GenericActionResponseDto>>
 
-  @GET("chats/{id}") suspend fun getChatDetail(@Path("id") id: Long): Response<ApiEnvelope<ChatWrapperDto>>
+  @GET("chats/{id}")
+  suspend fun getChatDetail(
+    @Path("id") id: Long,
+    @Query("members_limit") membersLimit: Int? = null,
+  ): Response<ApiEnvelope<ChatWrapperDto>>
+
+  @GET("chats/{id}/members")
+  suspend fun getChatMembers(
+    @Path("id") id: Long,
+    @Query("limit") limit: Int = 20,
+    @Query("offset") offset: Int = 0,
+    @Query("q") query: String? = null,
+  ): Response<ApiEnvelope<MembersPageResponseDto>>
 
   @PUT("chats/{id}")
   suspend fun updateChat(
@@ -268,7 +280,8 @@ interface CardinalApiService {
   suspend fun getChatMedia(
     @Path("id") id: Long,
     @Query("type") type: String = "all",
-    @Query("limit") limit: Int = 50,
+    @Query("limit") limit: Int = 20,
+    @Query("before_id") beforeId: Long? = null,
   ): Response<ApiEnvelope<MediaGalleryWrapperDto>>
 
   @POST("chats/{id}/clear-history")

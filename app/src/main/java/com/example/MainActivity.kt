@@ -51,6 +51,7 @@ import androidx.navigation.navArgument
 import com.example.data.model.PublicChatPreviewResponseDto
 import com.example.data.model.ResolveResponseDto
 import com.example.data.repository.CardinalRepository
+import com.example.sync.CardinalSyncEngine
 import com.example.sync.CardinalSyncService
 import com.example.ui.components.AvatarLightboxDialog
 import com.example.ui.components.CardinalAlertDialog
@@ -99,7 +100,6 @@ class MainActivity : ComponentActivity() {
       val downloadedHeavyAvatars by mainViewModel.downloadedHeavyAvatars.collectAsStateWithLifecycle()
       val backgroundSyncEnabled by mainViewModel.backgroundSyncEnabled.collectAsStateWithLifecycle()
       val token by repository.tokenFlow.collectAsStateWithLifecycle(initialValue = null)
-      val mainState by mainViewModel.uiState.collectAsStateWithLifecycle()
       val context = LocalContext.current
 
       val notifLauncher =
@@ -163,6 +163,7 @@ class MainActivity : ComponentActivity() {
           } else {
             CardinalMainNav(
               repo = repository,
+              syncEngine = syncEngine,
               mainViewModel = mainViewModel,
               deepLink = pendingDeepLink.value,
               onConsumeDeepLink = { pendingDeepLink.value = null },
@@ -216,30 +217,33 @@ class MainActivity : ComponentActivity() {
               )
             }
             inviteModal.preview != null -> {
-              val invitePreview = inviteModal.preview!!
-              InvitePreviewDialog(
-                preview = invitePreview,
-                onDismiss = { mainViewModel.dismissInviteModal() },
-                onJoin = {
-                  val code = invitePreview.inviteCode.orEmpty()
-                  if (code.isNotBlank()) {
-                    mainViewModel.joinFromInvitePreview(code) { chatId ->
-                      pendingDeepLink.value = "open_chat:$chatId"
+              val invitePreview = inviteModal.preview
+              if (invitePreview != null) {
+                InvitePreviewDialog(
+                  preview = invitePreview,
+                  onDismiss = { mainViewModel.dismissInviteModal() },
+                  onJoin = {
+                    val code = invitePreview.inviteCode.orEmpty()
+                    if (code.isNotBlank()) {
+                      mainViewModel.joinFromInvitePreview(code) { chatId ->
+                        pendingDeepLink.value = "open_chat:$chatId"
+                      }
+                    } else if (invitePreview.chat != null) {
+                      mainViewModel.dismissInviteModal()
+                      pendingDeepLink.value = "open_chat:${invitePreview.chat.id}"
                     }
-                  } else if (invitePreview.chat != null) {
+                  },
+                  onOpenExisting = { chatId ->
                     mainViewModel.dismissInviteModal()
-                    pendingDeepLink.value = "open_chat:${invitePreview.chat.id}"
-                  }
-                },
-                onOpenExisting = { chatId ->
-                  mainViewModel.dismissInviteModal()
-                  pendingDeepLink.value = "open_chat:$chatId"
-                },
-              )
+                    pendingDeepLink.value = "open_chat:$chatId"
+                  },
+                )
+              }
             }
             inviteModal.fallbackJoinCode != null -> {
-              val code = inviteModal.fallbackJoinCode!!
-              CardinalAlertDialog(
+              val code = inviteModal.fallbackJoinCode
+              if (code != null) {
+                CardinalAlertDialog(
                 onDismissRequest = { mainViewModel.dismissInviteModal() },
                 title = {
                   Row(
@@ -279,6 +283,7 @@ class MainActivity : ComponentActivity() {
                   }
                 },
               )
+              }
             }
             inviteModal.errorMessage != null -> {
               val retryCode = inviteModal.errorCode
@@ -334,8 +339,9 @@ class MainActivity : ComponentActivity() {
           }
 
           // Global @username Resolve Preview Dialog
-          val resolved = mainState.resolvedEntity
-          val jumpPostId = mainState.resolvedJumpPostId
+          val resolveModal by mainViewModel.resolveModalStateFlow.collectAsStateWithLifecycle()
+          val resolved = resolveModal.resolvedEntity
+          val jumpPostId = resolveModal.resolvedJumpPostId
           if (resolved != null) {
             ResolveResultDialog(
               resolved = resolved,
@@ -360,7 +366,7 @@ class MainActivity : ComponentActivity() {
           }
 
           // Global Invalid / Not Found @username Dialog
-          val resolveError = mainState.resolveErrorMessage
+          val resolveError = resolveModal.resolveErrorMessage
           if (!resolveError.isNullOrBlank()) {
             CardinalAlertDialog(
               onDismissRequest = { mainViewModel.dismissResolveError() },
@@ -434,6 +440,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun CardinalMainNav(
   repo: CardinalRepository,
+  syncEngine: CardinalSyncEngine,
   mainViewModel: MainViewModel,
   deepLink: String?,
   onConsumeDeepLink: () -> Unit,
@@ -608,6 +615,7 @@ private fun CardinalMainNav(
               isPreview = isPreview,
               initialJumpMessageId = jumpTo.takeIf { it > 0L },
               pendingPeerId = pendingPeerId,
+              syncEngine = syncEngine,
             ),
         )
       ChatDetailScreen(
@@ -715,9 +723,10 @@ private fun UserProfilePreviewDialog(
     if (u.hasVipOrOfficialBadge()) u.statusEmoji?.takeIf { it.isNotBlank() } else null
   var zoomedAvatarUrl by remember { mutableStateOf<String?>(null) }
 
-  if (!zoomedAvatarUrl.isNullOrBlank()) {
+  val activeZoomUrl = zoomedAvatarUrl
+  if (!activeZoomUrl.isNullOrBlank()) {
     AvatarLightboxDialog(
-      imageUrl = zoomedAvatarUrl!!,
+      imageUrl = activeZoomUrl,
       title = u.fullName,
       onDismiss = { zoomedAvatarUrl = null },
     )

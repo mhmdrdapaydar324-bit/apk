@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -246,11 +247,38 @@ fun ChatInfoScreen(
       }
     } else if (currentChat != null) {
       val members = remember(infoState.members) { infoState.members.distinctBy { it.id } }
+      val listState = rememberLazyListState()
+      val isPeopleTabActive = selectedSection == 0 && canSeePeopleTab && currentChat.type != "private"
+      val isMediaTabActive = selectedSection == 1 || currentChat.type == "private"
+      val shouldLoadMore by remember(listState) {
+        derivedStateOf {
+          val info = listState.layoutInfo
+          val total = info.totalItemsCount
+          val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+          total > 0 && lastVisible >= total - 4
+        }
+      }
+      LaunchedEffect(
+        shouldLoadMore,
+        isPeopleTabActive,
+        isMediaTabActive,
+        infoState.hasMoreMembers,
+        infoState.hasMoreMedia,
+        members.size,
+        mediaMessages.size,
+      ) {
+        if (shouldLoadMore) {
+          when {
+            isPeopleTabActive && infoState.hasMoreMembers -> viewModel.loadMoreMembers()
+            isMediaTabActive && infoState.hasMoreMedia -> viewModel.loadMoreMedia()
+          }
+        }
+      }
 
       LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize().padding(innerPadding),
         contentPadding = PaddingValues(bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
         // Clean Telegram Profile Header with 12dp rounded quick action tiles
         item(key = "hero", contentType = "header") {
@@ -535,6 +563,7 @@ fun ChatInfoScreen(
 
         if (!statusMessage.isNullOrBlank()) {
           item(key = "status", contentType = "banner") {
+            Spacer(modifier = Modifier.height(12.dp))
             Surface(
               color = extColors.accentSoft,
               modifier = Modifier.fillMaxWidth().animateContentSize(),
@@ -559,6 +588,7 @@ fun ChatInfoScreen(
         val hasDesc = !desc.isNullOrBlank()
         if (hasDesc || currentChat.isBanned || hasPublicPhone || hasBirthDate) {
           item(key = "bio", contentType = "section") {
+            Spacer(modifier = Modifier.height(12.dp))
             CardinalGroupedSection {
               Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 var hasPrevRow = false
@@ -660,6 +690,7 @@ fun ChatInfoScreen(
         if (canShowInviteLink) {
           val inviteUrl = "${CardinalConstants.INVITE_URL_PREFIX}${currentChat.inviteCode}"
           item(key = "invite", contentType = "section") {
+            Spacer(modifier = Modifier.height(12.dp))
             CardinalGroupedSection {
               Column(modifier = Modifier.padding(16.dp)) {
                 Row(
@@ -721,6 +752,7 @@ fun ChatInfoScreen(
         // Section Tabs or Private Shared Media Header
         if (currentChat.type == "private") {
           item(key = "media_section_header") {
+            Spacer(modifier = Modifier.height(12.dp))
             Text(
               text = "رسانه‌های اشتراکی",
               style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.5.sp),
@@ -731,6 +763,7 @@ fun ChatInfoScreen(
           }
         } else {
           item(key = "section_tabs") {
+            Spacer(modifier = Modifier.height(12.dp))
             Row(
               modifier =
                 Modifier.fillMaxWidth()
@@ -739,14 +772,15 @@ fun ChatInfoScreen(
               horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
               if (canSeePeopleTab) {
+                val totalPeopleCount = infoState.membersTotal.takeIf { it > 0 } ?: currentChat.memberCount
                 val peopleTabLabel =
                   when {
                     !effectiveCanViewMembers && effectiveCanViewAdmins ->
                       "مدیران (${Formatters.formatInt(members.size)})"
                     currentChat.type == "channel" ->
-                      "مشترکین (${Formatters.formatInt(currentChat.memberCount)})"
+                      "مشترکین (${Formatters.formatInt(totalPeopleCount)})"
                     else ->
-                      "اعضا (${Formatters.formatInt(currentChat.memberCount)})"
+                      "اعضا (${Formatters.formatInt(totalPeopleCount)})"
                   }
                 InfoOptionChip(
                   label = peopleTabLabel,
@@ -771,9 +805,12 @@ fun ChatInfoScreen(
         }
 
         if (selectedSection == 0 && canSeePeopleTab && currentChat.type != "private") {
-          item(key = "members_group", contentType = "section") {
-            CardinalGroupedSection {
-              if (members.isEmpty()) {
+          item(key = "members_top_spacer") {
+            Spacer(modifier = Modifier.height(12.dp))
+          }
+          if (members.isEmpty()) {
+            item(key = "members_empty", contentType = "section") {
+              CardinalGroupedSection {
                 Text(
                   text =
                     if (!effectiveCanViewMembers && effectiveCanViewAdmins) "مدیری در دسترس نیست."
@@ -782,23 +819,46 @@ fun ChatInfoScreen(
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                   modifier = Modifier.padding(16.dp),
                 )
-              } else {
-                members.forEachIndexed { idx, member ->
-                  val canModerateMember =
-                    member.id != currentUserId &&
-                      member.role != "owner" &&
-                      (isOwner ||
-                        (isAdmin && (canPromote || (canRestrict && member.role == "member"))))
-                  val roleLabel =
-                    when (member.role) {
-                      "owner" -> "مالک"
-                      "admin" -> member.customTitle?.takeIf { it.isNotBlank() } ?: "مدیر"
-                      else -> "عضو"
-                    }
-                  val cleanUsername = member.username?.trim()?.removePrefix("@")?.ifBlank { null }
-                  val memberHasVip = member.hasVipOrOfficialBadge()
-                  val memberStatusEmoji =
-                    if (memberHasVip) member.statusEmoji?.takeIf { it.isNotBlank() } else null
+              }
+            }
+          } else {
+            itemsIndexed(
+              items = members,
+              key = { _, m -> "member_${m.id}" },
+              contentType = { _, _ -> "member_row" },
+            ) { idx, member ->
+              val isFirst = idx == 0
+              val isLast = idx == members.lastIndex && !infoState.isLoadingMoreMembers
+              val rowShape =
+                RoundedCornerShape(
+                  topStart = if (isFirst) 12.dp else 0.dp,
+                  topEnd = if (isFirst) 12.dp else 0.dp,
+                  bottomStart = if (isLast) 12.dp else 0.dp,
+                  bottomEnd = if (isLast) 12.dp else 0.dp,
+                )
+              val canModerateMember =
+                member.id != currentUserId &&
+                  member.role != "owner" &&
+                  (isOwner ||
+                    (isAdmin && (canPromote || (canRestrict && member.role == "member"))))
+              val roleLabel =
+                when (member.role) {
+                  "owner" -> "مالک"
+                  "admin" -> member.customTitle?.takeIf { it.isNotBlank() } ?: "مدیر"
+                  else -> "عضو"
+                }
+              val cleanUsername = member.username?.trim()?.removePrefix("@")?.ifBlank { null }
+              val memberHasVip = member.hasVipOrOfficialBadge()
+              val memberStatusEmoji =
+                if (memberHasVip) member.statusEmoji?.takeIf { it.isNotBlank() } else null
+              Surface(
+                shape = rowShape,
+                color = MaterialTheme.colorScheme.surface,
+                shadowElevation = 0.dp,
+                tonalElevation = 0.dp,
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Column {
                   Row(
                     modifier =
                       Modifier.fillMaxWidth()
@@ -898,8 +958,24 @@ fun ChatInfoScreen(
                       }
                     }
                   }
-                  if (idx < members.lastIndex) {
+                  if (idx < members.lastIndex || infoState.isLoadingMoreMembers) {
                     CardinalRowDivider(startIndent = 68.dp)
+                  }
+                }
+              }
+            }
+            if (infoState.isLoadingMoreMembers) {
+              item(key = "loading_more_members", contentType = "loader") {
+                Surface(
+                  shape = RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp),
+                  color = MaterialTheme.colorScheme.surface,
+                  modifier = Modifier.fillMaxWidth(),
+                ) {
+                  Box(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
+                    contentAlignment = Alignment.Center,
+                  ) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
                   }
                 }
               }
@@ -909,6 +985,7 @@ fun ChatInfoScreen(
 
         if (selectedSection == 1 || currentChat.type == "private") {
           item(key = "media_filters") {
+            Spacer(modifier = Modifier.height(12.dp))
             Row(
               modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
               horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -926,6 +1003,7 @@ fun ChatInfoScreen(
           }
           if (mediaMessages.isEmpty()) {
             item(key = "empty_media") {
+              Spacer(modifier = Modifier.height(12.dp))
               Text(
                 text = "رسانه‌ای در این دسته‌بندی یافت نشد.",
                 style = MaterialTheme.typography.bodySmall,
@@ -936,10 +1014,21 @@ fun ChatInfoScreen(
           } else {
             items(mediaMessages, key = { "media_${mediaFilter}_${it.id}" }) { m ->
               if (m.media != null) {
+                Spacer(modifier = Modifier.height(12.dp))
                 LinkMediaCard(
                   media = m.media,
                   modifier = Modifier.padding(horizontal = 16.dp),
                 )
+              }
+            }
+            if (infoState.isLoadingMoreMedia) {
+              item(key = "loading_more_media", contentType = "loader") {
+                Box(
+                  modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                }
               }
             }
           }
@@ -947,6 +1036,7 @@ fun ChatInfoScreen(
 
         if (selectedSection == 2 && canSeeBansTab) {
           item(key = "bans_group", contentType = "section") {
+            Spacer(modifier = Modifier.height(12.dp))
             CardinalGroupedSection {
               if (bannedUsers.isEmpty()) {
                 Text(
@@ -994,6 +1084,7 @@ fun ChatInfoScreen(
 
         if (currentChat.type != "private" && !currentChat.isSavedChat() && !currentChat.isSupportBotChat() && currentChat.isMandatory) {
           item(key = "leave_btn_mandatory", contentType = "action") {
+            Spacer(modifier = Modifier.height(12.dp))
             CardinalGroupedSection {
               Row(
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 12.dp),
@@ -1155,9 +1246,10 @@ fun ChatInfoScreen(
             if (trimmed.isNotEmpty()) {
               showAddMemberDialog = false
               scope.launch {
+                val numericId = if (trimmed.length <= 8 && trimmed.all { it.isDigit() }) trimmed.toLongOrNull() else null
                 val req =
-                  if (trimmed.length <= 8 && trimmed.all { it.isDigit() }) {
-                    AddMembersRequest(userId = trimmed.toLong())
+                  if (numericId != null) {
+                    AddMembersRequest(userId = numericId)
                   } else {
                     AddMembersRequest(phone = trimmed)
                   }

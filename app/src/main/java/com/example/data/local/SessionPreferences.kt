@@ -33,6 +33,13 @@ class SessionPreferences(private val context: Context) {
   private val downloadedHeavyAvatarsKey = stringSetPreferencesKey("downloaded_heavy_avatars_v1")
   private val backgroundSyncEnabledKey = booleanPreferencesKey("background_sync_enabled_v1")
   private val imeHeightPxKey = intPreferencesKey("ime_height_px_v1")
+  private val hiddenDefaultTabsKey = stringSetPreferencesKey("hidden_default_tabs_v1")
+
+  @Volatile private var cachedSinceMessageId: Long = 0L
+  @Volatile private var cachedSinceEditedAt: String? = null
+  @Volatile private var syncCursorHydrated: Boolean = false
+  @Volatile private var lastCursorPersistMs: Long = 0L
+  @Volatile private var cursorDirty: Boolean = false
 
   private val userAdapter = NetworkModule.moshi.adapter(UserDto::class.java)
 
@@ -92,13 +99,32 @@ class SessionPreferences(private val context: Context) {
       .map { prefs -> prefs[imeHeightPxKey] ?: 0 }
       .distinctUntilChanged()
 
+  val hiddenDefaultTabsFlow: Flow<Set<String>> =
+    context.dataStore.data
+      .map { prefs -> (prefs[hiddenDefaultTabsKey] ?: emptySet()).filterTo(mutableSetOf()) { it != "ALL" } }
+      .distinctUntilChanged()
+
   suspend fun getToken(): String? = context.dataStore.data.first()[tokenKey]
 
   suspend fun getUserId(): Long? = context.dataStore.data.first()[userIdKey]
 
-  suspend fun getSinceMessageId(): Long = context.dataStore.data.first()[sinceMessageIdKey] ?: 0L
+  private suspend fun ensureSyncCursorHydrated() {
+    if (syncCursorHydrated) return
+    val prefs = context.dataStore.data.first()
+    cachedSinceMessageId = prefs[sinceMessageIdKey] ?: 0L
+    cachedSinceEditedAt = prefs[sinceEditedAtKey]
+    syncCursorHydrated = true
+  }
 
-  suspend fun getSinceEditedAt(): String? = context.dataStore.data.first()[sinceEditedAtKey]
+  suspend fun getSinceMessageId(): Long {
+    ensureSyncCursorHydrated()
+    return cachedSinceMessageId
+  }
+
+  suspend fun getSinceEditedAt(): String? {
+    ensureSyncCursorHydrated()
+    return cachedSinceEditedAt
+  }
 
   suspend fun saveSession(token: String, user: UserDto) {
     context.dataStore.edit { prefs ->
@@ -116,14 +142,51 @@ class SessionPreferences(private val context: Context) {
   }
 
   suspend fun updateSyncCursor(latestMessageId: Long, syncTime: String?) {
+    ensureSyncCursorHydrated()
+    var messageIdAdvanced = false
+    if (latestMessageId > cachedSinceMessageId) {
+      cachedSinceMessageId = latestMessageId
+      messageIdAdvanced = true
+      cursorDirty = true
+    }
+    if (!syncTime.isNullOrBlank() && cachedSinceEditedAt != syncTime) {
+      cachedSinceEditedAt = syncTime
+      cursorDirty = true
+    }
+    val now = android.os.SystemClock.elapsedRealtime()
+    if (cursorDirty && (messageIdAdvanced || now - lastCursorPersistMs >= 30_000L)) {
+      flushSyncCursor()
+    }
+  }
+
+  suspend fun flushSyncCursor() {
+    if (!syncCursorHydrated || !cursorDirty) return
+    val idToSave = cachedSinceMessageId
+    val editedToSave = cachedSinceEditedAt
+    cursorDirty = false
+    lastCursorPersistMs = android.os.SystemClock.elapsedRealtime()
     context.dataStore.edit { prefs ->
       val current = prefs[sinceMessageIdKey] ?: 0L
-      if (latestMessageId > current) {
-        prefs[sinceMessageIdKey] = latestMessageId
+      if (idToSave > current) {
+        prefs[sinceMessageIdKey] = idToSave
       }
-      if (!syncTime.isNullOrBlank() && prefs[sinceEditedAtKey] != syncTime) {
-        prefs[sinceEditedAtKey] = syncTime
+      if (!editedToSave.isNullOrBlank() && prefs[sinceEditedAtKey] != editedToSave) {
+        prefs[sinceEditedAtKey] = editedToSave
       }
+    }
+  }
+
+  suspend fun setDefaultTabVisible(tabName: String, visible: Boolean) {
+    if (tabName == "ALL") return
+    context.dataStore.edit { prefs ->
+      val current = (prefs[hiddenDefaultTabsKey] ?: emptySet()).toMutableSet()
+      current.remove("ALL")
+      if (visible) {
+        current.remove(tabName)
+      } else {
+        current.add(tabName)
+      }
+      prefs[hiddenDefaultTabsKey] = current
     }
   }
 
@@ -188,6 +251,11 @@ class SessionPreferences(private val context: Context) {
   }
 
   suspend fun clearSession() {
+    cachedSinceMessageId = 0L
+    cachedSinceEditedAt = null
+    syncCursorHydrated = false
+    cursorDirty = false
+    lastCursorPersistMs = 0L
     context.dataStore.edit { prefs ->
       val savedTheme = prefs[themeModeKey]
       val savedWallpaper = prefs[wallpaperKey]
@@ -195,6 +263,7 @@ class SessionPreferences(private val context: Context) {
       val savedRecentEmojis = prefs[recentEmojisKey]
       val savedImeHeight = prefs[imeHeightPxKey]
       val savedBgSync = prefs[backgroundSyncEnabledKey]
+      val savedHiddenTabs = prefs[hiddenDefaultTabsKey]
       prefs.clear()
       if (savedTheme != null) prefs[themeModeKey] = savedTheme
       if (savedWallpaper != null) prefs[wallpaperKey] = savedWallpaper
@@ -202,6 +271,7 @@ class SessionPreferences(private val context: Context) {
       if (savedRecentEmojis != null) prefs[recentEmojisKey] = savedRecentEmojis
       if (savedImeHeight != null) prefs[imeHeightPxKey] = savedImeHeight
       if (savedBgSync != null) prefs[backgroundSyncEnabledKey] = savedBgSync
+      if (savedHiddenTabs != null) prefs[hiddenDefaultTabsKey] = savedHiddenTabs
     }
   }
 }

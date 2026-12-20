@@ -158,14 +158,22 @@ fun HomeScreen(
     }
   }
 
-  val tabs = ChatFilterTab.entries
+  val hiddenDefaultTabs by viewModel.hiddenDefaultTabs.collectAsStateWithLifecycle()
+  val tabs by viewModel.visibleDefaultTabs.collectAsStateWithLifecycle()
   val pagerState =
     rememberPagerState(
       initialPage = tabs.indexOf(state.selectedTab).coerceAtLeast(0),
       pageCount = { tabs.size },
     )
 
-  LaunchedEffect(pagerState.settledPage) {
+  LaunchedEffect(tabs) {
+    if (tabs.isNotEmpty() && pagerState.currentPage >= tabs.size) {
+      pagerState.scrollToPage(0)
+      viewModel.selectTab(tabs.first())
+    }
+  }
+
+  LaunchedEffect(pagerState.settledPage, tabs) {
     val tab = tabs.getOrNull(pagerState.settledPage) ?: ChatFilterTab.ALL
     if (state.selectedTab != tab) {
       viewModel.selectTab(tab)
@@ -955,20 +963,55 @@ fun HomeScreen(
             }
           }
         } else if (activeFolder != null) {
+          val activeAd = state.activeAds.firstOrNull()
+          val handleAdClick: (AdDto) -> Unit = { ad ->
+            viewModel.trackAdClick(ad.id)
+            when (val target = AdTargetParser.parseAd(ad)) {
+              is ParsedTarget.Mention -> {
+                viewModel.resolveUsername(target.handle, target.postId) { chatId, pId, isPreview ->
+                  if (pId != null && pId > 0L) {
+                    if (isPreview) onPreviewChat(chatId) else onOpenChat(chatId)
+                  } else if (isPreview) {
+                    onPreviewChat(chatId)
+                  } else {
+                    onOpenChat(chatId)
+                  }
+                }
+              }
+              is ParsedTarget.Invite -> viewModel.openInvitePreview(target.code)
+              is ParsedTarget.External -> {
+                runCatching {
+                  context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target.url)))
+                }
+              }
+              null -> Unit
+            }
+          }
           if (folderChats.isEmpty()) {
-            Box(
-              modifier = Modifier.weight(1f).fillMaxWidth().padding(32.dp),
-              contentAlignment = Alignment.Center,
-            ) {
-              Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(text = activeFolder.icon, fontSize = 40.sp)
-                Text(
-                  text = "پوشه «${activeFolder.title}» خالی است",
-                  style = MaterialTheme.typography.titleMedium,
-                  color = extColors.textPrimary,
+            Column(modifier = Modifier.weight(1f).fillMaxWidth()) {
+              if (activeAd != null) {
+                LaunchedEffect("fld_${activeFolder.id}_ad_${activeAd.id}") {
+                  viewModel.trackAdView(activeAd.id)
+                }
+                SponsoredAdBanner(
+                  ad = activeAd,
+                  onClick = { handleAdClick(activeAd) },
                 )
-                OutlinedButton(onClick = { showFoldersSheet = true }) {
-                  Text("ویرایش گفت‌وگوهای پوشه")
+              }
+              Box(
+                modifier = Modifier.weight(1f).fillMaxWidth().padding(32.dp),
+                contentAlignment = Alignment.Center,
+              ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                  Text(text = activeFolder.icon, fontSize = 40.sp)
+                  Text(
+                    text = "پوشه «${activeFolder.title}» خالی است",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = extColors.textPrimary,
+                  )
+                  OutlinedButton(onClick = { showFoldersSheet = true }) {
+                    Text("ویرایش گفت‌وگوهای پوشه")
+                  }
                 }
               }
             }
@@ -977,6 +1020,15 @@ fun HomeScreen(
               modifier = Modifier.weight(1f).fillMaxWidth().testTag("home_folder_list"),
               contentPadding = PaddingValues(bottom = 88.dp),
             ) {
+              if (activeAd != null) {
+                item(key = "sponsored_ad_folder_${activeFolder.id}_${activeAd.id}", contentType = "ad_banner") {
+                  LaunchedEffect(activeAd.id) { viewModel.trackAdView(activeAd.id) }
+                  SponsoredAdBanner(
+                    ad = activeAd,
+                    onClick = { handleAdClick(activeAd) },
+                  )
+                }
+              }
               items(folderChats, key = { "fld_${activeFolder.id}_${it.id}" }, contentType = { it.type }) { chat ->
                 val typing = state.typingByChat[chat.id] ?: chat.typingUsers.orEmpty()
                 val peerOnline =
@@ -1015,73 +1067,109 @@ fun HomeScreen(
           }
         } else {
           // Swipeable HorizontalPager for Tabs (lazy viewport for smooth 60/120fps scrolling)
+          val activeAd = state.activeAds.firstOrNull()
+          val handleAdClick: (AdDto) -> Unit = { ad ->
+            viewModel.trackAdClick(ad.id)
+            when (val target = AdTargetParser.parseAd(ad)) {
+              is ParsedTarget.Mention -> {
+                viewModel.resolveUsername(target.handle, target.postId) { chatId, pId, isPreview ->
+                  if (pId != null && pId > 0L) {
+                    if (isPreview) onPreviewChat(chatId) else onOpenChat(chatId)
+                  } else if (isPreview) {
+                    onPreviewChat(chatId)
+                  } else {
+                    onOpenChat(chatId)
+                  }
+                }
+              }
+              is ParsedTarget.Invite -> viewModel.openInvitePreview(target.code)
+              is ParsedTarget.External -> {
+                runCatching {
+                  context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target.url)))
+                }
+              }
+              null -> Unit
+            }
+          }
           HorizontalPager(
             state = pagerState,
             beyondViewportPageCount = 0,
             modifier = Modifier.weight(1f).fillMaxWidth().testTag("home_tabs_pager"),
           ) { pageIndex ->
-            val pageTab = tabs[pageIndex]
+            val pageTab = tabs.getOrNull(pageIndex) ?: ChatFilterTab.ALL
             val pageChats = chatsByTab[pageTab].orEmpty()
 
             Box(modifier = Modifier.fillMaxSize()) {
               if (state.isRefreshingChats && state.chats.isEmpty()) {
                 ShimmerChatListPlaceholder()
               } else if (pageChats.isEmpty() && !(pageTab == ChatFilterTab.ALL && archivedChats.isNotEmpty())) {
-                Box(
-                  modifier =
-                    Modifier.fillMaxSize()
-                      .verticalScroll(rememberScrollState())
-                      .padding(32.dp),
-                  contentAlignment = Alignment.Center,
-                ) {
-                  Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(
-                      modifier =
-                        Modifier.size(78.dp)
-                          .clip(CircleShape)
-                          .background(extColors.accentSoft),
-                      contentAlignment = Alignment.Center,
-                    ) {
-                      Icon(
-                        imageVector =
-                          when (pageTab) {
-                            ChatFilterTab.UNREAD -> Icons.Outlined.MarkChatRead
-                            ChatFilterTab.GROUP -> Icons.Outlined.Groups
-                            ChatFilterTab.CHANNEL -> Icons.Outlined.Campaign
-                            else -> Icons.Outlined.Forum
-                          },
-                        contentDescription = null,
-                        tint = extColors.accentText,
-                        modifier = Modifier.size(36.dp),
-                      )
+                Column(modifier = Modifier.fillMaxSize()) {
+                  if (activeAd != null) {
+                    LaunchedEffect("tab_${pageTab.name}_ad_${activeAd.id}") {
+                      viewModel.trackAdView(activeAd.id)
                     }
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Text(
-                      text =
-                        when (pageTab) {
-                          ChatFilterTab.UNREAD -> "همه پیام‌ها خوانده شده‌اند"
-                          ChatFilterTab.GROUP -> "هنوز عضو گروهی نیستید"
-                          ChatFilterTab.CHANNEL -> "هنوز عضو کانالی نیستید"
-                          else -> "هنوز گفت‌وگویی در این بخش نیست"
-                        },
-                      style = MaterialTheme.typography.titleMedium,
-                      color = extColors.textPrimary,
+                    SponsoredAdBanner(
+                      ad = activeAd,
+                      onClick = { handleAdClick(activeAd) },
                     )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                      text = "با دکمه قلم پایین صفحه گفت‌وگو بسازید یا کانال‌های عمومی را کشف کنید.",
-                      style = MaterialTheme.typography.bodySmall,
-                      color = extColors.textSecondary,
-                    )
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Button(
-                      onClick = onOpenSearch,
-                      shape = RoundedCornerShape(12.dp),
-                      colors = ButtonDefaults.buttonColors(containerColor = extColors.accent),
-                    ) {
-                      Icon(Icons.Outlined.Explore, contentDescription = null, modifier = Modifier.size(18.dp))
-                      Spacer(modifier = Modifier.width(6.dp))
-                      Text("کاوش گروه‌ها و کانال‌ها")
+                  }
+                  Box(
+                    modifier =
+                      Modifier.weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(32.dp),
+                    contentAlignment = Alignment.Center,
+                  ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                      Box(
+                        modifier =
+                          Modifier.size(78.dp)
+                            .clip(CircleShape)
+                            .background(extColors.accentSoft),
+                        contentAlignment = Alignment.Center,
+                      ) {
+                        Icon(
+                          imageVector =
+                            when (pageTab) {
+                              ChatFilterTab.UNREAD -> Icons.Outlined.MarkChatRead
+                              ChatFilterTab.GROUP -> Icons.Outlined.Groups
+                              ChatFilterTab.CHANNEL -> Icons.Outlined.Campaign
+                              else -> Icons.Outlined.Forum
+                            },
+                          contentDescription = null,
+                          tint = extColors.accentText,
+                          modifier = Modifier.size(36.dp),
+                        )
+                      }
+                      Spacer(modifier = Modifier.height(14.dp))
+                      Text(
+                        text =
+                          when (pageTab) {
+                            ChatFilterTab.UNREAD -> "همه پیام‌ها خوانده شده‌اند"
+                            ChatFilterTab.GROUP -> "هنوز عضو گروهی نیستید"
+                            ChatFilterTab.CHANNEL -> "هنوز عضو کانالی نیستید"
+                            else -> "هنوز گفت‌وگویی در این بخش نیست"
+                          },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = extColors.textPrimary,
+                      )
+                      Spacer(modifier = Modifier.height(6.dp))
+                      Text(
+                        text = "با دکمه قلم پایین صفحه گفت‌وگو بسازید یا کانال‌های عمومی را کشف کنید.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = extColors.textSecondary,
+                      )
+                      Spacer(modifier = Modifier.height(16.dp))
+                      Button(
+                        onClick = onOpenSearch,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = extColors.accent),
+                      ) {
+                        Icon(Icons.Outlined.Explore, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("کاوش گروه‌ها و کانال‌ها")
+                      }
                     }
                   }
                 }
@@ -1090,35 +1178,12 @@ fun HomeScreen(
                   modifier = Modifier.fillMaxSize().testTag("home_chat_list_${pageTab.name}"),
                   contentPadding = PaddingValues(bottom = 88.dp),
                 ) {
-                  val ad = state.activeAds.firstOrNull()
-                  if (ad != null && pageTab == ChatFilterTab.ALL) {
-                    item(key = "sponsored_ad_${ad.id}", contentType = "ad_banner") {
-                      LaunchedEffect(ad.id) { viewModel.trackAdView(ad.id) }
+                  if (activeAd != null) {
+                    item(key = "sponsored_ad_${pageTab.name}_${activeAd.id}", contentType = "ad_banner") {
+                      LaunchedEffect(activeAd.id) { viewModel.trackAdView(activeAd.id) }
                       SponsoredAdBanner(
-                        ad = ad,
-                        onClick = {
-                          viewModel.trackAdClick(ad.id)
-                          when (val target = AdTargetParser.parseAd(ad)) {
-                            is ParsedTarget.Mention -> {
-                              viewModel.resolveUsername(target.handle, target.postId) { chatId, pId, isPreview ->
-                                if (pId != null && pId > 0L) {
-                                  if (isPreview) onPreviewChat(chatId) else onOpenChat(chatId)
-                                } else if (isPreview) {
-                                  onPreviewChat(chatId)
-                                } else {
-                                  onOpenChat(chatId)
-                                }
-                              }
-                            }
-                            is ParsedTarget.Invite -> viewModel.openInvitePreview(target.code)
-                            is ParsedTarget.External -> {
-                              runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target.url)))
-                              }
-                            }
-                            null -> Unit
-                          }
-                        },
+                        ad = activeAd,
+                        onClick = { handleAdClick(activeAd) },
                       )
                     }
                   }
@@ -1604,6 +1669,8 @@ fun HomeScreen(
     FoldersManagerSheet(
       folders = state.folders,
       chats = state.chats.distinctBy { it.id },
+      hiddenDefaultTabs = hiddenDefaultTabs,
+      onToggleDefaultTab = { tab, visible -> viewModel.setDefaultTabVisible(tab, visible) },
       onSaveFolder = { req -> viewModel.saveFolder(req) },
       onDeleteFolder = { id -> viewModel.deleteFolder(id) },
       onDismiss = { showFoldersSheet = false },

@@ -66,6 +66,38 @@ data class InviteModalState(
 }
 
 @Immutable
+data class ResolveModalState(
+  val isResolving: Boolean = false,
+  val resolvedEntity: ResolveResponseDto? = null,
+  val resolvedJumpPostId: Long? = null,
+  val resolveErrorMessage: String? = null,
+)
+
+@Immutable
+data class ActiveChatLiveSlice(
+  val chatForId: ChatDto? = null,
+  val activeThemeKey: String? = null,
+  val autoDeleteSeconds: Int? = null,
+  val bannerMessage: String? = null,
+  val currentUser: UserDto? = null,
+  val meBadges: BadgeStatusDto? = null,
+  val peerMaxReadId: Long? = null,
+  val peerMaxDeliveredId: Long? = null,
+  val typingUsers: List<TypingUserDto>? = null,
+  val hasLiveMentionEntry: Boolean = false,
+  val liveMention: UnreadMentionInfoDto? = null,
+  val chatBadge: BadgeStatusDto? = null,
+  val peerOnlineStatus: OnlineUserStatusDto? = null,
+  val groupOnlineCount: Int? = null,
+  val activeChatHasPinnedSnapshot: Boolean = false,
+  val activeChatPinnedMessage: PinnedMessageDto? = null,
+  val activeChatReactions: Map<Long, List<ReactionDto>> = emptyMap(),
+  val activeChatSenderBadges: Map<Long, BadgeStatusDto> = emptyMap(),
+  val activeChatViews: Map<Long, Int> = emptyMap(),
+  val activeChatPolls: Map<Long, PollDto> = emptyMap(),
+)
+
+@Immutable
 data class MainUiState(
   val currentUser: UserDto? = null,
   val ownedCount: Int = 0,
@@ -151,6 +183,64 @@ class MainViewModel(
       .map { it.chatAutoDelete }
       .distinctUntilChanged()
       .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+  val resolveModalStateFlow: StateFlow<ResolveModalState> =
+    _uiState
+      .map { st ->
+        ResolveModalState(
+          isResolving = st.isResolving,
+          resolvedEntity = st.resolvedEntity,
+          resolvedJumpPostId = st.resolvedJumpPostId,
+          resolveErrorMessage = st.resolveErrorMessage,
+        )
+      }
+      .distinctUntilChanged()
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ResolveModalState())
+
+  val hiddenDefaultTabs: StateFlow<Set<String>> =
+    repo.prefs.hiddenDefaultTabsFlow
+      .map { it - ChatFilterTab.ALL.name }
+      .distinctUntilChanged()
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
+
+  val visibleDefaultTabs: StateFlow<List<ChatFilterTab>> =
+    hiddenDefaultTabs
+      .map { hidden ->
+        val filtered = ChatFilterTab.entries.filter { it == ChatFilterTab.ALL || it.name !in hidden }
+        filtered.ifEmpty { listOf(ChatFilterTab.ALL) }
+      }
+      .distinctUntilChanged()
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ChatFilterTab.entries)
+
+  fun observeChatLiveSlice(chatId: Long): Flow<ActiveChatLiveSlice> =
+    _uiState
+      .map { st ->
+        val matchedChat = if (chatId > 0L) st.chats.firstOrNull { it.id == chatId } else null
+        val peerId = matchedChat?.peer?.id
+        ActiveChatLiveSlice(
+          chatForId = matchedChat,
+          activeThemeKey = if (chatId > 0L) st.chatThemes[chatId] else null,
+          autoDeleteSeconds = if (chatId > 0L) st.chatAutoDelete[chatId] else null,
+          bannerMessage = st.bannerMessage,
+          currentUser = st.currentUser,
+          meBadges = st.meBadges,
+          peerMaxReadId = if (chatId > 0L) st.readReceipts[chatId] else null,
+          peerMaxDeliveredId = if (chatId > 0L) st.deliveryReceipts[chatId] else null,
+          typingUsers = if (chatId > 0L) st.typingByChat[chatId] else null,
+          hasLiveMentionEntry = chatId > 0L && chatId in st.unreadMentionsByChat,
+          liveMention = if (chatId > 0L) st.unreadMentionsByChat[chatId] else null,
+          chatBadge = if (chatId > 0L) st.chatBadges[chatId] else null,
+          peerOnlineStatus = if (peerId != null) st.onlineUsers[peerId] else null,
+          groupOnlineCount = if (chatId > 0L) st.groupOnlineCounts[chatId] else null,
+          activeChatHasPinnedSnapshot = st.activeChatHasPinnedSnapshot,
+          activeChatPinnedMessage = st.activeChatPinnedMessage,
+          activeChatReactions = st.activeChatReactions,
+          activeChatSenderBadges = st.activeChatSenderBadges,
+          activeChatViews = st.activeChatViews,
+          activeChatPolls = st.activeChatPolls,
+        )
+      }
+      .distinctUntilChanged()
 
   private var cacheJob: Job? = null
   private var foldersJob: Job? = null
@@ -547,6 +637,16 @@ class MainViewModel(
 
   fun selectTab(tab: ChatFilterTab) {
     _uiState.update { it.copy(selectedTab = tab, selectedFolderId = null, showArchived = false) }
+  }
+
+  fun setDefaultTabVisible(tab: ChatFilterTab, visible: Boolean) {
+    if (tab == ChatFilterTab.ALL) return
+    viewModelScope.launch {
+      repo.prefs.setDefaultTabVisible(tab.name, visible)
+    }
+    if (!visible && _uiState.value.selectedTab == tab) {
+      _uiState.update { it.copy(selectedTab = ChatFilterTab.ALL) }
+    }
   }
 
   fun selectFolder(folderId: Long?) {

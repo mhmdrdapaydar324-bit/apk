@@ -512,10 +512,22 @@ class CardinalRepository(context: Context) {
     return res
   }
 
-  suspend fun getChatDetail(id: Long): ApiResult<ChatWrapperDto> {
-    val res = safeCall { api.getChatDetail(id) }
+  suspend fun getChatDetail(
+    id: Long,
+    membersLimit: Int? = null,
+  ): ApiResult<ChatWrapperDto> {
+    val res = safeCall { api.getChatDetail(id, membersLimit) }
     if (res is ApiResult.Success) cacheSingleChat(res.data.chat)
     return res
+  }
+
+  suspend fun getChatMembers(
+    id: Long,
+    limit: Int = 20,
+    offset: Int = 0,
+    query: String? = null,
+  ): ApiResult<MembersPageResponseDto> = safeCall {
+    api.getChatMembers(id, limit, offset, query?.trim()?.ifBlank { null })
   }
 
   suspend fun updateChat(id: Long, request: UpdateChatRequest): ApiResult<ChatWrapperDto> {
@@ -730,8 +742,9 @@ class CardinalRepository(context: Context) {
   suspend fun getChatMedia(
     id: Long,
     type: String = "all",
-    limit: Int = 50,
-  ): ApiResult<MediaGalleryWrapperDto> = safeCall { api.getChatMedia(id, type, limit) }
+    limit: Int = 20,
+    beforeId: Long? = null,
+  ): ApiResult<MediaGalleryWrapperDto> = safeCall { api.getChatMedia(id, type, limit, beforeId) }
 
   suspend fun clearHistory(id: Long, forBoth: Boolean = false): ApiResult<ClearHistoryResponseDto> {
     val res = safeCall { api.clearHistory(id, ClearHistoryRequest(forBoth)) }
@@ -843,6 +856,9 @@ class CardinalRepository(context: Context) {
           if (freshRes is ApiResult.Success) {
             messageDao.deleteMessagesForChat(uid, chatId)
             cacheMessages(uid, chatId, freshRes.data.messages)
+            if (freshRes.data.activeChatReactions.isNotEmpty()) {
+              patchCachedChatReactionsMap(uid, chatId, freshRes.data.activeChatReactions)
+            }
             chatDao.updateChatSyncTime(uid, chatId, freshRes.data.syncTime)
           }
           return freshRes
@@ -850,6 +866,9 @@ class CardinalRepository(context: Context) {
           val toUpsert = data.updatedMessages + data.messages
           if (toUpsert.isNotEmpty()) {
             cacheMessages(uid, chatId, toUpsert)
+          }
+          if (data.activeChatReactions.isNotEmpty()) {
+            patchCachedChatReactionsMap(uid, chatId, data.activeChatReactions)
           }
           chatDao.updateChatSyncTime(uid, chatId, data.syncTime)
           return deltaRes
@@ -860,6 +879,9 @@ class CardinalRepository(context: Context) {
       val initialRes = safeCall { api.getMessages(id = chatId, limit = 40) }
       if (initialRes is ApiResult.Success) {
         cacheMessages(uid, chatId, initialRes.data.messages)
+        if (initialRes.data.activeChatReactions.isNotEmpty()) {
+          patchCachedChatReactionsMap(uid, chatId, initialRes.data.activeChatReactions)
+        }
         chatDao.updateChatSyncTime(uid, chatId, initialRes.data.syncTime)
       }
       return initialRes
@@ -882,6 +904,9 @@ class CardinalRepository(context: Context) {
         messageDao.deleteMessagesInChatByIds(uid, chatId, res.data.deletedMessageIds)
       }
       cacheMessages(uid, chatId, res.data.messages)
+      if (res.data.activeChatReactions.isNotEmpty()) {
+        patchCachedChatReactionsMap(uid, chatId, res.data.activeChatReactions)
+      }
       chatDao.updateChatSyncTime(uid, chatId, res.data.syncTime)
     }
     return res
@@ -1008,6 +1033,71 @@ class CardinalRepository(context: Context) {
     emoji: String,
   ): ApiResult<ReactionToggleResponseDto> = safeCall {
     api.toggleReaction(messageId, ReactionToggleRequest(emoji))
+  }
+
+  suspend fun patchCachedMessageReactions(
+    chatId: Long,
+    messageId: Long,
+    reactions: List<ReactionDto>,
+  ) {
+    val uid = prefs.getUserId() ?: return
+    if (chatId <= 0L || messageId <= 0L) return
+    withContext(Dispatchers.IO) {
+      db.withTransaction {
+        val existing = messageDao.getMessagesByIds(uid, chatId, listOf(messageId)).firstOrNull()
+          ?: return@withTransaction
+        val msg = runCatching { messageAdapter.fromJson(existing.messageJson) }.getOrNull()
+          ?: return@withTransaction
+        val updated = msg.copy(reactions = reactions)
+        val json = messageAdapter.toJson(updated)
+        if (json != existing.messageJson) {
+          messageDao.upsertMessages(listOf(existing.copy(messageJson = json)))
+        }
+      }
+    }
+  }
+
+  private suspend fun patchCachedChatReactionsMap(
+    ownerUserId: Long,
+    chatId: Long,
+    rawMap: Map<String, List<ReactionDto>>,
+  ) {
+    if (rawMap.isEmpty() || chatId <= 0L) return
+    withContext(Dispatchers.IO) {
+      db.withTransaction {
+        patchCachedChatReactionsMapInTx(ownerUserId, chatId, rawMap)
+      }
+    }
+  }
+
+  private suspend fun patchCachedChatReactionsMapInTx(
+    ownerUserId: Long,
+    chatId: Long,
+    rawMap: Map<String, List<ReactionDto>>,
+  ) {
+    if (rawMap.isEmpty() || chatId <= 0L) return
+    val parsed = HashMap<Long, List<ReactionDto>>(rawMap.size)
+    rawMap.forEach { (k, v) ->
+      k.toLongOrNull()?.let { parsed[it] = v }
+    }
+    if (parsed.isEmpty()) return
+    val allIds = parsed.keys.toList()
+    val changed = ArrayList<CachedMessageEntity>()
+    for (chunk in allIds.chunked(400)) {
+      val entities = messageDao.getMessagesByIds(ownerUserId, chatId, chunk)
+      for (entity in entities) {
+        val nextReactions = parsed[entity.messageId] ?: continue
+        val msg = runCatching { messageAdapter.fromJson(entity.messageJson) }.getOrNull() ?: continue
+        val updated = msg.copy(reactions = nextReactions)
+        val json = messageAdapter.toJson(updated)
+        if (json != entity.messageJson) {
+          changed.add(entity.copy(messageJson = json))
+        }
+      }
+    }
+    if (changed.isNotEmpty()) {
+      messageDao.upsertMessages(changed)
+    }
   }
 
   suspend fun getStarredMessages(): ApiResult<StarredMessagesWrapperDto> = safeCall {
@@ -1159,6 +1249,9 @@ class CardinalRepository(context: Context) {
             k.toLongOrNull()?.let { cId ->
               patchCachedChat(uid, cId) { it.copy(themeColor = theme) }
             }
+          }
+          if (activeChatId != null && activeChatId > 0L && sync.activeChatReactions.isNotEmpty()) {
+            patchCachedChatReactionsMapInTx(uid, activeChatId, sync.activeChatReactions)
           }
         }
       }

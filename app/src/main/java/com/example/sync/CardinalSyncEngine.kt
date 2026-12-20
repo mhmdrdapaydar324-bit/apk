@@ -11,7 +11,9 @@ import com.example.data.model.UnreadMentionInfoDto
 import com.example.data.remote.ApiResult
 import com.example.data.repository.CardinalRepository
 import com.example.util.CardinalNotificationHelper
+import android.os.SystemClock
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -63,6 +65,7 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
 
   private val activeChatIdFlow = MutableStateFlow<Long?>(null)
   private val notifiedMessageIds: MutableSet<Long> = Collections.synchronizedSet(mutableSetOf())
+  private val localReactionLockUntilMs = ConcurrentHashMap<Long, Long>()
   @Volatile private var hasCompletedInitialSync = false
   @Volatile private var lastChatsRefreshMs = 0L
 
@@ -75,6 +78,7 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
       startForegroundLoops()
     } else {
       stopForegroundLoops()
+      engineScope.launch { repo.prefs.flushSyncCursor() }
     }
   }
 
@@ -82,6 +86,7 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
     val previous = activeChatIdFlow.value
     activeChatIdFlow.value = chatId
     if (previous != chatId) {
+      localReactionLockUntilMs.clear()
       _liveState.update {
         it.copy(
           activeChatReactions = emptyMap(),
@@ -95,6 +100,17 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
     }
     if (chatId != null) {
       CardinalNotificationHelper.cancelChatNotification(repo.appContext, chatId)
+    }
+  }
+
+  fun applyLocalMessageReactions(
+    messageId: Long,
+    reactions: List<ReactionDto>,
+    lockMs: Long = 4000L,
+  ) {
+    localReactionLockUntilMs[messageId] = SystemClock.elapsedRealtime() + lockMs
+    _liveState.update { st ->
+      st.copy(activeChatReactions = st.activeChatReactions + (messageId to reactions))
     }
   }
 
@@ -134,6 +150,7 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
     stopForegroundLoops()
     hasCompletedInitialSync = false
     notifiedMessageIds.clear()
+    localReactionLockUntilMs.clear()
     activeChatIdFlow.value = null
     _liveState.value = SyncLiveSnapshot()
   }
@@ -306,8 +323,25 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
                 if (state.groupOnlineCounts == nextGroupOnline) state.groupOnlineCounts
                 else nextGroupOnline,
               activeChatReactions =
-                if (state.activeChatReactions == nextReactions) state.activeChatReactions
-                else nextReactions,
+                if (!sameActiveChat) {
+                  state.activeChatReactions
+                } else {
+                  val nowElapsed = SystemClock.elapsedRealtime()
+                  val merged = HashMap<Long, List<ReactionDto>>(nextReactions.size + state.activeChatReactions.size)
+                  merged.putAll(nextReactions)
+                  val expiredKeys = mutableListOf<Long>()
+                  localReactionLockUntilMs.forEach { (msgId, untilMs) ->
+                    if (untilMs > nowElapsed) {
+                      state.activeChatReactions[msgId]?.let { lockedList ->
+                        merged[msgId] = lockedList
+                      }
+                    } else {
+                      expiredKeys.add(msgId)
+                    }
+                  }
+                  expiredKeys.forEach { localReactionLockUntilMs.remove(it) }
+                  if (state.activeChatReactions == merged) state.activeChatReactions else merged
+                },
               activeChatViews =
                 if (sameActiveChat && nextViewsDelta.isNotEmpty()) {
                   val merged = state.activeChatViews + nextViewsDelta

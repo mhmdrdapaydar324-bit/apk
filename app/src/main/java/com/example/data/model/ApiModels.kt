@@ -297,6 +297,8 @@ data class ChatDto(
   @Json(name = "created_at") val createdAt: String? = null,
   @Json(name = "banned_count") val bannedCount: Int? = null,
   val members: List<UserDto>? = null,
+  @Json(name = "members_total") val membersTotal: Int? = null,
+  @Json(name = "members_has_more") val membersHasMore: Boolean = false,
 )
 
 @JsonClass(generateAdapter = true)
@@ -565,6 +567,7 @@ data class MessagesResponseDto(
   @Json(name = "max_peer_delivered_id") val maxPeerDeliveredId: Long? = null,
   @Json(name = "my_last_read_message_id") val myLastReadMessageId: Long? = null,
   @Json(name = "my_unread_count") val myUnreadCount: Int? = null,
+  @Json(name = "active_chat_reactions") val activeChatReactions: Map<String, List<ReactionDto>> = emptyMap(),
   @Json(name = "sync_time") val syncTime: String? = null,
 )
 
@@ -653,7 +656,24 @@ data class BlockedUsersWrapperDto(
 @JsonClass(generateAdapter = true) data class ChatsWrapperDto(val chats: List<ChatDto> = emptyList())
 
 @JsonClass(generateAdapter = true)
-data class ChatWrapperDto(val chat: ChatDto, val created: Boolean? = null)
+data class ChatWrapperDto(
+  val chat: ChatDto,
+  val created: Boolean? = null,
+  @Json(name = "members_total") val membersTotal: Int? = null,
+  @Json(name = "members_has_more") val membersHasMore: Boolean = false,
+)
+
+@JsonClass(generateAdapter = true)
+data class MembersPageResponseDto(
+  @Json(name = "chat_id") val chatId: Long = 0L,
+  val members: List<UserDto> = emptyList(),
+  val count: Int = 0,
+  val total: Int = 0,
+  @Json(name = "has_more") val hasMore: Boolean = false,
+  @Json(name = "next_offset") val nextOffset: Int = 0,
+  @Json(name = "can_view_members") val canViewMembers: Boolean? = null,
+  @Json(name = "can_view_admins") val canViewAdmins: Boolean? = null,
+)
 
 @JsonClass(generateAdapter = true)
 data class DiscoverChannelsWrapperDto(
@@ -684,6 +704,8 @@ data class MediaGalleryWrapperDto(
   @Json(name = "chat_id") val chatId: Long,
   val filter: String? = null,
   val count: Int = 0,
+  @Json(name = "has_more") val hasMore: Boolean = false,
+  @Json(name = "next_before_id") val nextBeforeId: Long? = null,
   @Json(name = "media_messages") val mediaMessages: List<MessageDto> = emptyList(),
 )
 

@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.model.*
 import com.example.data.remote.ApiResult
 import com.example.data.repository.CardinalRepository
+import com.example.sync.CardinalSyncEngine
 import com.example.util.Formatters
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -70,6 +71,7 @@ class ChatViewModel(
   initialIsPreview: Boolean = false,
   private val initialJumpMessageId: Long? = null,
   private val pendingPeerId: Long = 0L,
+  private val syncEngine: CardinalSyncEngine? = null,
 ) : ViewModel() {
   private var currentChatId: Long = initialChatId
 
@@ -96,6 +98,7 @@ class ChatViewModel(
   private val pendingMessagesFlow = MutableStateFlow<List<MessageDto>>(emptyList())
   private val sendMutex = Mutex()
   private val failedRequests = ConcurrentHashMap<Long, SendMessageRequest>()
+  private val reactionJobs = ConcurrentHashMap<Long, Job>()
 
   init {
     when {
@@ -1034,13 +1037,97 @@ class ChatViewModel(
   }
 
   fun toggleReaction(messageId: Long, emoji: String) {
-    if (currentChatId <= 0L) return
-    viewModelScope.launch {
-      when (val res = repo.toggleReaction(messageId, emoji)) {
-        is ApiResult.Success -> repo.syncChatMessagesDelta(currentChatId)
-        is ApiResult.Error -> _uiState.update { it.copy(errorMessage = res.message) }
+    val chatId = currentChatId
+    if (chatId <= 0L || messageId <= 0L) return
+    val prevJob = reactionJobs[messageId]
+    val job =
+      viewModelScope.launch {
+        val currentMsg = _uiState.value.messages.firstOrNull { it.id == messageId }
+        val baseReactions =
+          syncEngine?.liveState?.value?.activeChatReactions?.get(messageId)
+            ?: currentMsg?.reactions.orEmpty()
+        val optimistic = computeOptimisticReactions(baseReactions, emoji)
+
+        // Step 1: Immediate 0ms visual + live cache + Room update
+        applyReactionsState(chatId, messageId, optimistic)
+
+        // Wait for any previous in-flight toggle on the same message to preserve server order
+        prevJob?.join()
+
+        // Step 2: Single network call, persist exact server reactions (no redundant delta sync)
+        when (val res = repo.toggleReaction(messageId, emoji)) {
+          is ApiResult.Success -> {
+            val serverReactions = res.data.reactions
+            applyReactionsState(chatId, messageId, serverReactions)
+          }
+          is ApiResult.Error -> {
+            applyReactionsState(chatId, messageId, baseReactions, lockMs = 0L)
+            _uiState.update { it.copy(errorMessage = res.message) }
+          }
+        }
+      }
+    reactionJobs[messageId] = job
+    job.invokeOnCompletion {
+      if (reactionJobs[messageId] === job) {
+        reactionJobs.remove(messageId)
       }
     }
+  }
+
+  private suspend fun applyReactionsState(
+    chatId: Long,
+    messageId: Long,
+    reactions: List<ReactionDto>,
+    lockMs: Long = 4000L,
+  ) {
+    _uiState.update { st ->
+      val idx = st.messages.indexOfFirst { it.id == messageId }
+      if (idx < 0) st
+      else {
+        val nextList = st.messages.toMutableList()
+        nextList[idx] = nextList[idx].copy(reactions = reactions)
+        st.copy(messages = nextList)
+      }
+    }
+    syncEngine?.applyLocalMessageReactions(messageId, reactions, lockMs = lockMs)
+    repo.patchCachedMessageReactions(chatId, messageId, reactions)
+  }
+
+  private fun computeOptimisticReactions(
+    current: List<ReactionDto>,
+    emoji: String,
+  ): List<ReactionDto> {
+    val existingMyReaction = current.firstOrNull { it.reactedByMe }
+    if (existingMyReaction != null && existingMyReaction.emoji == emoji) {
+      return current.mapNotNull { r ->
+        if (r.emoji == emoji) {
+          val nextCount = (r.count - 1).coerceAtLeast(0)
+          if (nextCount == 0) null else r.copy(count = nextCount, reactedByMe = false)
+        } else {
+          r
+        }
+      }
+    }
+    val decremented =
+      current.mapNotNull { r ->
+        if (r.reactedByMe) {
+          val nextCount = (r.count - 1).coerceAtLeast(0)
+          if (nextCount == 0) null else r.copy(count = nextCount, reactedByMe = false)
+        } else {
+          r
+        }
+      }
+    var foundTarget = false
+    val updated =
+      decremented.map { r ->
+        if (r.emoji == emoji) {
+          foundTarget = true
+          r.copy(count = r.count + 1, reactedByMe = true)
+        } else {
+          r
+        }
+      }
+    return if (foundTarget) updated else updated + ReactionDto(emoji = emoji, count = 1, reactedByMe = true)
   }
 
   fun deleteMessage(messageId: Long) {
@@ -1435,6 +1522,7 @@ class ChatViewModel(
     private val isPreview: Boolean = false,
     private val initialJumpMessageId: Long? = null,
     private val pendingPeerId: Long = 0L,
+    private val syncEngine: CardinalSyncEngine? = null,
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T =
@@ -1444,6 +1532,7 @@ class ChatViewModel(
         initialIsPreview = isPreview,
         initialJumpMessageId = initialJumpMessageId,
         pendingPeerId = pendingPeerId,
+        syncEngine = syncEngine,
       ) as T
   }
 }

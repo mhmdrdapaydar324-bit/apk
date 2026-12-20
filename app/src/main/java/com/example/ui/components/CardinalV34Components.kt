@@ -788,6 +788,8 @@ fun PollBubbleCard(
 fun FoldersManagerSheet(
   folders: List<ChatFolderDto>,
   chats: List<ChatDto>,
+  hiddenDefaultTabs: Set<String> = emptySet(),
+  onToggleDefaultTab: (com.example.ui.viewmodel.ChatFilterTab, Boolean) -> Unit = { _, _ -> },
   onSaveFolder: (SaveFolderRequest) -> Unit,
   onDeleteFolder: (Long) -> Unit,
   onDismiss: () -> Unit,
@@ -896,7 +898,11 @@ fun FoldersManagerSheet(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Text("مدیریت پوشه‌ها (${Formatters.formatInt(folders.size)}/۱۰)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text(
+          "مدیریت تب‌ها و پوشه‌ها",
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.Bold,
+        )
         if (folders.size < 10) {
           FilledTonalButton(onClick = { creatingNew = true }) {
             Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -905,6 +911,59 @@ fun FoldersManagerSheet(
           }
         }
       }
+
+      Text(
+        "تب‌های اصلی",
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(top = 4.dp),
+      )
+
+      com.example.ui.viewmodel.ChatFilterTab.entries.forEach { tab ->
+        val isAll = tab == com.example.ui.viewmodel.ChatFilterTab.ALL
+        val isVisible = isAll || tab.name !in hiddenDefaultTabs
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .heightIn(min = 52.dp)
+              .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(tab.label, fontWeight = FontWeight.Medium)
+              if (isAll) {
+                Text(
+                  "تب اصلی (غیرقابل حذف)",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+            }
+            Switch(
+              checked = isVisible,
+              enabled = !isAll,
+              onCheckedChange = { checked ->
+                if (!isAll) onToggleDefaultTab(tab, checked)
+              },
+            )
+          }
+        }
+      }
+
+      HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+      Text(
+        "پوشه‌های سفارشی (${Formatters.formatInt(folders.size)}/۱۰)",
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.primary,
+      )
+
       if (folders.isEmpty()) {
         Text(
           "هنوز پوشه سفارشی نساخته‌اید.",
