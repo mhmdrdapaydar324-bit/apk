@@ -1,0 +1,6 @@
+{
+  "name": "Cardinal",
+  "description": "پیام‌رسان کاردینال — پیام‌رسان سریع و امن با پشتیبانی از گفت‌وگوهای خصوصی، گروه‌ها، کانال‌ها، همگام‌سازی زنده و حریم خصوصی پیشرفته",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

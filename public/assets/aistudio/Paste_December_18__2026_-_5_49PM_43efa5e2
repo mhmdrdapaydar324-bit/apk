@@ -1,0 +1,1260 @@
+================================================================================
+  مستندات کامل و نهایی REST API v1 — پیام‌رسان کاردینال (Cardinal Messenger v3.0)
+================================================================================
+نسخه API        : v1 (منطبق با نسخه نهایی 3.0.0 سرور و اسکیما)
+تعداد اندپوینت‌ها: 61 اندپوینت کامل REST API v1 (+ اندپوینت‌های پنل مدیریت admin.php)
+دامنه رسمی      : https://best-zone.ir/messenger/api/v1
+فرمت داده       : application/json; charset=UTF-8
+پشتیبانی پلتفرم : Android (Kotlin/Java) • iOS (Swift) • Web • Desktop
+تاریخ تدوین     : 2026-12-18 (ممیزی مستقیم بر اساس کد واقعی بک‌اند PHP)
+================================================================================
+
+
+--------------------------------------------------------------------------------
+فهرست مطالب
+--------------------------------------------------------------------------------
+  بخش 1 : آدرس پایه (Base URL)، روش‌های مسیریابی و هدرهای استاندارد
+  بخش 2 : ساختار یکپارچه پاسخ‌ها (Success / Error Envelope) و احراز هویت
+  بخش 3 : قوانین حیاتی سیستم (صفر آپلود/دانلود، حریم خصوصی، دسترسی‌ها و محدودیت‌ها)
+  بخش 4 : مدل‌های استاندارد JSON (User, Chat, Message, Media, Ad, Session)
+  بخش 5 : مرجع کامل تمام 61 اندپوینت REST API v1 (در 8 گروه)
+            5.1 سلامت سرویس (Health)                        [1 اندپوینت]
+            5.2 احراز هویت و نشست‌های فعال (Auth)           [6 اندپوینت]
+            5.3 کاربران، مخاطبین، پروفایل و بلاک (Users)    [14 اندپوینت]
+            5.4 گفت‌وگوها، گروه‌ها و کانال‌ها (Chats)        [26 اندپوینت]
+            5.5 پیام‌ها، فوروارد و واکنش‌ها (Messages)      [7 اندپوینت]
+            5.6 همگام‌سازی زنده و لحظه‌ای (Sync)            [1 اندپوینت]
+            5.7 گزارش تخلفات کاربران (Reports)              [1 اندپوینت]
+            5.8 تبلیغات زنده و آمار (Ads)                   [3 اندپوینت]
+            (به همراه مسیر جایگزین POST /users/me/delete    [+1 = 60 عملیات])
+  بخش 6 : الگوی پیاده‌سازی کلاینت (کش محلی، تیک آبی و زرد v3.0، مسدودسازی چت و مدیا)
+  بخش 7 : فهرست کامل 47 کد خطا (error_code) و وضعیت HTTP
+  بخش 8 : مرجع عملیات تیک‌ها و مسدودسازی گروه/کانال در پنل مدیریت (admin.php)
+
+
+================================================================================
+بخش 1 : آدرس پایه (Base URL)، روش‌های مسیریابی و هدرهای استاندارد
+================================================================================
+
+1.1 روش‌های فراخوانی مسیرها (هر سه روش هم‌زمان فعال هستند):
+  روش اصلی (Clean REST با .htaccess):
+    https://best-zone.ir/messenger/api/v1/{route}
+    مثال: POST https://best-zone.ir/messenger/api/v1/auth/login
+
+  روش جایگزین 1 (Query Param — مناسب هاست‌های بدون mod_rewrite):
+    https://best-zone.ir/messenger/api/v1/index.php?route=/{route}
+    (پارامتر ?api=/{route} نیز به عنوان معادل پشتیبانی می‌شود)
+
+  روش جایگزین 2 (PATH_INFO):
+    https://best-zone.ir/messenger/api/v1/index.php/{route}
+
+1.2 جایگزینی متدهای PUT / PATCH / DELETE در شبکه‌ها یا فایروال‌های محدود:
+  اگر شبکه یا هاست متدهای PUT، PATCH یا DELETE را مسدود کرد، می‌توانید درخواست را
+  با متد POST بفرستید و یکی از این دو روش را اضافه کنید:
+    - هدر  : X-HTTP-Method-Override: PUT   (یا PATCH یا DELETE)
+    - کوئری: ?_method=DELETE               (یا PUT یا PATCH)
+
+1.3 هدرهای استاندارد درخواست:
+  Content-Type        : application/json; charset=UTF-8  (الزامی در درخواست‌های دارای بدنه)
+  Accept              : application/json
+  Authorization       : Bearer {RAW_TOKEN}               (در تمام مسیرهای نیازمند لاگین)
+  X-Auth-Token        : {RAW_TOKEN}                      (جایگزین در صورت حذف Authorization توسط هاست)
+  X-Device-Name       : Samsung Galaxy S24               (اختیاری — حداکثر 120 کاراکتر)
+  X-Platform          : android                          (مقادیر مجاز: web | android | ios | desktop | other)
+
+1.4 CORS و هدرهای امنیتی پاسخ سرور:
+  - پشتیبانی کامل از OPTIONS Preflight (کد 204)
+  - Cache-Control: no-store, no-cache, must-revalidate, max-age=0
+  - X-Content-Type-Options: nosniff | X-Frame-Options: SAMEORIGIN | Referrer-Policy: no-referrer
+
+
+================================================================================
+بخش 2 : ساختار یکپارچه پاسخ‌ها (Success / Error Envelope) و احراز هویت
+================================================================================
+
+2.1 ساختار پاسخ موفق (HTTP 200 یا 201):
+  {
+    "ok": true,
+    "message": "عملیات با موفقیت انجام شد.",
+    "data": { ... },
+    "server_time": "2026-12-18T14:30:00+03:30"
+  }
+
+2.2 ساختار پاسخ خطا (HTTP 4xx / 5xx):
+  {
+    "ok": false,
+    "error_code": "VALIDATION_ERROR",
+    "message": "توضیح فارسی خطا برای نمایش به کاربر",
+    "errors": {
+      "field_name": "توضیح خطای همان فیلد (اختیاری)"
+    },
+    "server_time": "2026-12-18T14:30:00+03:30"
+  }
+
+2.3 جزئیات احراز هویت و نشست‌ها:
+  - توکن 64 کاراکتری هگز (256-bit تصادفی) به صورت هش SHA-256 در دیتابیس ذخیره می‌شود.
+  - مدت اعتبار پیش‌فرض توکن: 60 روز (قابل تنظیم در messenger_db_config.php).
+  - حداکثر نشست فعال هم‌زمان برای هر کاربر: 15 دستگاه (قدیمی‌ترین نشست خودکار حذف می‌شود).
+  - با هر درخواست احراز هویت‌شده، زمان آخرین بازدید (last_seen_at) به‌روزرسانی می‌شود.
+  - در صورت دریافت HTTP 401 با کد UNAUTHORIZED، کلاینت باید توکن محلی را پاک کرده و
+    کاربر را به صفحه ورود هدایت کند.
+
+
+================================================================================
+بخش 3 : قوانین حیاتی سیستم (صفر آپلود/دانلود، حریم خصوصی، دسترسی‌ها و محدودیت‌ها)
+================================================================================
+
+3.1 سیاست اکید مدیا (Link-Only & Zero Auto-Download):
+  - آپلود مستقیم فایل (multipart/form-data یا $_FILES) به کلی ممنوع است و با
+    کد HTTP 415 و خطای DIRECT_UPLOAD_NOT_ALLOWED رد می‌شود.
+  - ارسال تصویر، ویدیو، صدا و سند فقط از طریق لینک مستقیم خارجی (http/https)
+    در فیلد media_url انجام می‌شود.
+  - کلاینت (اندروید / وب) هرگز نباید لینک مدیا را به صورت خودکار دانلود کند!
+    تمام فایل‌ها باید در حالت پیش‌فرض به صورت کارت/پیش‌نمایش تار (auto_download: false,
+    blur_by_default: true) نمایش داده شوند و تنها با کلیک کاربر بارگذاری یا دانلود شوند.
+  - آواتارهای سنگین: اگر avatar_size_bytes > 1048576 (بیش از 1 مگابایت) باشد،
+    فیلد avatar_is_heavy برابر true برگردانده می‌شود تا کلاینت آواتار را خودکار دانلود نکند.
+  - حفاظت SSRF: لینک‌های localhost، 127.0.0.1، ::1، IPهای شبکه خصوصی و دامنه‌های
+    .local / .internal و لینک‌های حاوی user:pass توسط سرور مسدود می‌شوند.
+
+3.2 پسوندهای پشتیبانی‌شده برای تشخیص خودکار (message_type = "auto"):
+  - تصویر (image_link): jpg, jpeg, jfif, png, webp, gif, bmp, avif  (SVG مسدود است)
+  - ویدیو (video_link): mp4, m4v, webm, mov, ogv, ogg, mkv, 3gp, m3u8
+  - فایل  (file_link) : pdf, zip, rar, 7z, tar, gz, apk, doc, docx, xls, xlsx,
+                        ppt, pptx, txt, csv, json, xml, epub, mp3, wav, m4a, flac, aac, opus
+
+3.3 نرمال‌سازی شماره موبایل و قوانین نام کاربری (Username):
+  - اعداد فارسی و عربی (۰-۹ / ٠-٩) خودکار به انگلیسی تبدیل می‌شوند.
+  - فرمت‌های ورودی 09123456789، 9123456789، 989123456789 و +989123456789 همگی به
+    فرمت استاندارد +989123456789 تبدیل می‌شوند.
+  - نام کاربری کاربران و کانال‌ها: باید با حرف انگلیسی شروع شود، بین 6 تا 32 کاراکتر
+    و شامل [a-z0-9_] باشد (آیدی‌های 2 تا 5 کاراکتری اختصاصی و رزرو مدیریت هستند).
+
+3.4 شش تنظیم حریم خصوصی (اعمال کامل در سمت سرور):
+  مقادیر مجاز برای همه: "everybody" | "contacts" | "nobody"
+    1. phone_privacy        (پیش‌فرض: contacts)  — اگر بیننده کاربر را در مخاطبین ذخیره
+                                                   کرده باشد، شماره همیشه نمایش داده می‌شود.
+    2. last_seen_privacy    (پیش‌فرض: everybody) — در صورت مخفی بودن: last_seen_hidden = true
+    3. avatar_privacy       (پیش‌فرض: everybody)
+    4. birthday_privacy     (پیش‌فرض: contacts)
+    5. forward_privacy      (پیش‌فرض: everybody) — مخفی کردن لینک/نام فرستنده اصلی در فوروارد
+    6. group_invite_privacy (پیش‌فرض: everybody) — کنترل افزودن مستقیم به گروه و کانال
+
+3.5 یازده کلید دسترسی گرانولار ادمین‌های گروه و کانال (ADMIN_PERMISSION_KEYS):
+    1. can_change_info      (ویرایش نام، توضیحات، آواتار و تنظیمات)
+    2. can_view_members     (مشاهده فهرست اعضا)
+    3. can_view_admins      (مشاهده فهرست مدیران)
+    4. can_pin_messages     (سنجاق / برداشتن سنجاق پیام)
+    5. can_post_messages    (انتشار پست در کانال)
+    6. can_edit_messages    (ویرایش پیام‌های دیگران)
+    7. can_delete_messages  (حذف پیام‌های دیگران)
+    8. can_invite_users     (افزودن عضو جدید)
+    9. can_invite_via_link  (مدیریت و بازتولید لینک دعوت خصوصی)
+   10. can_restrict_members (حذف و مسدود/رفع مسدودیت اعضا)
+   11. can_promote_members  (افزودن، ویرایش یا عزل سایر ادمین‌ها)
+  * قانون تفویض اکید: یک ادمین فقط می‌تواند دسترسی‌هایی را به ادمین جدید بدهد که
+    خودش آن‌ها را دارا باشد.
+
+3.6 چهار کلید دسترسی اعضای عادی گروه (member_permissions):
+    - can_view_members  (bool, پیش‌فرض: true)
+    - can_view_admins   (bool, پیش‌فرض: true)
+    - can_send_messages (bool, پیش‌فرض: true)
+    - can_add_members   (bool, پیش‌فرض: true)
+
+3.7 سقف‌ها و محدودیت‌های سراسری:
+  - سقف مالکیت گروه و کانال به ازای هر کاربر: حداکثر 20 عدد در مجموع (OWNED_LIMIT_REACHED).
+  - سقف افزودن مستقیم اعضا به هر گروه/کانال : حداکثر 200 عضو (MEMBER_ADD_LIMIT_200).
+    پس از 200 عضو، عضویت فقط از طریق جست‌وجوی کانال عمومی یا لینک دعوت خصوصی ممکن است.
+  - محدودیت نرخ ورود (Anti Brute-Force)    : 10 تلاش ناموفق در 10 دقیقه (HTTP 429 RATE_LIMITED).
+  - محدودیت نرخ ثبت‌نام                     : 8 درخواست در 1 ساعت به ازای هر IP (HTTP 429).
+  - حالت آهسته گروه (slow_mode_seconds)     : 0 | 10 | 30 | 60 | 300 | 900 | 3600 ثانیه.
+  - 16 ایموجی استاندارد واکنش (AVAILABLE_REACTIONS):
+    ❤️ 👍 👎 🔥 🥰 👏 🇮🇷 😁 🤔 🤯 😱 🤬 😢 🎉 🤩 💯
+  - سقف طول متن پیام: 4096 کاراکتر | کپشن مدیا: 1024 کاراکتر | بیوگرافی: 300 کاراکتر.
+
+
+================================================================================
+بخش 4 : مدل‌های استاندارد JSON
+================================================================================
+
+4.1 مدل User (کاربر):
+  {
+    "id": 12,
+    "full_name": "سارا احمدی",
+    "phone": "+989123456789",           // ممکن است بر اساس phone_privacy برابر null باشد
+    "username": "sara_dev",             // یا null
+    "bio": "توسعه‌دهنده اندروید",
+    "birth_date": "1998-05-14",         // YYYY-MM-DD یا null
+    "avatar_url": "https://.../a.jpg",  // یا null
+    "avatar_size_bytes": 184320,        // یا null
+    "avatar_is_heavy": false,           // true اگر > 1MB باشد
+    "avatar_color": "#A695E7",
+    "is_online": true,
+    "last_seen_at": "2026-12-18T14:29:10+03:30",
+    "last_seen_hidden": false,
+    "is_contact": true,                 // در نمایش به سایر کاربران
+    "inactive_delete_days": 30,
+    "group_invite_privacy": "everybody",
+    "phone_privacy": "nobody",           // پیش‌فرض هنگام ثبت‌نام: پنهان برای همه (v2.9)
+    "last_seen_privacy": "everybody",
+    "avatar_privacy": "everybody",
+    "birthday_privacy": "contacts",
+    "forward_privacy": "everybody",
+    "is_verified_blue": true,           // تیک آبی رسمی کاردینال (دائمی تا لغو توسط مدیریت — v3.0)
+    "is_premium_yellow": true,          // تیک زرد اشتراک ویژه کاردینال (فقط وقتی yellow_badge_expires_at معتبر و در آینده باشد — v3.0)
+    "yellow_badge_expires_at": "2027-01-17T14:29:10+03:30", // زمان انقضای تیک زرد (ISO-8601 یا null — v3.0)
+    "ban_type": "none",                 // none | full | mute_messages | mute_media | no_create
+    "ban_expires_at": null,
+    "created_at": "2026-10-01T10:00:00+03:30"
+  }
+
+4.2 مدل Chat (گفت‌وگو / گروه / کانال / پیام‌های ذخیره‌شده):
+  {
+    "id": 202,
+    "type": "group",                    // private | group | channel | saved
+    "title": "تیم توسعه کاردینال",
+    "description": "گروه برنامه‌نویسان",
+    "channel_username": null,           // یا آیدی بدون @
+    "is_public": true,
+    "is_mandatory": false,              // اگر true باشد عضو عادی نمی‌تواند خارج شود
+    "is_verified_blue": false,          // تیک آبی رسمی (در private از peer؛ در group/channel از خود چت — v3.0)
+    "is_premium_yellow": true,          // تیک زرد ویژه فعال (در group/channel شامل وراثت خودکار از مالک ویژه — v3.0)
+    "yellow_badge_expires_at": "2027-01-17T14:29:10+03:30", // انقضای تیک زرد (خود چت یا مالک — v3.0)
+    "yellow_badge_from_owner": true,    // true اگر تیک زرد گروه/کانال به دلیل اشتراک فعال مالک به ارث رسیده باشد (v3.0)
+    "is_banned": false,                 // true اگر گروه/کانال توسط مدیریت کل مسدود شده باشد (v3.0)
+    "ban_reason": null,                 // دلیل مسدودسازی گروه/کانال توسط مدیر کل یا null (v3.0)
+    "banned_at": null,                  // زمان مسدودسازی (ISO-8601 یا null — v3.0)
+    "invite_code": "AbCd1234EfGh5678",  // لینک دعوت: https://best-zone.ir/messenger/#join={invite_code}
+    "members_can_see_invite_link": false, // آیا اعضای عادی گروه/کانال خصوصی مجاز به دیدن لینک دعوت فعال هستند (v2.9)
+    "can_view_invite_link": true,         // true برای مدیران لینک یا اعضای عادی زمانی که لینک خصوصی برای اعضا باز باشد (v2.9)
+    "can_manage_invite_link": true,
+    "history_visible": true,            // نمایش تاریخچه قبل از عضویت برای اعضای جدید
+    "allow_glass_messages": true,       // اجازه ارسال پیام شیشه‌ای در کانال/گروه
+    "slow_mode_seconds": 0,             // 0 | 10 | 30 | 60 | 300 | 900 | 3600
+    "member_permissions": {
+      "can_view_members": true,
+      "can_view_admins": true,
+      "can_send_messages": true,
+      "can_add_members": true
+    },
+    "reactions_mode": "all",            // all | some | none
+    "allowed_reactions": ["❤️", "👍", "..."],
+    "sign_messages": false,             // نمایش نام نویسنده پست در کانال
+    "protect_content": false,           // ممنوعیت فوروارد و کپی محتوا
+    "can_post": true,
+    "my_role": "owner",                 // owner | admin | member
+    "my_permissions": { "can_change_info": true, "..." : true },
+    "avatar_url": null,
+    "avatar_size_bytes": null,
+    "avatar_is_heavy": false,
+    "avatar_color": "#7BC862",
+    "peer": null,                       // در type=private برابر آبجکت User طرف مقابل
+    "is_blocked_by_me": false,
+    "has_blocked_me": false,
+    "member_count": 42,
+    "online_count": 9,                  // فقط برای group
+    "is_muted": false,
+    "unread_count": 3,
+    "last_read_message_id": 401,
+    "max_peer_read_id": 403,
+    "max_peer_delivered_id": 405,
+    "pinned_message": {
+      "id": 401,
+      "sender_name": "محمدرضا",
+      "message_type": "text",
+      "preview_text": "متن خلاصه پیام سنجاق‌شده"
+    },
+    "last_message": {
+      "id": 405,
+      "sender_id": 4,
+      "sender_name": "آرش",
+      "message_type": "text",
+      "body": "سلام",
+      "preview_text": "سلام",
+      "is_mine": false,
+      "is_delivered": true,
+      "is_read": false,
+      "delivery_status": "delivered",   // sent (1 تیک) | delivered (2 تیک خاکستری) | read (2 تیک رنگی)
+      "created_at": "2026-12-18T14:20:00+03:30"
+    },
+    "typing_users": [ { "user_id": 4, "full_name": "آرش" } ],
+    "last_message_at": "2026-12-18T14:20:00+03:30",
+    "created_at": "2026-11-01T09:00:00+03:30"
+  }
+
+4.3 مدل Message (پیام) و Media:
+  {
+    "id": 405,
+    "chat_id": 202,
+    "sender_id": 12,
+    "sender": {
+      "id": 12,
+      "full_name": "سارا احمدی",
+      "username": "sara_dev",
+      "avatar_url": null,
+      "avatar_size_bytes": null,
+      "avatar_is_heavy": false,
+      "avatar_color": "#A695E7",
+      "is_verified_blue": true,         // تیک آبی رسمی فرستنده (v3.0)
+      "is_premium_yellow": true,        // تیک زرد ویژه فعال فرستنده (v3.0)
+      "yellow_badge_expires_at": "2027-01-17T14:29:10+03:30"
+    },
+    "message_type": "image_link",       // text | image_link | video_link | file_link | system | deleted
+    "body": "کپشن اختیاری یا متن پیام",
+    "media": {                          // null در پیام‌های متنی یا حذف‌شده
+      "url": "https://cdn.example.com/photo.jpg",
+      "type": "image",                  // image | video | file
+      "format": "jpg",
+      "mime": "image/jpeg",
+      "size_bytes": 245760,             // ممکن است null باشد
+      "filename": "photo.jpg",
+      "blur_by_default": true,
+      "auto_download": false
+    },
+    "reply_to_id": 401,                 // یا null
+    "reply_to": {
+      "id": 401,
+      "sender_id": 1,
+      "sender_name": "محمدرضا",
+      "message_type": "text",
+      "body": "متن پیام مرجع"
+    },
+    "forwarded_from": {                 // یا null
+      "user_id": 9,                     // ممکن است بر اساس forward_privacy برابر null باشد
+      "name": "نام نویسنده اصلی"
+    },
+    "reactions": [
+      { "emoji": "🔥", "count": 4, "reacted_by_me": true }
+    ],
+    "views_count": 18,                  // شمارش یکتا به ازای هر کاربر (جدول message_views)
+    "is_mine": true,
+    "is_delivered": true,
+    "is_read": true,
+    "delivery_status": "read",          // sent | delivered | read
+    "is_edited": false,
+    "is_deleted": false,
+    "edited_at": null,
+    "created_at": "2026-12-18T14:20:00+03:30"
+  }
+
+4.4 مدل Ad (تبلیغ زنده):
+  {
+    "id": 7,
+    "title": "عنوان تبلیغ",
+    "description": "توضیح کوتاه تبلیغ",
+    "image_url": "https://cdn.example.com/ad.png",  // یا null
+    "target_url": "https://example.com/offer",
+    "max_views": 1000,                  // null یعنی نامحدود
+    "views_count": 240,
+    "clicks_count": 31,
+    "created_at": "2026-12-18T10:00:00+03:30"
+  }
+
+4.5 مدل Session (نشست فعال):
+  {
+    "id": 15,
+    "device_name": "Samsung Galaxy S24",
+    "platform": "android",
+    "ip_address": "5.120.x.x",
+    "is_current": true,
+    "last_used_at": "2026-12-18T14:25:00+03:30",
+    "expires_at": "2027-02-16T14:25:00+03:30",
+    "created_at": "2026-12-18T10:00:00+03:30"
+  }
+
+
+================================================================================
+بخش 5 : مرجع کامل تمام 61 اندپوینت REST API v1
+================================================================================
+
+--------------------------------------------------------------------------------
+5.1 سلامت سرویس (Health Check) — [1 اندپوینت]
+--------------------------------------------------------------------------------
+
+[01] GET /health   (مسیر GET / نیز همین پاسخ را برمی‌گرداند)
+  احراز هویت : ندارد (عمومی)
+  توضیح      : بررسی سلامت API، وضعیت اتصال دیتابیس، نسخه سرور (3.0.0) و سیاست مدیا.
+  پاسخ 200   :
+    {
+      "app": "Cardinal",
+      "name_fa": "کاردینال",
+      "version": "3.0.0",
+      "api_version": "v1",
+      "base_url": "https://best-zone.ir/messenger",
+      "php_version": "8.x",
+      "database": "connected",
+      "database_auto_created": false,
+      "schema_version": "3.0.0",
+      "schema_auto_created": [],
+      "database_error": null,
+      "media_policy": {
+        "direct_upload_allowed": false,
+        "link_only": true,
+        "blur_by_default": true,
+        "zero_auto_download": true,
+        "avatar_heavy_threshold_bytes": 1048576,
+        "supported_types": ["image_link", "video_link", "file_link"]
+      }
+    }
+
+
+--------------------------------------------------------------------------------
+5.2 احراز هویت و مدیریت نشست‌ها (Authentication & Sessions) — [6 اندپوینت]
+--------------------------------------------------------------------------------
+
+[02] GET /auth/registration-status
+  احراز هویت : ندارد (عمومی)
+  توضیح      : بررسی باز بودن ظرفیت ثبت‌نام، تعداد باقی‌مانده و حداقل طول نام کاربری.
+  پاسخ 200   :
+    {
+      "registration_allowed": true,
+      "capacity_enabled": false,
+      "quota": 0,
+      "used": 0,
+      "remaining": null,
+      "inactive_purge_days": 30,
+      "min_username_length": 6
+    }
+
+[03] POST /auth/register
+  احراز هویت : ندارد (عمومی — محدودیت نرخ: 8 بار در ساعت برای هر IP)
+  توضیح      : ثبت‌نام کاربر جدید + ایجاد خودکار چت «پیام‌های ذخیره‌شده» + عضویت خودکار
+               در تمام گروه‌ها و کانال‌های اجباری (Mandatory).
+  بدنه JSON  :
+    {
+      "phone": "09123456789",          // الزامی
+      "full_name": "علی رضایی",         // الزامی (2 تا 120 کاراکتر)
+      "password": "secret123",         // الزامی (حداقل 6 تا 128 کاراکتر)
+      "username": "ali_rezaei",        // اختیاری (حداقل 6 کاراکتر، [a-z][a-z0-9_]{5,31})
+      "device_name": "Pixel 8",        // اختیاری
+      "platform": "android"            // اختیاری: web|android|ios|desktop|other
+    }
+  پاسخ 201   :
+    { "token": "...", "token_type": "Bearer", "expires_at": "...", "session_id": 15, "user": { ... } }
+  خطاها      : 422 VALIDATION_ERROR | 409 PHONE_ALREADY_EXISTS | 409 USERNAME_ALREADY_EXISTS |
+               403 REGISTRATION_LIMIT_REACHED | 429 RATE_LIMITED
+
+[04] POST /auth/login
+  احراز هویت : ندارد (عمومی — ضد Brute-Force: 10 تلاش ناموفق در 10 دقیقه)
+  بدنه JSON  :
+    {
+      "phone": "09123456789",          // الزامی
+      "password": "secret123",         // الزامی
+      "device_name": "Pixel 8",        // اختیاری
+      "platform": "android"            // اختیاری
+    }
+  پاسخ 200   :
+    { "token": "...", "token_type": "Bearer", "expires_at": "...", "session_id": 16, "user": { ... } }
+  خطاها      : 422 VALIDATION_ERROR | 401 INVALID_CREDENTIALS | 403 USER_BANNED | 429 RATE_LIMITED
+
+[05] POST /auth/logout
+  احراز هویت : Bearer Token
+  توضیح      : باطل کردن توکن نشست فعلی (کلاینت باید کش محلی پیام‌ها را هم پاک کند).
+  پاسخ 200   : { "logged_out": true }
+
+[06] GET /auth/sessions
+  احراز هویت : Bearer Token
+  توضیح      : دریافت فهرست تمام دستگاه‌ها و نشست‌های فعال منقضی‌نشده کاربر.
+  پاسخ 200   : { "sessions": [ Session, ... ] }
+
+[07] DELETE /auth/sessions/{id|others}
+  احراز هویت : Bearer Token
+  مسیر       : عدد شناسه نشست (مثلاً /auth/sessions/15) یا کلمه "others" برای بستن
+               همه نشست‌ها به جز دستگاه فعلی.
+  پاسخ 200   :
+    - با "others": { "revoked_count": 3 }
+    - با شناسه   : { "revoked_session_id": 15 }
+  خطاها      : 400 INVALID_SESSION_ID | 404 NOT_FOUND
+
+
+--------------------------------------------------------------------------------
+5.3 کاربران، پروفایل، مخاطبین، جست‌وجو، حضور و مسدودسازی (Users) — [14 اندپوینت]
+--------------------------------------------------------------------------------
+
+[08] GET /users/me
+  احراز هویت : Bearer Token
+  توضیح      : دریافت پروفایل کامل کاربر لاگین‌شده + آمار سقف مالکیت 20 گروه و کانال.
+  پاسخ 200   :
+    {
+      "user": { ...User, "owned_groups_channels_count": 3, "max_owned_groups_channels": 20 },
+      "owned_groups_channels_count": 3,
+      "max_owned_groups_channels": 20
+    }
+
+[09] PUT /users/me   (متدهای PATCH و POST نیز پذیرفته می‌شوند)
+  احراز هویت : Bearer Token
+  توضیح      : ویرایش پروفایل، لینک آواتار و هر 6 تنظیم حریم خصوصی (همه فیلدها اختیاری).
+  بدنه JSON  :
+    {
+      "full_name": "نام جدید",
+      "bio": "بیوگرافی جدید (حداکثر 300 کاراکتر)",
+      "username": "new_handle",        // یا null / "" برای حذف آیدی
+      "avatar_url": "https://.../a.jpg", // یا null / "" برای حذف عکس
+      "birth_date": "1998-05-14",      // YYYY-MM-DD یا null
+      "phone_privacy": "nobody",           // پیش‌فرض هنگام ثبت‌نام: پنهان برای همه (v2.9)     // everybody | contacts | nobody
+      "last_seen_privacy": "everybody",
+      "avatar_privacy": "everybody",
+      "birthday_privacy": "contacts",
+      "forward_privacy": "everybody",
+      "group_invite_privacy": "everybody"
+    }
+  پاسخ 200   : { "user": User }
+  خطاها      : 422 VALIDATION_ERROR
+
+[10] DELETE /users/me
+[11] POST /users/me/delete   (مسیر جایگزین برای کلاینت‌هایی که DELETE با بدنه ارسال نمی‌کنند)
+  احراز هویت : Bearer Token
+  توضیح      : حذف دائمی و غیرقابل بازگشت حساب کاربری و کل داده‌ها پس از تأیید رمز عبور.
+  بدنه JSON  : { "password": "current_password" }
+  پاسخ 200   : { "deleted": true }
+  خطاها      : 422 VALIDATION_ERROR | 403 INVALID_PASSWORD
+
+[12] PUT /users/me/password   (متدهای PATCH و POST نیز پذیرفته می‌شوند)
+  احراز هویت : Bearer Token
+  بدنه JSON  :
+    {
+      "current_password": "old_password",  // الزامی
+      "new_password": "new_password123",   // الزامی (حداقل 6 کاراکتر)
+      "revoke_other_sessions": true        // اختیاری: بستن همه دستگاه‌های دیگر
+    }
+  پاسخ 200   : { "password_changed": true }
+  خطاها      : 422 VALIDATION_ERROR | 401 INVALID_PASSWORD
+
+[13] PUT /users/me/phone   (متدهای PATCH و POST نیز پذیرفته می‌شوند)
+  احراز هویت : Bearer Token
+  توضیح      : تغییر شماره موبایل حساب پس از تأیید رمز عبور فعلی.
+  بدنه JSON  :
+    {
+      "current_password": "my_password",   // الزامی
+      "new_phone": "09129998877"           // الزامی
+    }
+  پاسخ 200   : { "user": User }
+  خطاها      : 422 VALIDATION_ERROR | 401 INVALID_PASSWORD | 409 PHONE_ALREADY_EXISTS
+
+[14] GET /users/contacts?q={query}&limit={60}
+  احراز هویت : Bearer Token
+  پارامترها  : q (اختیاری: جست‌وجو در نام، نام دلخواه، شماره و آیدی) | limit (5 تا 100، پیش‌فرض 60)
+  توضیح      : دریافت فهرست مخاطبین ذخیره‌شده در دفترچه شخصی کاربر.
+  پاسخ 200   :
+    {
+      "contacts": [
+        { ...User, "is_contact": true, "custom_name": "دوست", "original_full_name": "...", "saved_at": "..." }
+      ]
+    }
+
+[15] POST /users/contacts
+  احراز هویت : Bearer Token
+  توضیح      : افزودن یا به‌روزرسانی مخاطب در دفترچه مخاطبین با یکی از فیلدهای user_id، phone یا username.
+  بدنه JSON  :
+    {
+      "phone": "09120000002",          // یکی از phone | username | user_id الزامی است
+      "username": "sara_dev",
+      "user_id": 2,
+      "custom_name": "سارا همکار"      // اختیاری (حداکثر 120 کاراکتر)
+    }
+  پاسخ 201   : { "contact": User }
+  خطاها      : 422 VALIDATION_ERROR | 404 USER_NOT_FOUND | 400 BAD_REQUEST
+
+[16] DELETE /users/contacts/{id}
+  احراز هویت : Bearer Token
+  توضیح      : حذف کاربر با شناسه id از فهرست مخاطبین ذخیره‌شده.
+  پاسخ 200   : { "deleted_contact_id": 2 }
+
+[17] GET /users/search?q={query}&limit={25}
+  احراز هویت : Bearer Token
+  پارامترها  : q (اختیاری) | limit (1 تا 50، پیش‌فرض 25)
+  توضیح      : سیاست حریم خصوصی محور: اگر q خالی باشد، فقط مخاطبین ذخیره‌شده برگردانده
+               می‌شوند (غریبه‌ها هرگز خودکار لیست نمی‌شوند). با وارد کردن q، در مخاطبین
+               جست‌وجو می‌شود و همچنین تطابق دقیق شماره موبایل یا @username در کل سیستم می‌یابد.
+  پاسخ 200   : { "users": [ User, ... ] }
+
+[18] GET /users/blocked
+  احراز هویت : Bearer Token
+  توضیح      : دریافت فهرست کاربران مسدودشده توسط کاربر فعلی.
+  پاسخ 200   : { "blocked_users": [ { ...User, "blocked_at": "..." } ] }
+
+[19] POST /users/heartbeat
+  احراز هویت : Bearer Token
+  توضیح      : ثبت حضور آنلاین کاربر (به‌روزرسانی last_seen_at).
+  پاسخ 200   : { "is_online": true, "last_seen_at": "..." }
+
+[20] POST /users/{id}/block
+  احراز هویت : Bearer Token
+  توضیح      : مسدود کردن کاربر {id} در گفت‌وگوهای خصوصی.
+  پاسخ 200   : { "blocked_user_id": 2, "is_blocked": true }
+  خطاها      : 400 BAD_REQUEST | 404 USER_NOT_FOUND
+
+[21] DELETE /users/{id}/block
+  احراز هویت : Bearer Token
+  توضیح      : رفع مسدودیت کاربر {id}.
+  پاسخ 200   : { "unblocked_user_id": 2, "is_blocked": false }
+
+[22] GET /users/{id}
+  احراز هویت : Bearer Token
+  توضیح      : مشاهده پروفایل عمومی کاربر {id} با اعمال کامل قوانین حریم خصوصی و وضعیت بلاک.
+  پاسخ 200   : { "user": { ...User, "is_blocked_by_me": false, "has_blocked_me": false } }
+  خطاها      : 404 USER_NOT_FOUND
+
+
+--------------------------------------------------------------------------------
+5.4 گفت‌وگوها، گروه‌ها، کانال‌ها، ادمین‌ها، لینک دعوت و بن (Chats) — [26 اندپوینت]
+--------------------------------------------------------------------------------
+
+[23] GET /chats
+  احراز هویت : Bearer Token
+  توضیح      : دریافت فهرست کامل گفت‌وگوهای کاربر (خصوصی، گروه، کانال، پیام‌های ذخیره‌شده)
+               به ترتیب جدیدترین پیام + ثبت خودکار تحویل پیام‌ها (2 تیک خاکستری).
+  پاسخ 200   : { "chats": [ Chat, ... ] }
+
+[24] POST /chats/private
+  احراز هویت : Bearer Token
+  توضیح      : شروع گفت‌وگوی خصوصی جدید یا بازیابی گفت‌وگوی قبلی (اگر peer خود کاربر باشد،
+               «پیام‌های ذخیره‌شده» بازمی‌گردد). یکی از 3 فیلد زیر الزامی است:
+  بدنه JSON  :
+    {
+      "peer_user_id": 2,               // یا
+      "phone": "09120000002",          // یا
+      "username": "sara_dev"
+    }
+  پاسخ 200/201: { "chat": Chat, "created": true }
+  خطاها      : 422 VALIDATION_ERROR | 422 INVALID_PHONE | 404 USER_NOT_FOUND
+
+[25] POST /chats/group
+  احراز هویت : Bearer Token
+  توضیح      : ساخت گروه جدید (دارای سقف مالکیت 20 گروه/کانال + لینک دعوت خودکار).
+  بدنه JSON  :
+    {
+      "title": "گروه تیم فنی",          // الزامی (2 تا 150 کاراکتر)
+      "description": "توضیحات گروه",    // اختیاری (حداکثر 500 کاراکتر)
+      "avatar_url": "https://.../g.png",// اختیاری (لینک مستقیم تصویر)
+      "is_public": false,              // اختیاری (پیش‌فرض: false)
+      "member_ids": [2, 3, 5]          // اختیاری (حداکثر 200 عضو با رعایت group_invite_privacy)
+    }
+  پاسخ 201   : { "chat": Chat }
+  خطاها      : 422 VALIDATION_ERROR | 403 USER_RESTRICTED | 403 OWNED_LIMIT_REACHED
+
+[26] POST /chats/channel
+  احراز هویت : Bearer Token
+  توضیح      : ساخت کانال جدید (دارای سقف مالکیت 20 گروه/کانال + لینک دعوت خودکار).
+  بدنه JSON  :
+    {
+      "title": "اخبار کاردینال",         // الزامی (2 تا 150 کاراکتر)
+      "description": "توضیحات کانال",   // اختیاری (حداکثر 500 کاراکتر)
+      "avatar_url": "https://.../c.png",// اختیاری
+      "username": "telelink_news",     // اختیاری (معادل: channel_username — حداقل 6 کاراکتر)
+      "is_public": true,               // اختیاری (پیش‌فرض: true)
+      "subscriber_ids": [2, 3]         // اختیاری (معادل: member_ids — حداکثر 200 نفر)
+    }
+  پاسخ 201   : { "chat": Chat }
+  خطاها      : 422 VALIDATION_ERROR | 409 CHANNEL_USERNAME_EXISTS |
+               403 USER_RESTRICTED | 403 OWNED_LIMIT_REACHED
+
+[27] GET /channels/discover?q={query}&limit={30}
+  احراز هویت : Bearer Token
+  پارامترها  : q (اختیاری: جست‌وجو در عنوان، آیدی و توضیحات) | limit (1 تا 50، پیش‌فرض 30)
+  توضیح      : کشف و جست‌وجوی کانال‌های عمومی به ترتیب بیشترین تعداد مشترک.
+  پاسخ 200   :
+    {
+      "channels": [
+        {
+          "id": 303, "type": "channel", "title": "...", "description": "...",
+          "channel_username": "telelink_news", "avatar_url": null, "avatar_color": "#...",
+          "subscriber_count": 1850, "is_joined": false, "created_at": "..."
+        }
+      ]
+    }
+
+[28] POST /chats/{id}/join   (کانال عمومی یا گروه عمومی — v2.9)
+  احراز هویت : Bearer Token
+  توضیح      : عضویت در کانال عمومی {id} (در صورت بن بودن در chat_bans رد می‌شود).
+  پاسخ 200   : { "chat": Chat }
+  خطاها      : 404 NOT_FOUND | 403 FORBIDDEN (کانال خصوصی) | 403 BANNED_FROM_CHAT
+
+[29] POST /chats/{id}/leave
+  احراز هویت : Bearer Token
+  توضیح      : خروج از گروه یا کانال {id} (برای چت‌های اجباری is_mandatory=true مسدود است).
+  پاسخ 200   : { "left_chat_id": 303 }
+  خطاها      : 404 NOT_FOUND | 403 MANDATORY_CHAT
+
+[30] GET /chats/{id}
+  احراز هویت : Bearer Token
+  توضیح      : دریافت جزئیات کامل گفت‌وگو به همراه فهرست اعضا (با اعمال member_permissions
+               برای اعضای عادی) و تعداد کاربران مسدودشده (banned_count برای مدیران).
+  پاسخ 200   :
+    {
+      "chat": {
+        ...Chat,
+        "banned_count": 2,
+        "members": [
+          { ...User, "role": "owner|admin|member", "permissions": {...}, "promoted_by": null, "joined_at": "..." }
+        ]
+      }
+    }
+  خطاها      : 403 FORBIDDEN | 404 NOT_FOUND
+
+[31] PUT /chats/{id}   (متد PATCH نیز پذیرفته می‌شود)
+  احراز هویت : Bearer Token (نیازمند دسترسی can_change_info در گروه/کانال)
+  توضیح      : به‌روزرسانی اطلاعات و تمام تنظیمات مدیریتی گروه یا کانال (همه فیلدها اختیاری):
+  بدنه JSON  :
+    {
+      "title": "نام جدید",
+      "description": "توضیحات جدید",
+      "avatar_url": "https://.../new.png",   // یا null برای حذف
+      "is_public": true,
+      "channel_username": "new_channel_id",  // یا null / "" برای حذف
+      "history_visible": true,               // نمایش تاریخچه قبلی برای اعضای جدید
+      "allow_glass_messages": true,
+      "slow_mode_seconds": 30,               // 0 | 10 | 30 | 60 | 300 | 900 | 3600
+      "member_permissions": {
+        "can_view_members": true,
+        "can_view_admins": true,
+        "can_send_messages": true,
+        "can_add_members": false
+      },
+      "reactions_mode": "some",              // all | some | none
+      "allowed_reactions": ["❤️", "👍", "🔥"],
+      "sign_messages": true,                 // نمایش نام ادمین پای پست‌های کانال
+      "protect_content": true                // جلوگیری از فوروارد و کپی پیام‌ها
+    }
+  پاسخ 200   : { "chat": Chat }
+  خطاها      : 403 FORBIDDEN | 422 VALIDATION_ERROR | 409 CHANNEL_USERNAME_EXISTS
+
+[32] DELETE /chats/{id}
+  احراز هویت : Bearer Token
+  توضیح      : حذف گفت‌وگوی خصوصی از لیست کاربر یا خروج از گروه/کانال (پیام‌های ذخیره‌شده
+               و چت‌های اجباری قابل حذف نیستند).
+  پاسخ 200   : { "deleted_chat_id": 101 }
+  خطاها      : 404 NOT_FOUND | 400 BAD_REQUEST | 403 MANDATORY_CHAT
+
+[33] POST /chats/{id}/members
+  احراز هویت : Bearer Token (نیازمند can_invite_users یا can_add_members در گروه)
+  توضیح      : افزودن مستقیم یک یا چند عضو به گروه/کانال (تا سقف 200 عضو، با اعمال
+               group_invite_privacy و بررسی عدم بن بودن در chat_bans).
+  بدنه JSON  :
+    {
+      "user_ids": [5, 6],              // یا
+      "user_id": 5,                    // یا
+      "phone": "09120000005"
+    }
+  پاسخ 200   : { "added_user_ids": [5, 6], "blocked_count": 0 }
+  خطاها      : 403 FORBIDDEN | 403 MEMBER_ADD_LIMIT_200 | 403 INVITE_PRIVACY_BLOCKED | 422 VALIDATION_ERROR
+
+[34] DELETE /chats/{id}/members/{uid}
+  احراز هویت : Bearer Token
+  توضیح      : اخراج عضو {uid} از گروه/کانال (نیازمند can_restrict_members) یا خروج خودکاربر
+               اگر uid برابر شناسه خود کاربر باشد.
+  پاسخ 200   : { "removed_user_id": 5 }
+  خطاها      : 403 FORBIDDEN | 403 MANDATORY_CHAT | 404 NOT_FOUND
+
+[35] POST /chats/{id}/admins
+  احراز هویت : Bearer Token (مالک یا ادمین دارای can_promote_members)
+  توضیح      : ارتقای عضو به ادمین با 11 دسترسی گرانولار (محدود به دسترسی‌های خودِ ارتقادهنده)
+               یا عزل ادمین با role = "member".
+  بدنه JSON  :
+    {
+      "user_id": 5,                    // الزامی
+      "role": "admin",                 // "admin" | "member"
+      "permissions": {                 // الزامی هنگام role = "admin" (حداقل 1 مورد true)
+        "can_change_info": false,
+        "can_view_members": true,
+        "can_view_admins": true,
+        "can_pin_messages": true,
+        "can_post_messages": true,
+        "can_edit_messages": false,
+        "can_delete_messages": true,
+        "can_invite_users": true,
+        "can_invite_via_link": true,
+        "can_restrict_members": true,
+        "can_promote_members": false
+      }
+    }
+  پاسخ 200   : { "user_id": 5, "role": "admin", "permissions": {...}, "promoted_by": 1 }
+  خطاها      : 403 FORBIDDEN | 400 BAD_REQUEST | 404 NOT_FOUND | 422 VALIDATION_ERROR
+
+[36] POST /chats/{id}/transfer-owner
+  احراز هویت : Bearer Token (انحصاراً مالک فعلی — role = owner)
+  توضیح      : انتقال تراکنشی مالکیت گروه/کانال به یکی از اعضا (مالک قبلی به ادمین با
+               دسترسی کامل تبدیل می‌شود؛ سقف 20 مالکیت برای کاربر مقصد بررسی می‌شود).
+  بدنه JSON  : { "target_user_id": 5 }   (فیلد user_id نیز پذیرفته می‌شود)
+  پاسخ 200   : { "new_owner_id": 5 }
+  خطاها      : 403 FORBIDDEN | 403 TARGET_OWNED_LIMIT_REACHED | 404 NOT_FOUND | 422 VALIDATION_ERROR
+
+[37] POST /chats/{id}/invite-link
+  احراز هویت : Bearer Token (دارای can_invite_via_link یا can_invite_users یا can_change_info)
+  توضیح      : باطل کردن کد دعوت قبلی و ساخت کد دعوت خصوصی جدید.
+  پاسخ 200   : { "chat_id": 202, "invite_code": "NewCode987654321" }
+  خطاها      : 403 FORBIDDEN
+
+[38] POST /chats/invite/{code}
+  احراز هویت : Bearer Token
+  توضیح      : عضویت در گروه یا کانال خصوصی/عمومی با استفاده از کد دعوت {code}.
+  پاسخ 200   : { "chat": Chat }
+  خطاها      : 422 INVALID_INVITE | 404 INVITE_NOT_FOUND | 403 BANNED_FROM_CHAT
+
+[39] GET /chats/{id}/bans
+  احراز هویت : Bearer Token (فقط owner یا admin)
+  توضیح      : دریافت فهرست کاربران مسدودشده در گروه یا کانال {id}.
+  پاسخ 200   :
+    {
+      "chat_id": 202,
+      "banned_users": [
+        { ...User, "reason": "ارسال هرزنامه", "banned_by_name": "محمدرضا", "banned_at": "..." }
+      ]
+    }
+  خطاها      : 403 FORBIDDEN
+
+[40] POST /chats/{id}/bans
+  احراز هویت : Bearer Token (نیازمند can_restrict_members)
+  توضیح      : اخراج و مسدودسازی دائمی کاربر در گروه/کانال {id} (جلوگیری از عضویت مجدد).
+  بدنه JSON  :
+    {
+      "user_id": 8,                    // الزامی
+      "reason": "ارسال تبلیغات"         // اختیاری
+    }
+  پاسخ 200   : { "chat_id": 202, "banned_user_id": 8 }
+  خطاها      : 403 FORBIDDEN | 422 VALIDATION_ERROR
+
+[41] DELETE /chats/{id}/bans/{uid}
+  احراز هویت : Bearer Token (نیازمند can_restrict_members)
+  توضیح      : رفع مسدودیت (Unban) کاربر {uid} از گروه/کانال {id}.
+  پاسخ 200   : { "chat_id": 202, "unbanned_user_id": 8 }
+  خطاها      : 403 FORBIDDEN
+
+[42] POST /chats/{id}/read
+  احراز هویت : Bearer Token
+  توضیح      : ثبت وضعیت خوانده‌شدن پیام‌ها تا شناسه مشخص‌شده (باعث 2 تیک رنگی برای فرستنده می‌شود).
+  بدنه JSON  : { "last_read_message_id": 405 }   // اختیاری؛ در صورت حذف، آخرین پیام چت ثبت می‌شود
+  پاسخ 200   : { "chat_id": 202, "last_read_message_id": 405, "unread_count": 0 }
+  خطاها      : 403 FORBIDDEN
+
+[43] POST /chats/{id}/typing
+  احراز هویت : Bearer Token
+  توضیح      : ارسال یا لغو وضعیت «در حال نوشتن...» (مدت اعتبار پیش‌فرض 6 ثانیه).
+  بدنه JSON  : { "is_typing": true }   // اختیاری (پیش‌فرض: true)
+  پاسخ 200   : { "chat_id": 202, "is_typing": true }
+  خطاها      : 403 FORBIDDEN
+
+[44] POST /chats/{id}/mute
+  احراز هویت : Bearer Token
+  توضیح      : بی‌صدا یا باصدا کردن اعلان‌های گفت‌وگو (در صورت ارسال نکردن is_muted، وضعیت تغییر می‌کند).
+  بدنه JSON  : { "is_muted": true }    // اختیاری
+  پاسخ 200   : { "chat_id": 202, "is_muted": true }
+  خطاها      : 403 FORBIDDEN
+
+[45] POST /chats/{id}/pin
+  احراز هویت : Bearer Token (در گروه/کانال نیازمند can_pin_messages)
+  توضیح      : سنجاق کردن یک پیام در بالای گفت‌وگو.
+  بدنه JSON  : { "message_id": 401 }   // الزامی
+  پاسخ 200   : { "pinned_message": { "id": 401, "sender_name": "...", "message_type": "text", "preview_text": "..." } }
+  خطاها      : 403 FORBIDDEN | 404 NOT_FOUND | 422 VALIDATION_ERROR
+
+[46] DELETE /chats/{id}/pin
+  احراز هویت : Bearer Token (در گروه/کانال نیازمند can_pin_messages)
+  توضیح      : برداشتن پیام سنجاق‌شده در گفت‌وگو.
+  پاسخ 200   : { "pinned_message": null }
+  خطاها      : 403 FORBIDDEN
+
+[47] GET /chats/{id}/media?type={all|image|video|file}&limit={50}
+  احراز هویت : Bearer Token
+  پارامترها  : type (all | image | video | file — پیش‌فرض all) | limit (1 تا 100، پیش‌فرض 50)
+  توضیح      : دریافت گالری لینک‌های مدیای اشتراک‌گذاری‌شده در گفت‌وگو (با احترام به تاریخچه پاک‌شده).
+  پاسخ 200   : { "chat_id": 202, "filter": "all", "count": 5, "media_messages": [ Message, ... ] }
+  خطاها      : 403 FORBIDDEN
+
+[48] POST /chats/{id}/clear-history
+  احراز هویت : Bearer Token
+  توضیح      : پاک کردن تاریخچه پیام‌های گفت‌وگو (در چت خصوصی امکان پاکسازی دوطرفه با for_both: true).
+  بدنه JSON  : { "for_both": false }   // اختیاری (فقط در type=private روی هر دو طرف اثر می‌گذارد)
+  پاسخ 200   : { "chat_id": 101, "cleared_before_message_id": 1002, "for_both": false }
+  خطاها      : 404 NOT_FOUND
+
+
+--------------------------------------------------------------------------------
+5.5 پیام‌ها، جست‌وجو، فوروارد، ویرایش، حذف و واکنش‌ها (Messages) — [7 اندپوینت]
+--------------------------------------------------------------------------------
+
+[49] GET /chats/{id}/messages?limit={40}&before_id={0}&after_id={0}&since_edited_at={iso}
+  احراز هویت : Bearer Token
+  پارامترها  :
+    - limit           : 1 تا 100 (پیش‌فرض 40)
+    - before_id       : دریافت پیام‌های قدیمی‌تر (اسکرول به بالا / Pagination)
+    - after_id        : [ارتقای v2.9] دریافت فقط پیام‌های جدیدتر از آخرین پیام کش‌شده (Delta Sync)
+    - since_edited_at : [ارتقای v2.9] زمان sync_time قبلی (ISO-8601) — هنگام ارسال همراه با
+                        after_id، هر پیام قدیمی‌تر (id <= after_id) که ویرایش یا حذف شده باشد
+                        در آرایه updated_messages بازگردانده می‌شود!
+  توضیح      : به طور خودکار تحویل (تیک دوم) و بازدید یکتای پیام‌ها (message_views) را ثبت می‌کند
+               و محدودیت‌های cleared_before_message_id و history_visible را اعمال می‌نماید.
+  پاسخ 200   :
+    {
+      "chat_id": 202,
+      "is_delta": true,                // true وقتی after_id > 0 باشد
+      "messages": [ Message, ... ],    // پیام‌های جدید (در دلتا ممکن است [] باشد)
+      "updated_messages": [ ... ],     // پیام‌های کش‌شده که در زمان آفلاین ویرایش/حذف شده‌اند
+      "cleared_before_message_id": 0,  // اگر > 0 بود، پیام‌های محلی <= این مقدار حذف شوند
+      "has_more": false,               // اگر در حالت after_id برابر true بود -> دریافت تازه با limit=40
+      "oldest_id": 406,
+      "newest_id": 406,
+      "max_peer_read_id": 405,
+      "max_peer_delivered_id": 406,
+      "sync_time": "2026-12-18T14:30:00+03:30"
+    }
+  خطاها      : 403 FORBIDDEN
+
+[50] POST /chats/{id}/messages
+  احراز هویت : Bearer Token
+  توضیح      : ارسال پیام متنی یا لینک مستقیم تصویر / ویدیو / فایل (با بررسی قفل سراسری،
+               محدودیت کاربر، بلاک، حالت آهسته، دسترسی گروه/کانال و فیلتر کلمات غیرمجاز).
+  بدنه JSON (پیام متنی):
+    {
+      "message_type": "text",          // اختیاری؛ پیش‌فرض text (اگر media_url باشد: auto)
+      "body": "سلام **دنیا**!",         // الزامی در پیام متنی (حداکثر 4096 کاراکتر)
+      "reply_to_id": 401               // اختیاری
+    }
+  بدنه JSON (لینک تصویر / ویدیو / فایل):
+    {
+      "message_type": "auto",          // auto | image_link | video_link | file_link (یا image|video|file)
+      "media_url": "https://cdn.example.com/pic.png",  // الزامی (http/https عمومی)
+      "body": "کپشن اختیاری",           // معادل: caption (حداکثر 1024 کاراکتر)
+      "reply_to_id": 401               // اختیاری
+    }
+  پاسخ 201   : { "message": Message }
+  خطاها      : 403 FORBIDDEN | 403 CHANNEL_READ_ONLY | 403 GROUP_SEND_DISABLED | 403 USER_BLOCKED |
+               403 GLOBAL_LOCKDOWN | 403 USER_RESTRICTED | 429 SLOW_MODE_ACTIVE (errors.wait_seconds) |
+               415 DIRECT_UPLOAD_NOT_ALLOWED | 422 VALIDATION_ERROR | 422 MEDIA_URL_REQUIRED |
+               422 INVALID_MEDIA_URL | 422 INVALID_MESSAGE_TYPE | 422 FORBIDDEN_WORD
+
+
+  --- نوع پیام جدید v2.9: اشتراک‌گذاری مخاطب (message_type = "contact") ---
+  بدنه JSON:
+    { "message_type": "contact", "contact_user_id": 3, "reply_to_id": null }
+  قانون سخت‌گیرانه حریم خصوصی سمت سرور (v2.9):
+    - فقط زمانی مجاز است که: (۱) فرستنده مخاطب خودش را ارسال کند، یا (۲) فرستنده قبلاً شماره آن کاربر را در دفترچه مخاطبین ذخیره کرده باشد (`user_contacts.has_phone_access = 1`)، یا (۳) حریم خصوصی شماره آن کاربر (`phone_privacy`) روی `"everybody"` باز باشد.
+    - در غیر این صورت سرور خطای `403 CONTACT_SHARE_FORBIDDEN` برمی‌گرداند.
+    - در پاسخ، فیلد `message.contact` شامل `{ user_id, full_name, phone, username, avatar_color }` و متن قابل خواندن در `message.body` بازگردانده می‌شود.
+    - فوروارد کارت مخاطب (`POST /chats/{id}/messages/forward`) نیز همین قاعده حریم خصوصی را دوباره بررسی می‌کند.
+
+[51] GET /chats/{id}/messages/search?q={query}&limit={30}
+  احراز هویت : Bearer Token
+  پارامترها  : q (متن جست‌وجو در متن پیام، لینک مدیا و نام فایل media_filename) | limit (1 تا 50)
+  توضیح      : جست‌وجوی ایمن داخل گفت‌وگو با اعمال کامل cleared_before و history_visible.
+  پاسخ 200   : { "chat_id": 202, "query": "کاردینال", "count": 2, "messages": [ Message, ... ] }
+  خطاها      : 403 FORBIDDEN
+
+[52] POST /chats/{id}/messages/forward
+  احراز هویت : Bearer Token
+  توضیح      : فوروارد پیام از یک گفت‌وگو به گفت‌وگوی مقصد {id} (با اعمال protect_content،
+               forward_privacy، slow_mode_seconds، mute_media و قفل سراسری).
+  بدنه JSON  : { "message_id": 405 }   (فیلد from_message_id نیز پذیرفته می‌شود)
+  پاسخ 201   : { "message": Message }
+  خطاها      : 403 FORBIDDEN | 403 CONTENT_PROTECTED | 403 CHANNEL_READ_ONLY |
+               403 GROUP_SEND_DISABLED | 403 USER_BLOCKED | 403 USER_RESTRICTED |
+               403 GLOBAL_LOCKDOWN | 429 SLOW_MODE_ACTIVE | 404 NOT_FOUND | 422 VALIDATION_ERROR
+
+[53] POST /messages/{id}/reactions
+  احراز هویت : Bearer Token
+  توضیح      : افزودن یا حذف (Toggle) یک واکنش ایموجی روی پیام {id} (با بررسی reactions_mode
+               و allowed_reactions).
+  بدنه JSON  : { "emoji": "🔥" }
+  پاسخ 200   :
+    {
+      "message_id": 405,
+      "action": "added",               // "added" | "removed"
+      "emoji": "🔥",
+      "reactions": [ { "emoji": "🔥", "count": 2, "reacted_by_me": true } ]
+    }
+  خطاها      : 404 NOT_FOUND | 403 FORBIDDEN | 403 REACTIONS_DISABLED |
+               403 REACTION_NOT_ALLOWED | 422 VALIDATION_ERROR
+
+[54] PUT /messages/{id}   (متد PATCH نیز پذیرفته می‌شود)
+  احراز هویت : Bearer Token (فرستنده پیام یا ادمین دارای can_edit_messages)
+  توضیح      : ویرایش متن پیام یا کپشن مدیا (با بررسی فیلتر کلمات غیرمجاز، قفل سراسری و mute).
+  بدنه JSON  : { "body": "متن ویرایش‌شده" }
+  پاسخ 200   : { "message": Message }
+  خطاها      : 404 NOT_FOUND | 403 FORBIDDEN | 403 GLOBAL_LOCKDOWN | 403 USER_RESTRICTED |
+               400 BAD_REQUEST (پیام سیستمی) | 422 VALIDATION_ERROR | 422 FORBIDDEN_WORD
+
+[55] DELETE /messages/{id}
+  احراز هویت : Bearer Token (فرستنده پیام یا ادمین دارای can_delete_messages)
+  توضیح      : حذف نرم پیام (پاکسازی کامل body و تمام متادیتای مدیا + برداشتن خودکار سنجاق
+               در صورت سنجاق بودن + ثبت edited_at جهت همگام‌سازی فوری در کلاینت‌های دیگر).
+  پاسخ 200   : { "deleted_message_id": 405, "chat_id": 202 }
+  خطاها      : 404 NOT_FOUND | 403 FORBIDDEN
+
+
+--------------------------------------------------------------------------------
+5.6 همگام‌سازی زنده و لحظه‌ای (Delta Sync Polling) — [1 اندپوینت]
+--------------------------------------------------------------------------------
+
+[56] GET /sync?since_message_id={id}&active_chat_id={cid}&since_edited_at={iso}
+  احراز هویت : Bearer Token
+  پارامترها  :
+    - since_message_id : بالاترین شناسه پیامی که کلاینت تا این لحظه دیده است (در اولین بار: 0)
+    - active_chat_id   : شناسه گفت‌وگوی باز فعلی برای دریافت واکنش‌های زنده (اختیاری)
+    - since_edited_at  : مقدار sync_time دریافت‌شده از پاسخ تیک قبلی (ISO-8601)
+  توضیح      : قلب ارتباط زنده روی هاست اشتراکی (پیشنهاد بازه: هر 2.5 ثانیه در پیش‌زمینه،
+               توقف یا کاهش به 15 ثانیه در پس‌زمینه). به صورت خودکار حضور کاربر و تحویل
+               پیام‌ها (2 تیک خاکستری) را ثبت می‌کند و تبلیغات زنده را بدون تورم آمار برمی‌گرداند.
+  پاسخ 200   :
+    {
+      "new_messages": [ Message, ... ],
+      "updated_messages": [ Message, ... ],
+      "active_chat_reactions": { "405": [ { "emoji": "🔥", "count": 2, "reacted_by_me": false } ] },
+      "latest_message_id": 1005,
+      "read_receipts": { "202": 405 },           // chat_id -> max_peer_read_id (2 تیک رنگی)
+      "delivery_receipts": { "202": 406 },       // chat_id -> max_peer_delivered_id (2 تیک خاکستری)
+      "typing": { "101": [ { "user_id": 2, "full_name": "سارا" } ] },
+      "unread_counts": { "101": 0, "202": 1 },
+      "online_users": {
+        "2": { "is_online": true, "last_seen_at": "...", "last_seen_hidden": false }
+      },
+      "group_online_counts": { "202": 9 },
+      "active_ads": [ Ad, ... ],
+      "sync_time": "2026-12-18T14:30:03+03:30"
+    }
+
+
+--------------------------------------------------------------------------------
+5.7 گزارش تخلفات (Reports) — [1 اندپوینت]
+--------------------------------------------------------------------------------
+
+[57] POST /reports
+  احراز هویت : Bearer Token
+  توضیح      : ثبت گزارش تخلف/اسپم (مستقیماً وارد صف بررسی پنل سوپرادمین می‌شود).
+  بدنه JSON  :
+    {
+      "target_type": "message",        // message | user | chat | channel (پیش‌فرض: message)
+      "target_id": 405,                // الزامی (شناسه پیام، کاربر یا گفت‌وگو)
+      "chat_id": 202,                  // اختیاری
+      "reason": "ارسال محتوای نامناسب",// الزامی (1 تا 120 کاراکتر)
+      "details": "توضیحات تکمیلی"      // اختیاری (حداکثر 1000 کاراکتر)
+    }
+  پاسخ 201   : { "report_id": 12, "status": "pending" }
+  خطاها      : 422 VALIDATION_ERROR
+
+
+--------------------------------------------------------------------------------
+5.8 تبلیغات زنده و ثبت آمار (Sponsored Ads) — [3 اندپوینت]
+--------------------------------------------------------------------------------
+
+[58] GET /ads/active
+  احراز هویت : Bearer Token
+  توضیح      : دریافت فهرست تبلیغات فعال (حداکثر 10 تبلیغ با سقف بازدید باقی‌مانده؛
+               این مسیر صرفاً خواندنی است و شمارنده بازدید را بالا نمی‌برد).
+  پاسخ 200   : { "ads": [ Ad, ... ] }
+
+[59] POST /ads/{id}/view
+  احراز هویت : Bearer Token
+  توضیح      : ثبت دقیق یک بازدید برای تبلیغ {id} (کلاینت باید در هر نشست به ازای هر
+               شناسه تبلیغ، این مسیر را فقط یک بار پس از نمایش واقعی صدا بزند).
+  پاسخ 200   : { "ad_id": 7, "tracked": true }
+
+[60] POST /ads/{id}/click
+  احراز هویت : Bearer Token
+  توضیح      : ثبت کلیک کاربر روی لینک تبلیغ {id}.
+  پاسخ 200   : { "ad_id": 7, "tracked": true }
+
+
+[61] GET /resolve/{username}   (یا GET /resolve?username=...)   [جدید در v2.9]
+--------------------------------------------------------------------------------
+  توضیح: جست‌وجو و باز کردن سراسری هر آیدی `@username` از هر جای پیام‌رسان (پیام‌ها،
+         بیوگرافی، توضیحات گروه/کانال، کارت مخاطب یا لینک `#@username`) شامل:
+         کاربر (پیوی)، گروه عمومی (یا عضوشده) و کانال عمومی (یا عضوشده).
+  احراز هویت: Bearer Token الزامی
+  پارامتر مسیر/کوئری:
+    username : آیدی با یا بدون @ (حساس به حروف بزرگ/کوچک نیست؛ حداقل ۳ کاراکتر انگلیسی/عدد/_)
+  پاسخ 200 (کاربر / پیوی):
+    {
+      "ok": true,
+      "data": {
+        "entity_type": "user",
+        "username": "ali_pv",
+        "is_self": false,
+        "user": { ...مدل User با رعایت کامل حریم خصوصی... },
+        "existing_chat_id": 102
+      }
+    }
+  پاسخ 200 (گروه یا کانال):
+    {
+      "ok": true,
+      "data": {
+        "entity_type": "channel",          // "channel" یا "group"
+        "username": "tech_news",
+        "is_member": false,
+        "is_banned": false,
+        "chat": null,                      // اگر عضو باشد مدل کامل Chat برمی‌گردد
+        "chat_preview": {
+          "id": 401, "type": "channel", "title": "...", "description": "...",
+          "channel_username": "tech_news", "is_public": true,
+          "avatar_url": null, "avatar_color": "#6366F1", "member_count": 1204
+        }
+      }
+    }
+  خطاها:
+    404 USERNAME_NOT_FOUND : «این آیدی موجود نیست.»
+
+================================================================================
+بخش 6 : الگوی پیاده‌سازی استاندارد در کلاینت اندروید و وب (نسخه v3.0 کاردینال)
+================================================================================
+
+6.1 کش محلی فوری (Local-First) + همگام‌سازی تفاضلی (بدون ریلود مجدد در رفرش/بازشدن اپ):
+  1) لیست گفت‌وگوها و آخرین پیام‌های هر گفت‌وگو (مثلاً تا 120 پیام آخر) را به صورت
+     ایزوله به ازای user.id در Room Database (اندروید) یا IndexedDB (وب) ذخیره کنید.
+  2) هنگام باز کردن یک گفت‌وگو یا باز شدن مجدد اپلیکیشن:
+     - ابتدا پیام‌های ذخیره‌شده در کش محلی را در 0ms نمایش دهید.
+     - سپس به جای درخواست کامل GET /chats/{id}/messages?limit=40، درخواست دلتا بفرستید:
+       GET /chats/{id}/messages?after_id={maxCachedId}&since_edited_at={lastChatSyncTime}&limit=60
+     - پاسخ را به این ترتیب روی کش محلی اعمال کنید:
+       الف) اگر cleared_before_message_id > 0 بود، تمام پیام‌های محلی <= آن را حذف کنید.
+       ب) اگر has_more == true بود (شکاف بیش از 60 پیام در زمان آفلاین)، یک بار
+            GET /chats/{id}/messages?limit=40 بزنید و پنجره تازه را جایگزین کنید.
+       ج) در غیر این صورت، updated_messages را روی پیام‌های قبلی جایگزین (Upsert) و
+          messages را به انتهای کش اضافه کنید و sync_time جدید را ذخیره نمایید.
+  3) هنگام خروج کاربر (POST /auth/logout)، کل کش محلی همان user.id را پاک کنید.
+
+6.2 لینک دعوت خصوصی (Deep Link):
+  فرمت استاندارد لینک دعوت: https://best-zone.ir/messenger/#join={invite_code}
+  هنگام کلیک روی لینک یا باز کردن در اندروید، کد پس از #join= را استخراج کرده و به
+  POST /chats/invite/{code} ارسال کنید.
+
+6.3 نمایش تیک‌های وضعیت پیام (3 حالته):
+  - delivery_status == "sent"      -> یک تیک (ارسال‌شده به سرور)
+  - delivery_status == "delivered" -> دو تیک خاکستری (تحویل به دستگاه مخاطب)
+  - delivery_status == "read"      -> دو تیک رنگی (خوانده‌شده توسط مخاطب)
+
+6.4 فرمت‌دهی غنی پیام‌ها (Markdown امن سمت کلاینت):
+  متن پیام‌ها همیشه به صورت خام (Plain Text) ذخیره می‌شود؛ کلاینت پس از Escape کردن
+  HTML می‌تواند الگوهای زیر را نمایش دهد:
+    **متن پررنگ**  |  __مورب__  |  ~~خط‌خورده~~  |  `کد خطی`
+    ```lang\nبلوک کد\n```  |  ||متن مخفی/اسپویلر||  |  @username
+
+6.5 مدیریت حالت آهسته (Slow Mode):
+  هنگام ارسال یا فوروارد در گروه دارای حالت آهسته، در صورت دریافت HTTP 429 با
+  کد SLOW_MODE_ACTIVE، مقدار errors.wait_seconds را خوانده و تایمر معکوس روی دکمه
+  ارسال نمایش دهید و متن پیش‌نویس کاربر را پاک نکنید.
+
+6.6 سیستم تیک آبی (رسمی) و تیک زرد (ویژه اشتراکی) در نسخه v3.0:
+  1) تمامی آبجکت‌های User، Message.sender، Chat، خروجی جست‌وجوی کاربران، مخاطبین،
+     کشف کانال‌های عمومی و GET /resolve/{username} دارای فیلدهای زیر هستند:
+       - is_verified_blue (bool)       : نشان تأیید رسمی کاردینال (دائمی تا لغو دستی)
+       - is_premium_yellow (bool)      : نشان اشتراک ویژه (فقط تا پیش از انقضا true است)
+       - yellow_badge_expires_at       : تاریخ و ساعت انقضا (ISO-8601 یا null)
+       - yellow_badge_from_owner (bool): (فقط در Chat) اگر true باشد یعنی تیک زرد این
+         گروه یا کانال به‌صورت خودکار از اشتراک ویژه فعال مالک آن به ارث رسیده است.
+  2) ترتیب استاندارد نمایش در کنار نام کاربر/گروه/کانال در کلاینت اندروید و وب:
+     ابتدا تیک آبی رسمی (badge-blue-official.png) و در ادامه تیک زرد ویژه
+     (badge-yellow-premium.png) با اندازه 14dp–20dp و بدون کشیدگی (fitCenter).
+  3) در صفحه پروفایل یا تنظیمات کاربر، در صورت فعال بودن is_premium_yellow می‌توان
+     تعداد روز باقی‌مانده تا yellow_badge_expires_at را به کاربر نمایش داد.
+  4) اگر اشتراک مالک منقضی شود، سرور به‌صورت لحظه‌ای در پاسخ بعدی is_premium_yellow
+     گروه‌ها و کانال‌های او را به false تغییر می‌دهد (مگر آنکه چت تیک زرد مستقل داشته باشد).
+
+6.7 مدیریت گروه‌ها و کانال‌های مسدودشده توسط مدیر کل (is_banned — v3.0):
+  1) هر گروه یا کانال ممکن است فیلد is_banned: true همراه با ban_reason و banned_at
+     داشته باشد.
+  2) کلاینت باید در لیست چت‌ها برچسب «مسدود» نمایش دهد و هنگام باز کردن چت، کادر
+     نوشتن پیام را مخفی کرده و بنر قرمز «این گروه/کانال توسط مدیریت کاردینال مسدود شده است»
+     را همراه با ban_reason نمایش دهد (خواندن تاریخچه قبلی همچنان مجاز است).
+  3) در سمت سرور، هرگونه عملیات نوشتاری (ارسال پیام، فوروارد، ویرایش/حذف پیام، واکنش،
+     تایپینگ، عضویت، افزودن عضو، ویرایش تنظیمات یا لینک دعوت) در چت مسدود با HTTP 403
+     و error_code = "CHAT_BANNED" مسدود می‌شود.
+
+
+================================================================================
+بخش 7 : فهرست کامل 47 کد خطا (error_code) و وضعیت HTTP
+================================================================================
+
+  HTTP | error_code                 | توضیح
+  -----|----------------------------|---------------------------------------------------
+  400  | BAD_REQUEST                | درخواست نامعتبر (مثلاً بلاک خود، ویرایش پیام سیستمی)
+  400  | INVALID_JSON               | بدنه درخواست JSON معتبر UTF-8 نیست
+  400  | INVALID_SESSION_ID         | شناسه نشست نامعتبر است
+  401  | UNAUTHORIZED               | توکن ارسال نشده است (هدایت به صفحه ورود)
+  401  | INVALID_TOKEN              | توکن احراز هویت نامعتبر یا باطل شده است
+  401  | TOKEN_EXPIRED              | اعتبار توکن منقضی شده است (نیاز به ورود مجدد)
+  401  | INVALID_CREDENTIALS        | شماره موبایل یا رمز عبور اشتباه است
+  401  | INVALID_PASSWORD           | رمز عبور فعلی اشتباه است
+  403  | FORBIDDEN                  | عدم عضویت یا نداشتن دسترسی مدیریتی لازم
+  403  | USER_BANNED                | حساب کاربر به‌طور کامل توسط مدیریت مسدود است
+  403  | USER_RESTRICTED            | محدودیت موقت/دائمی (mute_messages, mute_media, no_create)
+  403  | USER_BLOCKED               | یکی از طرفین در چت خصوصی دیگری را مسدود کرده است
+  403  | GLOBAL_LOCKDOWN            | ارسال/ویرایش پیام به‌صورت سراسری توسط ادمین قفل است
+  403  | CHANNEL_READ_ONLY          | کاربر دسترسی انتشار پست در کانال را ندارد
+  403  | GROUP_SEND_DISABLED        | ارسال پیام اعضای عادی در این گروه غیرفعال است
+  403  | CONTACT_SHARE_FORBIDDEN    | مجاز به اشتراک‌گذاری این مخاطب نیستید (شماره ذخیره نشده و پنهان است — v2.9)
+  403  | CONTENT_PROTECTED          | فوروارد و کپی پیام‌های این گروه/کانال محدود است
+  403  | MANDATORY_CHAT             | گروه/کانال رسمی و اجباری است؛ خروج مجاز نیست
+  403  | BANNED_FROM_CHAT           | کاربر در این گروه/کانال مسدود است (chat_bans)
+  403  | CHAT_BANNED                | گروه یا کانال توسط مدیریت کاردینال مسدود شده است (v3.0)
+  403  | INVITE_PRIVACY_BLOCKED     | تنظیمات حریم خصوصی مخاطب مانع افزودن مستقیم است
+  403  | MEMBER_ADD_LIMIT_200       | سقف 200 عضو برای افزودن مستقیم پر شده است
+  403  | OWNED_LIMIT_REACHED        | کاربر به سقف مالکیت 20 گروه و کانال رسیده است
+  403  | TARGET_OWNED_LIMIT_REACHED | کاربر مقصد انتقال مالکیت به سقف 20 رسیده است
+  403  | REGISTRATION_LIMIT_REACHED | ظرفیت ثبت‌نام جدید سایت تکمیل شده است
+  403  | REACTIONS_DISABLED         | ارسال واکنش در این گفت‌وگو غیرفعال است
+  403  | REACTION_NOT_ALLOWED       | این ایموجی در لیست واکنش‌های مجاز این چت نیست
+  404  | ROUTE_NOT_FOUND            | مسیر API اشتباه است
+  404  | NOT_FOUND                  | منبع مورد نظر (چت، پیام، نشست، عضو) یافت نشد
+  404  | USERNAME_NOT_FOUND         | این آیدی (@username) برای هیچ کاربر، گروه یا کانالی موجود نیست (v2.9)
+  404  | USER_NOT_FOUND             | کاربری با این مشخصات یافت نشد
+  404  | INVITE_NOT_FOUND           | کد دعوت نامعتبر یا باطل شده است
+  409  | PHONE_ALREADY_EXISTS       | شماره موبایل قبلاً ثبت شده است
+  409  | USERNAME_ALREADY_EXISTS    | نام کاربری قبلاً انتخاب شده است
+  409  | CHANNEL_USERNAME_EXISTS    | آیدی کانال/گروه قبلاً ثبت شده است
+  415  | DIRECT_UPLOAD_NOT_ALLOWED  | ارسال multipart/form-data ممنوع است (فقط media_url)
+  422  | VALIDATION_ERROR           | خطای اعتبارسنجی فیلدها (جزئیات در آبجکت errors)
+  422  | INVALID_PHONE              | فرمت شماره موبایل نامعتبر است
+  422  | INVALID_INVITE             | فرمت کد دعوت نامعتبر است
+  422  | MEDIA_URL_REQUIRED         | فیلد media_url برای پیام رسانه‌ای الزامی است
+  422  | INVALID_MEDIA_URL          | لینک نامعتبر، پسوند غیرمجاز یا مسدودشده توسط SSRF
+  422  | INVALID_MESSAGE_TYPE       | نوع پیام مجاز نیست
+  422  | FORBIDDEN_WORD             | متن یا لینک شامل کلمه فیلترشده توسط مدیریت است
+  429  | RATE_LIMITED               | تعداد درخواست‌های ورود یا ثبت‌نام بیش از حد مجاز است
+  429  | SLOW_MODE_ACTIVE           | حالت آهسته گروه فعال است (تعداد ثانیه در errors.wait_seconds)
+  500  | DATABASE_ERROR             | خطای اتصال یا اجرای کوئری پایگاه داده MySQL
+  500  | INTERNAL_SERVER_ERROR      | خطای داخلی غیرمنتظره سرور PHP
+  500  | SERVER_ERROR               | خطای عمومی سرور
+
+================================================================================
+بخش 8 : مرجع عملیات تیک‌ها و مسدودسازی چت در پنل مدیریت (admin.php — v3.0)
+================================================================================
+(دسترسی منحصراً برای مدیر کل با نشست معتبر و هدر X-Admin-CSRF)
+
+  1) POST /admin.php?act=user_set_badges
+     بدنه JSON:
+       {
+         "user_id": 12,
+         "is_verified_blue": true,
+         "yellow_action": "set",       // keep | set | extend | revoke
+         "yellow_days": 30             // برای set و extend (بین 1 تا 3650 روز)
+       }
+     توضیح: اعطا یا لغو تیک آبی رسمی و تنظیم/تمدید/لغو اشتراک تیک زرد کاربر.
+            اگر کاربر مالک گروه یا کانال باشد، تیک زرد فعال او خودکار روی آن‌ها نیز اثر دارد.
+
+  2) POST /admin.php?act=chat_set_badges
+     بدنه JSON:
+       {
+         "chat_id": 202,
+         "is_verified_blue": true,
+         "yellow_action": "set",       // keep | set | extend | revoke
+         "yellow_days": 90
+       }
+     توضیح: تنظیم مستقل تیک آبی رسمی و تیک زرد برای یک گروه یا کانال.
+
+  3) POST /admin.php?act=chat_ban
+     بدنه JSON:
+       {
+         "chat_id": 204,
+         "is_banned": true,            // true = مسدودسازی کامل | false = رفع مسدودیت
+         "ban_reason": "انتشار محتوای خلاف قوانین کاردینال"
+       }
+     توضیح: مسدودسازی یا رفع مسدودیت فوری یک گروه یا کانال با ثبت دلیل و زمان.
+
+  4) فیلترهای جدید لیست کاربران و چت‌ها در admin.php:
+       - GET /admin.php?act=users&filter=badged   (فقط کاربران دارای تیک آبی یا زرد)
+       - GET /admin.php?act=chats&type=banned     (فقط گروه‌ها و کانال‌های مسدودشده)
+       - GET /admin.php?act=chats&type=badged     (فقط گروه‌ها و کانال‌های دارای تیک)
+
+
+================================================================================
+  پایان مستندات رسمی REST API v1 — پیام‌رسان کاردینال v3.0 (best-zone.ir)
+================================================================================

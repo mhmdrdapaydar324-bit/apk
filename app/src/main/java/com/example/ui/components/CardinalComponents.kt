@@ -1,0 +1,1816 @@
+package com.example.ui.components
+
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.util.Base64
+import android.util.Log
+import android.widget.Toast
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
+import coil.request.ImageRequest
+import com.example.data.model.MediaDto
+import com.example.ui.theme.*
+import com.example.util.Formatters
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+
+/**
+ * Displays Blue Official Verification Badge and/or Yellow Premium Checkmark Badge.
+ */
+@Composable
+fun VerifiedBadgesRow(
+  isVerifiedBlue: Boolean,
+  isPremiumYellow: Boolean,
+  modifier: Modifier = Modifier,
+  badgeSize: Dp = 16.dp,
+) {
+  if (!isVerifiedBlue && !isPremiumYellow) return
+  Row(
+    modifier = modifier,
+    horizontalArrangement = Arrangement.spacedBy(3.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    if (isVerifiedBlue) {
+      OfficialBlueBadge(size = badgeSize)
+    }
+    if (isPremiumYellow) {
+      PremiumYellowBadge(size = badgeSize)
+    }
+  }
+}
+
+@Composable
+fun OfficialBlueBadge(size: Dp = 16.dp) {
+  Spacer(
+    modifier =
+      Modifier.size(size).drawWithCache {
+        val cx = this.size.width / 2f
+        val cy = this.size.height / 2f
+        val outerR = this.size.minDimension / 2f
+        val innerR = outerR * 0.78f
+        val points = 16
+        val path = Path()
+        for (i in 0 until points) {
+          val angle = (i * 2.0 * PI / points) - PI / 2.0
+          val r = if (i % 2 == 0) outerR else innerR
+          val x = cx + (r * cos(angle)).toFloat()
+          val y = cy + (r * sin(angle)).toFloat()
+          if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        path.close()
+        val checkPath =
+          Path().apply {
+            moveTo(cx - outerR * 0.36f, cy + outerR * 0.02f)
+            lineTo(cx - outerR * 0.08f, cy + outerR * 0.30f)
+            lineTo(cx + outerR * 0.38f, cy - outerR * 0.24f)
+          }
+        val checkStroke = Stroke(width = outerR * 0.22f, cap = StrokeCap.Round)
+        onDrawBehind {
+          drawPath(path = path, color = VerifiedBlue)
+          drawPath(path = checkPath, color = Color.White, style = checkStroke)
+        }
+      }
+  )
+}
+
+@Composable
+fun PremiumYellowBadge(size: Dp = 16.dp) {
+  Spacer(
+    modifier =
+      Modifier.size(size).drawWithCache {
+        val cx = this.size.width / 2f
+        val cy = this.size.height / 2f
+        val outerR = this.size.minDimension / 2f
+        val innerR = outerR * 0.78f
+        val points = 16
+        val path = Path()
+        for (i in 0 until points) {
+          val angle = (i * 2.0 * PI / points) - PI / 2.0
+          val r = if (i % 2 == 0) outerR else innerR
+          val x = cx + (r * cos(angle)).toFloat()
+          val y = cy + (r * sin(angle)).toFloat()
+          if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        path.close()
+        val goldBrush =
+          Brush.linearGradient(
+            colors = listOf(PremiumGoldStart, PremiumGoldEnd),
+            start = Offset.Zero,
+            end = Offset(this.size.width, this.size.height),
+          )
+        val checkPath =
+          Path().apply {
+            moveTo(cx - outerR * 0.36f, cy + outerR * 0.02f)
+            lineTo(cx - outerR * 0.08f, cy + outerR * 0.30f)
+            lineTo(cx + outerR * 0.38f, cy - outerR * 0.24f)
+          }
+        val checkStroke = Stroke(width = outerR * 0.22f, cap = StrokeCap.Round)
+        onDrawBehind {
+          drawPath(path = path, brush = goldBrush)
+          drawPath(path = checkPath, color = Color.White, style = checkStroke)
+        }
+      }
+  )
+}
+
+fun decodeDataUriImageBitmap(url: String?): ImageBitmap? {
+  if (url == null || !url.startsWith("data:image/", ignoreCase = true)) return null
+  return runCatching {
+    val commaIdx = url.indexOf(',')
+    if (commaIdx <= 0) return null
+    val bytes = Base64.decode(url.substring(commaIdx + 1), Base64.DEFAULT)
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+  }.getOrNull()
+}
+
+enum class AvatarRingStyle { NONE, BLUE, GOLD, DUAL }
+
+fun resolveAvatarRingStyle(
+  isVerifiedBlue: Boolean = false,
+  isPremiumYellow: Boolean = false,
+  isSavedMessages: Boolean = false,
+  isSupportBot: Boolean = false,
+): AvatarRingStyle = when {
+  (isVerifiedBlue || isSavedMessages || isSupportBot) && isPremiumYellow -> AvatarRingStyle.DUAL
+  isVerifiedBlue || isSavedMessages || isSupportBot -> AvatarRingStyle.BLUE
+  isPremiumYellow -> AvatarRingStyle.GOLD
+  else -> AvatarRingStyle.NONE
+}
+
+@Composable
+fun OfficialBotBadge(modifier: Modifier = Modifier) {
+  Surface(
+    modifier = modifier,
+    shape = RoundedCornerShape(6.dp),
+    color = Color(0x2E0EA5E9),
+    border = BorderStroke(0.75.dp, Color(0x6138BDF8)),
+  ) {
+    Text(
+      text = "ربات رسمی",
+      color = Color(0xFF38BDF8),
+      fontSize = 9.5.sp,
+      fontWeight = FontWeight.SemiBold,
+      maxLines = 1,
+      modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp),
+    )
+  }
+}
+
+@Composable
+fun VipChip(modifier: Modifier = Modifier) {
+  Surface(
+    modifier = modifier,
+    shape = RoundedCornerShape(6.dp),
+    color = Color(0x29F5C451),
+    border = BorderStroke(0.75.dp, Color(0x70F5C451)),
+  ) {
+    Text(
+      text = "VIP",
+      color = Color(0xFFF5C451),
+      fontSize = 9.5.sp,
+      fontWeight = FontWeight.Bold,
+      maxLines = 1,
+      modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+    )
+  }
+}
+
+private val SAVED_AVATAR_BRUSH = Brush.linearGradient(listOf(Color(0xFF4BA3E3), Color(0xFF2AABEE)))
+private val SUPPORT_BOT_BRUSH = Brush.linearGradient(listOf(Color(0xFF1D9BF0), Color(0xFF0284C7)))
+private val RING_GOLD_BRUSH = Brush.linearGradient(
+  listOf(Color(0xFFFEF08A), Color(0xFFF5C451), Color(0xFFD97706)),
+)
+private val RING_BLUE_BRUSH = Brush.linearGradient(
+  listOf(Color(0xFF7DD3FC), Color(0xFF2AABEE), Color(0xFF0284C7)),
+)
+private val RING_DUAL_BRUSH = Brush.sweepGradient(
+  listOf(
+    Color(0xFFFDE047),
+    Color(0xFFF59E0B),
+    Color(0xFF2AABEE),
+    Color(0xFF38BDF8),
+    Color(0xFFFDE047),
+  ),
+)
+
+@Composable
+fun CardinalAvatar(
+  title: String,
+  avatarUrl: String?,
+  avatarColor: String?,
+  avatarIsHeavy: Boolean = false,
+  isOnline: Boolean = false,
+  isSavedMessages: Boolean = false,
+  isSupportBot: Boolean = false,
+  ringStyle: AvatarRingStyle = AvatarRingStyle.NONE,
+  size: Dp = 48.dp,
+  onlineBorderColor: Color? = null,
+  modifier: Modifier = Modifier,
+  onClick: (() -> Unit)? = null,
+) {
+  val extColors = LocalCardinalColors.current
+  val resolvedUrl = remember(avatarUrl) { Formatters.resolveMediaUrl(avatarUrl) }
+  val dataBitmap = remember(resolvedUrl) { decodeDataUriImageBitmap(resolvedUrl) }
+  var userRequestedHeavyLoad by remember(resolvedUrl) { mutableStateOf(false) }
+  var isImageLoading by remember(resolvedUrl) { mutableStateOf(false) }
+  var isImageLoaded by remember(resolvedUrl) { mutableStateOf(false) }
+  val bgColor = remember(avatarColor) { Formatters.parseHexColor(avatarColor, fallback = VerifiedBlue) }
+  val avatarBrush =
+    remember(bgColor) {
+      Brush.linearGradient(
+        colors = listOf(bgColor, bgColor.copy(alpha = 0.78f)),
+        start = Offset.Zero,
+        end = Offset(140f, 140f),
+      )
+    }
+  val savedBrush = SAVED_AVATAR_BRUSH
+  val supportBotBrush = SUPPORT_BOT_BRUSH
+  val effectiveRing =
+    if (isSavedMessages || isSupportBot) AvatarRingStyle.BLUE
+    else ringStyle
+
+  val ringBrush = when (effectiveRing) {
+    AvatarRingStyle.GOLD -> RING_GOLD_BRUSH
+    AvatarRingStyle.BLUE -> RING_BLUE_BRUSH
+    AvatarRingStyle.DUAL -> RING_DUAL_BRUSH
+    AvatarRingStyle.NONE -> null
+  }
+
+  val canRequestHeavy =
+    onClick == null && !resolvedUrl.isNullOrBlank() && avatarIsHeavy && !userRequestedHeavyLoad
+  val shouldLoadImage = !resolvedUrl.isNullOrBlank() && (!avatarIsHeavy || userRequestedHeavyLoad)
+
+  val outerModifier =
+    if (onClick != null) {
+      modifier
+        .minimumInteractiveComponentSize()
+        .size(size)
+        .clip(CircleShape)
+        .clickable(onClick = onClick)
+    } else {
+      modifier.size(size)
+    }
+
+  val innerRingPad = if (ringBrush != null) (if (size >= 48.dp) 2.5.dp else 2.dp) else 0.dp
+
+  Box(modifier = outerModifier, contentAlignment = Alignment.Center) {
+    if (ringBrush != null) {
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .border(width = if (size >= 48.dp) 2.2.dp else 1.8.dp, brush = ringBrush, shape = CircleShape)
+          .padding(innerRingPad),
+        contentAlignment = Alignment.Center,
+      ) {
+        if (isSavedMessages) {
+          Box(
+            modifier = Modifier.fillMaxSize().clip(CircleShape).background(savedBrush),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(
+              imageVector = Icons.Default.Bookmark,
+              contentDescription = "پیام‌های ذخیره‌شده رسمی کاردینال",
+              tint = Color.White,
+              modifier = Modifier.size(size * 0.44f),
+            )
+          }
+        } else {
+          CardinalAvatarInner(
+            title = title,
+            resolvedUrl = resolvedUrl,
+            dataBitmap = dataBitmap,
+            avatarBrush = if (isSupportBot) supportBotBrush else avatarBrush,
+            isSupportBot = isSupportBot,
+            shouldLoadImage = shouldLoadImage,
+            canRequestHeavy = canRequestHeavy,
+            userRequestedHeavyLoad = userRequestedHeavyLoad,
+            isImageLoading = isImageLoading,
+            isImageLoaded = isImageLoaded,
+            size = size - innerRingPad * 2,
+            onRequestHeavy = { userRequestedHeavyLoad = true },
+            onImageState = { loading, loaded ->
+              isImageLoading = loading
+              isImageLoaded = loaded
+            },
+          )
+        }
+      }
+    } else if (isSavedMessages) {
+      Box(
+        modifier = Modifier.fillMaxSize().clip(CircleShape).background(savedBrush),
+        contentAlignment = Alignment.Center,
+      ) {
+        Icon(
+          imageVector = Icons.Default.Bookmark,
+          contentDescription = "پیام‌های ذخیره‌شده",
+          tint = Color.White,
+          modifier = Modifier.size(size * 0.48f),
+        )
+      }
+    } else {
+      CardinalAvatarInner(
+        title = title,
+        resolvedUrl = resolvedUrl,
+        dataBitmap = dataBitmap,
+        avatarBrush = if (isSupportBot) supportBotBrush else avatarBrush,
+        isSupportBot = isSupportBot,
+        shouldLoadImage = shouldLoadImage,
+        canRequestHeavy = canRequestHeavy,
+        userRequestedHeavyLoad = userRequestedHeavyLoad,
+        isImageLoading = isImageLoading,
+        isImageLoaded = isImageLoaded,
+        size = size,
+        onRequestHeavy = { userRequestedHeavyLoad = true },
+        onImageState = { loading, loaded ->
+          isImageLoading = loading
+          isImageLoaded = loaded
+        },
+      )
+    }
+
+    if (isOnline && !isSavedMessages) {
+      // In RTL, BottomEnd aligns to the bottom-LEFT corner of the avatar.
+      val dotSize = if (size >= 48.dp) 13.dp else (size * 0.26f).coerceAtLeast(10.dp)
+      Box(
+        modifier =
+          Modifier.align(Alignment.BottomEnd)
+            .size(dotSize)
+            .clip(CircleShape)
+            .background(onlineBorderColor ?: extColors.listBackground)
+            .padding(2.dp)
+            .clip(CircleShape)
+            .background(OnlineEmerald)
+      )
+    }
+  }
+}
+
+@Composable
+private fun CardinalAvatarInner(
+  title: String,
+  resolvedUrl: String?,
+  dataBitmap: ImageBitmap?,
+  avatarBrush: Brush,
+  isSupportBot: Boolean = false,
+  shouldLoadImage: Boolean,
+  canRequestHeavy: Boolean,
+  userRequestedHeavyLoad: Boolean,
+  isImageLoading: Boolean,
+  isImageLoaded: Boolean,
+  size: Dp,
+  onRequestHeavy: () -> Unit,
+  onImageState: (loading: Boolean, loaded: Boolean) -> Unit,
+) {
+  val context = LocalContext.current
+  val initials = remember(title) { Formatters.chatInitials(title) }
+  Box(
+    modifier =
+      Modifier.fillMaxSize()
+        .clip(CircleShape)
+        .background(avatarBrush)
+        .let { mod -> if (canRequestHeavy) mod.clickable(onClick = onRequestHeavy) else mod },
+    contentAlignment = Alignment.Center,
+  ) {
+    // Always render initials or support shield icon underneath so avatar is never a blank circle.
+    if (isSupportBot) {
+      Icon(
+        imageVector = Icons.Default.VerifiedUser,
+        contentDescription = title,
+        tint = Color.White,
+        modifier = Modifier.size((size * 0.52f).coerceAtLeast(14.dp)),
+      )
+    } else {
+      Text(
+        text = initials,
+        color = Color.White,
+        fontWeight = FontWeight.Bold,
+        fontSize = (size.value * if (initials.length > 1) 0.30f else 0.38f).sp,
+        maxLines = 1,
+      )
+    }
+
+    val hasValidDataBitmap =
+      dataBitmap != null && dataBitmap.width > 1 && dataBitmap.height > 1
+    if (shouldLoadImage && hasValidDataBitmap && dataBitmap != null) {
+      Image(
+        bitmap = dataBitmap,
+        contentDescription = title,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize().clip(CircleShape),
+      )
+    } else if (shouldLoadImage && resolvedUrl != null) {
+      val decodePx = with(LocalDensity.current) { size.roundToPx().coerceAtLeast(32) }
+      val targetPx = if (size <= 64.dp) 96 else decodePx
+      val imageRequest =
+        remember(resolvedUrl, context, targetPx) {
+          ImageRequest.Builder(context)
+            .data(resolvedUrl)
+            .memoryCacheKey("${resolvedUrl}_${targetPx}")
+            .size(targetPx, targetPx)
+            .allowHardware(false)
+            .crossfade(false)
+            .build()
+        }
+      AsyncImage(
+        model = imageRequest,
+        contentDescription = title,
+        contentScale = ContentScale.Crop,
+        onState = { st ->
+          val loading = st is AsyncImagePainter.State.Loading
+          val isValidSuccess =
+            if (st is AsyncImagePainter.State.Success) {
+              val sz = st.painter.intrinsicSize
+              sz == Size.Unspecified ||
+                !sz.width.isFinite() ||
+                !sz.height.isFinite() ||
+                (sz.width > 1f && sz.height > 1f)
+            } else {
+              false
+            }
+          onImageState(loading, isValidSuccess)
+          if (st is AsyncImagePainter.State.Error) {
+            Log.w(
+              "CardinalAvatar",
+              "Failed to load avatar ($resolvedUrl): ${st.result.throwable.message}",
+            )
+          }
+        },
+        modifier =
+          Modifier.fillMaxSize()
+            .clip(CircleShape)
+            .graphicsLayer { alpha = if (isImageLoaded) 1f else 0f },
+      )
+    }
+
+    if (userRequestedHeavyLoad && isImageLoading) {
+      Box(
+        modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.28f)),
+        contentAlignment = Alignment.Center,
+      ) {
+        CircularProgressIndicator(
+          strokeWidth = 2.dp,
+          color = Color.White,
+          modifier = Modifier.size((size * 0.36f).coerceIn(14.dp, 26.dp)),
+        )
+      }
+    }
+
+    if (canRequestHeavy) {
+      Box(
+        modifier =
+          Modifier.align(Alignment.BottomEnd)
+            .size(18.dp)
+            .clip(CircleShape)
+            .background(Color.Black.copy(alpha = 0.72f)),
+        contentAlignment = Alignment.Center,
+      ) {
+        Icon(
+          imageVector = Icons.Default.Download,
+          contentDescription = "بارگذاری آواتار",
+          tint = Color.White,
+          modifier = Modifier.size(11.dp),
+        )
+      }
+    }
+  }
+}
+
+/**
+ * High-contrast non-overlapping wide aspect delivery ticks (24x15 ratio) per Cardinal v3.4.1 spec.
+ * - [inOutgoingBubble] = true renders Micro-Pill background for `read` ticks on any of the 6 chat themes.
+ * - [isSelected] = true applies Home selected-row pill contrast.
+ */
+@Composable
+fun DeliveryTicks(
+  status: String?,
+  tintRead: Color = ReadTickBlue,
+  tintDefault: Color,
+  inOutgoingBubble: Boolean = false,
+  isDarkTheme: Boolean = true,
+  isSelected: Boolean = false,
+) {
+  when (status) {
+    "sending" ->
+      Icon(
+        imageVector = Icons.Default.Schedule,
+        contentDescription = "در حال ارسال",
+        tint = if (inOutgoingBubble) {
+          if (isDarkTheme) Color(0xB8FFFFFF) else Color(0xFF475569)
+        } else Color(0xFF94A3B8),
+        modifier = Modifier.size(13.dp),
+      )
+    "failed" ->
+      Icon(
+        imageVector = Icons.Default.WarningAmber,
+        contentDescription = "ارسال ناموفق — برای تلاش مجدد بزنید",
+        tint = BannedRed,
+        modifier = Modifier.size(15.dp),
+      )
+    "read" -> {
+      val pillBg: Color?
+      val pillBorder: Color?
+      val tickColor: Color
+      when {
+        inOutgoingBubble && isDarkTheme -> {
+          tickColor = Color(0xFF5EE7FF)
+          pillBg = Color(0x6B080F1E)
+          pillBorder = Color(0x5C5EE7FF)
+        }
+        inOutgoingBubble && !isDarkTheme -> {
+          tickColor = Color(0xFF0077E6)
+          pillBg = Color(0xD1FFFFFF)
+          pillBorder = Color(0x570077E6)
+        }
+        isSelected -> {
+          tickColor = Color(0xFF67E8F9)
+          pillBg = Color(0x5C080F1E)
+          pillBorder = Color(0x4D67E8F9)
+        }
+        else -> {
+          tickColor = if (isDarkTheme) Color(0xFF38BDF8) else Color(0xFF0284C7)
+          pillBg = null
+          pillBorder = null
+        }
+      }
+      if (pillBg != null) {
+        Surface(
+          shape = RoundedCornerShape(50),
+          color = pillBg,
+          border = pillBorder?.let { BorderStroke(0.8.dp, it) },
+        ) {
+          DoubleCheckCanvas(
+            color = tickColor,
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp),
+          )
+        }
+      } else {
+        DoubleCheckCanvas(color = tickColor)
+      }
+    }
+    "delivered" -> {
+      val color = if (inOutgoingBubble) {
+        if (isDarkTheme) Color(0xD9FFFFFF) else Color(0xFF475569)
+      } else tintDefault
+      DoubleCheckCanvas(color = color)
+    }
+    "sent" -> {
+      val color = if (inOutgoingBubble) {
+        if (isDarkTheme) Color(0xC7FFFFFF) else Color(0xFF475569)
+      } else tintDefault
+      SingleCheckCanvas(color = color)
+    }
+  }
+}
+
+@Composable
+private fun SingleCheckCanvas(color: Color, modifier: Modifier = Modifier) {
+  Canvas(modifier = modifier.size(width = 14.dp, height = 13.dp)) {
+    val sx = size.width / 16f
+    val sy = size.height / 16f
+    val path = Path().apply {
+      moveTo(2.6f * sx, 8.6f * sy)
+      lineTo(6.4f * sx, 12.4f * sy)
+      lineTo(13.8f * sx, 4.2f * sy)
+    }
+    drawPath(
+      path = path,
+      color = color,
+      style = Stroke(width = 2.4f * sx.coerceAtLeast(sy), cap = StrokeCap.Round, join = StrokeJoin.Round),
+    )
+  }
+}
+
+@Composable
+private fun DoubleCheckCanvas(color: Color, modifier: Modifier = Modifier) {
+  Canvas(modifier = modifier.size(width = 20.dp, height = 13.dp)) {
+    val sx = size.width / 24f
+    val sy = size.height / 16f
+    val sw = 2.35f * minOf(sx, sy)
+    val first = Path().apply {
+      moveTo(1.8f * sx, 8.6f * sy)
+      lineTo(5.6f * sx, 12.4f * sy)
+      lineTo(13.6f * sx, 3.8f * sy)
+    }
+    val second = Path().apply {
+      moveTo(9.8f * sx, 9.2f * sy)
+      lineTo(12.8f * sx, 12.4f * sy)
+      lineTo(21.4f * sx, 3.8f * sy)
+    }
+    val style = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    drawPath(path = first, color = color, style = style)
+    drawPath(path = second, color = color, style = style)
+  }
+}
+
+@Composable
+fun SettingsIconBadge(
+  icon: ImageVector,
+  tint: Color,
+  size: Dp = 36.dp,
+  modifier: Modifier = Modifier,
+) {
+  Box(
+    modifier =
+      modifier
+        .size(size)
+        .clip(RoundedCornerShape(10.dp))
+        .background(tint.copy(alpha = 0.14f)),
+    contentAlignment = Alignment.Center,
+  ) {
+    Icon(
+      imageVector = icon,
+      contentDescription = null,
+      tint = tint,
+      modifier = Modifier.size(size * 0.56f),
+    )
+  }
+}
+
+@Composable
+fun CardinalSectionCard(
+  modifier: Modifier = Modifier,
+  onClick: (() -> Unit)? = null,
+  content: @Composable ColumnScope.() -> Unit,
+) {
+  val shape = RoundedCornerShape(14.dp)
+  if (onClick != null) {
+    Surface(
+      onClick = onClick,
+      shape = shape,
+      color = MaterialTheme.colorScheme.surface,
+      tonalElevation = 0.dp,
+      shadowElevation = 0.dp,
+      modifier = modifier.fillMaxWidth(),
+    ) {
+      Column(modifier = Modifier.padding(16.dp), content = content)
+    }
+  } else {
+    Surface(
+      shape = shape,
+      color = MaterialTheme.colorScheme.surface,
+      tonalElevation = 0.dp,
+      shadowElevation = 0.dp,
+      modifier = modifier.fillMaxWidth(),
+    ) {
+      Column(modifier = Modifier.padding(16.dp), content = content)
+    }
+  }
+}
+
+@Composable
+fun CardinalGroupedSection(
+  modifier: Modifier = Modifier,
+  content: @Composable ColumnScope.() -> Unit,
+) {
+  Surface(
+    shape = RoundedCornerShape(0.dp),
+    color = MaterialTheme.colorScheme.surface,
+    shadowElevation = 0.dp,
+    tonalElevation = 0.dp,
+    modifier = modifier.fillMaxWidth(),
+  ) {
+    Column(content = content)
+  }
+}
+
+@Composable
+fun CardinalRowDivider(startIndent: Dp = 80.dp) {
+  val extColors = LocalCardinalColors.current
+  HorizontalDivider(
+    thickness = 0.5.dp,
+    color = extColors.divider,
+    modifier = Modifier.padding(start = startIndent),
+  )
+}
+
+@Composable
+fun HeroQuickActionButton(
+  icon: ImageVector,
+  label: String,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val extColors = LocalCardinalColors.current
+  Surface(
+    onClick = onClick,
+    shape = RoundedCornerShape(12.dp),
+    color = if (extColors.isDark) Color(0xFF232934) else extColors.groupedBackground,
+    modifier = modifier.heightIn(min = 60.dp),
+  ) {
+    Column(
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.Center,
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+    ) {
+      Icon(
+        imageVector = icon,
+        contentDescription = label,
+        tint = extColors.accentText,
+        modifier = Modifier.size(21.dp),
+      )
+      Spacer(modifier = Modifier.height(5.dp))
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        color = extColors.textPrimary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+  }
+}
+
+@Composable
+fun CardinalTypingDots(
+  color: Color = MaterialTheme.colorScheme.primary,
+  modifier: Modifier = Modifier,
+) {
+  val transition = rememberInfiniteTransition(label = "typingDots")
+  Row(
+    modifier = modifier,
+    horizontalArrangement = Arrangement.spacedBy(3.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    repeat(3) { index ->
+      val alpha by
+        transition.animateFloat(
+          initialValue = 0.25f,
+          targetValue = 1f,
+          animationSpec =
+            infiniteRepeatable(
+              animation = tween(durationMillis = 520, delayMillis = index * 140),
+              repeatMode = RepeatMode.Reverse,
+            ),
+          label = "dot_$index",
+        )
+      Box(
+        modifier =
+          Modifier.size(5.dp).clip(CircleShape).background(color.copy(alpha = alpha))
+      )
+    }
+  }
+}
+
+@Composable
+fun ShimmerChatListPlaceholder(count: Int = 6) {
+  val transition = rememberInfiniteTransition(label = "shimmer")
+  val alpha by
+    transition.animateFloat(
+      initialValue = 0.25f,
+      targetValue = 0.65f,
+      animationSpec =
+        infiniteRepeatable(
+          animation = tween(durationMillis = 850, easing = FastOutSlowInEasing),
+          repeatMode = RepeatMode.Reverse,
+        ),
+      label = "shimmerAlpha",
+    )
+  val shimmerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = alpha)
+
+  Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+    repeat(count) {
+      Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Box(modifier = Modifier.size(54.dp).clip(CircleShape).background(shimmerColor))
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Box(
+              modifier =
+                Modifier.fillMaxWidth(0.45f)
+                  .height(14.dp)
+                  .clip(RoundedCornerShape(6.dp))
+                  .background(shimmerColor)
+            )
+            Box(
+              modifier =
+                Modifier.width(40.dp)
+                  .height(11.dp)
+                  .clip(RoundedCornerShape(6.dp))
+                  .background(shimmerColor)
+            )
+          }
+          Box(
+            modifier =
+              Modifier.fillMaxWidth(0.75f)
+                .height(12.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(shimmerColor)
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+fun CardinalSoftTextField(
+  value: String,
+  onValueChange: (String) -> Unit,
+  placeholder: String,
+  leadingIcon: ImageVector? = null,
+  trailingContent: (@Composable () -> Unit)? = null,
+  visualTransformation: VisualTransformation = VisualTransformation.None,
+  keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+  isError: Boolean = false,
+  errorText: String? = null,
+  singleLine: Boolean = true,
+  modifier: Modifier = Modifier,
+) {
+  Column(modifier = modifier.fillMaxWidth()) {
+    Surface(
+      shape = RoundedCornerShape(14.dp),
+      color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+      border =
+        BorderStroke(
+          0.75.dp,
+          if (isError) MaterialTheme.colorScheme.error.copy(alpha = 0.8f)
+          else MaterialTheme.colorScheme.outline,
+        ),
+    ) {
+      val verticalPad = if (trailingContent != null) 4.dp else 13.dp
+      val startPad = 14.dp
+      val endPad = if (trailingContent != null) 4.dp else 14.dp
+      Row(
+        modifier =
+          Modifier.fillMaxWidth()
+            .heightIn(min = 50.dp)
+            .padding(start = startPad, end = endPad, top = verticalPad, bottom = verticalPad),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        if (leadingIcon != null) {
+          Icon(
+            imageVector = leadingIcon,
+            contentDescription = null,
+            tint =
+              if (isError) MaterialTheme.colorScheme.error
+              else MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+            modifier = Modifier.size(20.dp),
+          )
+          Spacer(modifier = Modifier.width(10.dp))
+        }
+        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+          if (value.isEmpty()) {
+            Text(
+              text = placeholder,
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+          BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = singleLine,
+            textStyle =
+              MaterialTheme.typography.bodyLarge.copy(
+                color = MaterialTheme.colorScheme.onSurface
+              ),
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            visualTransformation = visualTransformation,
+            keyboardOptions = keyboardOptions,
+            modifier = Modifier.fillMaxWidth(),
+          )
+        }
+        if (trailingContent != null) {
+          trailingContent()
+        }
+      }
+    }
+    if (!errorText.isNullOrBlank()) {
+      Spacer(modifier = Modifier.height(4.dp))
+      Text(
+        text = errorText,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.error,
+        modifier = Modifier.padding(horizontal = 6.dp),
+      )
+    }
+  }
+}
+
+/**
+ * Link-Only & Zero Auto-Download Media Card (Section 3.1 & 6.4 ج).
+ */
+@Composable
+fun LinkMediaCard(
+  media: MediaDto,
+  textColor: Color = MaterialTheme.colorScheme.onSurface,
+  metaColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+  isInOutgoingBubble: Boolean = false,
+  modifier: Modifier = Modifier,
+) {
+  val context = LocalContext.current
+  @Suppress("DEPRECATION")
+  val clipboard = LocalClipboardManager.current
+  val safeMediaUrl = remember(media.url) { Formatters.resolveMediaUrl(media.url) ?: media.url }
+  var isRevealed by remember(media.url) { mutableStateOf(!media.blurByDefault && media.autoDownload) }
+  var showLightbox by remember { mutableStateOf(false) }
+  val isImage = media.type == "image"
+  val isVideo = media.type == "video"
+
+  if (isImage && isRevealed) {
+    var imgLoading by remember(safeMediaUrl) { mutableStateOf(true) }
+    var imgError by remember(safeMediaUrl) { mutableStateOf(false) }
+    var retryKey by remember(safeMediaUrl) { mutableIntStateOf(0) }
+    val dataBitmap = remember(safeMediaUrl) { decodeDataUriImageBitmap(safeMediaUrl) }
+
+    Box(
+      modifier =
+        modifier
+          .fillMaxWidth()
+          .heightIn(min = 150.dp, max = 260.dp)
+          .clip(RoundedCornerShape(14.dp))
+          .background(MaterialTheme.colorScheme.surfaceVariant)
+          .clickable { if (!imgError) showLightbox = true },
+      contentAlignment = Alignment.Center,
+    ) {
+      if (dataBitmap != null) {
+        imgLoading = false
+        imgError = false
+        Image(
+          bitmap = dataBitmap,
+          contentDescription = media.filename ?: "تصویر",
+          contentScale = ContentScale.Crop,
+          modifier = Modifier.fillMaxWidth().heightIn(min = 150.dp, max = 260.dp),
+        )
+      } else {
+        val mediaReq =
+          remember(safeMediaUrl, retryKey, context) {
+            ImageRequest.Builder(context)
+              .data(safeMediaUrl)
+              .allowHardware(false)
+              .crossfade(200)
+              .setParameter("retry_key", retryKey)
+              .build()
+          }
+        AsyncImage(
+          model = mediaReq,
+          contentDescription = media.filename ?: "تصویر",
+          contentScale = ContentScale.Crop,
+          onState = { st ->
+            imgLoading = st is AsyncImagePainter.State.Loading
+            imgError = st is AsyncImagePainter.State.Error
+            if (st is AsyncImagePainter.State.Error) {
+              Log.w("CardinalMedia", "Failed to load media ($safeMediaUrl): ${st.result.throwable.message}")
+            }
+          },
+          modifier = Modifier.fillMaxWidth().heightIn(min = 150.dp, max = 260.dp),
+        )
+      }
+
+      if (imgLoading) {
+        CircularProgressIndicator(strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
+      } else if (imgError) {
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+          modifier = Modifier.padding(16.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Default.BrokenImage,
+            contentDescription = "خطا در بارگذاری تصویر",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(32.dp),
+          )
+          Text(
+            text = "بارگذاری تصویر ناموفق بود",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilledTonalButton(
+              onClick = { retryKey++ },
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+              modifier = Modifier.heightIn(min = 36.dp),
+            ) {
+              Text("تلاش مجدد", style = MaterialTheme.typography.labelSmall)
+            }
+            OutlinedButton(
+              onClick = {
+                runCatching {
+                  context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeMediaUrl)))
+                }
+              },
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+              modifier = Modifier.heightIn(min = 36.dp),
+            ) {
+              Text("باز کردن لینک", style = MaterialTheme.typography.labelSmall)
+            }
+          }
+        }
+      }
+      Row(
+        modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Surface(
+          color = Color.Black.copy(alpha = 0.62f),
+          shape = RoundedCornerShape(8.dp),
+        ) {
+          Text(
+            text = media.format?.uppercase() ?: "IMG",
+            color = Color.White,
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+          )
+        }
+        Surface(
+          onClick = { showLightbox = true },
+          color = Color.Black.copy(alpha = 0.62f),
+          shape = CircleShape,
+          modifier = Modifier.size(32.dp),
+        ) {
+          Box(contentAlignment = Alignment.Center) {
+            Icon(
+              imageVector = Icons.Default.Fullscreen,
+              contentDescription = "نمایش تمام‌صفحه",
+              tint = Color.White,
+              modifier = Modifier.size(18.dp),
+            )
+          }
+        }
+      }
+    }
+  } else {
+    val containerBg =
+      if (isInOutgoingBubble) MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
+      else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+    val contentTint = textColor
+    val subTint = metaColor
+
+    Surface(
+      shape = RoundedCornerShape(12.dp),
+      color = containerBg,
+      border =
+        BorderStroke(
+          0.6.dp,
+          if (isInOutgoingBubble) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+          else MaterialTheme.colorScheme.outline.copy(alpha = 0.65f),
+        ),
+      modifier =
+        modifier
+          .fillMaxWidth()
+          .clip(RoundedCornerShape(12.dp))
+          .clickable {
+            if (isImage) {
+              isRevealed = true
+            } else {
+              runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeMediaUrl)))
+              }
+            }
+          },
+    ) {
+      Row(
+        modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Box(
+          modifier =
+            Modifier.size(44.dp)
+              .clip(RoundedCornerShape(10.dp))
+              .background(
+                if (isImage || isVideo) Color.Black.copy(alpha = 0.22f)
+                else MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+              ),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            imageVector =
+              when {
+                isImage -> Icons.Default.Visibility
+                isVideo -> Icons.Default.PlayArrow
+                else -> Icons.AutoMirrored.Filled.InsertDriveFile
+              },
+            contentDescription = null,
+            tint = if (isInOutgoingBubble) textColor else MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(22.dp),
+          )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text =
+              media.filename
+                ?: when {
+                  isImage -> "تصویر • برای نمایش لمس کنید"
+                  isVideo -> "ویدیو • برای نمایش لمس کنید"
+                  else -> "فایل پیوست"
+                },
+            style = MaterialTheme.typography.titleSmall,
+            color = contentTint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+          Spacer(modifier = Modifier.height(2.dp))
+          val metaParts =
+            listOfNotNull(
+              media.format?.uppercase(),
+              Formatters.formatBytes(media.sizeBytes).ifBlank { null },
+              if (isImage || isVideo) "برای نمایش لمس کنید" else "باز کردن / دانلود",
+            )
+          Text(
+            text = metaParts.joinToString(" • "),
+            style = MaterialTheme.typography.labelSmall,
+            color = subTint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        IconButton(
+          onClick = {
+            clipboard.setText(AnnotatedString(safeMediaUrl))
+            Toast.makeText(context, "لینک رسانه کپی شد.", Toast.LENGTH_SHORT).show()
+          }
+        ) {
+          Icon(
+            imageVector = Icons.Default.ContentCopy,
+            contentDescription = "کپی لینک رسانه",
+            tint = subTint,
+            modifier = Modifier.size(18.dp),
+          )
+        }
+        Box(
+          modifier = Modifier.padding(end = 6.dp),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            imageVector = if (isImage) Icons.Default.Download else Icons.Default.OpenInNew,
+            contentDescription = if (isImage) "دانلود و نمایش تصویر" else "باز کردن لینک",
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(20.dp),
+          )
+        }
+      }
+    }
+  }
+
+  if (showLightbox) {
+    MediaLightboxDialog(
+      url = safeMediaUrl,
+      title = media.filename ?: "تصویر",
+      onDismiss = { showLightbox = false },
+      onCopyLink = {
+        clipboard.setText(AnnotatedString(safeMediaUrl))
+        Toast.makeText(context, "لینک تصویر کپی شد.", Toast.LENGTH_SHORT).show()
+      },
+      onOpenExternal = {
+        runCatching {
+          context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeMediaUrl)))
+        }
+      },
+    )
+  }
+}
+
+@Composable
+private fun MediaLightboxDialog(
+  url: String,
+  title: String,
+  onDismiss: () -> Unit,
+  onCopyLink: () -> Unit,
+  onOpenExternal: () -> Unit,
+) {
+  var scale by remember { mutableFloatStateOf(1f) }
+  var offset by remember { mutableStateOf(Offset.Zero) }
+
+  Dialog(
+    onDismissRequest = onDismiss,
+    properties = DialogProperties(usePlatformDefaultWidth = false),
+  ) {
+    Box(
+      modifier =
+        Modifier.fillMaxSize()
+          .background(Color.Black.copy(alpha = 0.96f))
+          .systemBarsPadding()
+    ) {
+      Box(
+        modifier =
+          Modifier.fillMaxSize()
+            .pointerInput(Unit) {
+              detectTapGestures(
+                onDoubleTap = {
+                  if (scale > 1.05f) {
+                    scale = 1f
+                    offset = Offset.Zero
+                  } else {
+                    scale = 2.4f
+                  }
+                }
+              )
+            }
+            .pointerInput(Unit) {
+              detectTransformGestures { _, pan, zoom, _ ->
+                val newScale = (scale * zoom).coerceIn(1f, 4f)
+                scale = newScale
+                offset =
+                  if (newScale > 1.02f) {
+                    Offset(
+                      x = (offset.x + pan.x).coerceIn(-600f, 600f),
+                      y = (offset.y + pan.y).coerceIn(-600f, 600f),
+                    )
+                  } else {
+                    Offset.Zero
+                  }
+              }
+            },
+        contentAlignment = Alignment.Center,
+      ) {
+        val context = LocalContext.current
+        var lightboxLoading by remember(url) { mutableStateOf(true) }
+        var lightboxError by remember(url) { mutableStateOf(false) }
+        val dataBitmap = remember(url) { decodeDataUriImageBitmap(url) }
+
+        if (dataBitmap != null) {
+          lightboxLoading = false
+          lightboxError = false
+          Image(
+            bitmap = dataBitmap,
+            contentDescription = title,
+            contentScale = ContentScale.Fit,
+            modifier =
+              Modifier.fillMaxSize().graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                translationX = offset.x
+                translationY = offset.y
+              },
+          )
+        } else {
+          val lightboxReq =
+            remember(url, context) {
+              ImageRequest.Builder(context)
+                .data(url)
+                .allowHardware(false)
+                .crossfade(200)
+                .build()
+            }
+          AsyncImage(
+            model = lightboxReq,
+            contentDescription = title,
+            contentScale = ContentScale.Fit,
+            onState = { st ->
+              lightboxLoading = st is AsyncImagePainter.State.Loading
+              lightboxError = st is AsyncImagePainter.State.Error
+            },
+            modifier =
+              Modifier.fillMaxSize().graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                translationX = offset.x
+                translationY = offset.y
+              },
+          )
+        }
+
+        if (lightboxLoading) {
+          CircularProgressIndicator(color = Color.White)
+        } else if (lightboxError) {
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Default.BrokenImage,
+              contentDescription = null,
+              tint = Color.White.copy(alpha = 0.75f),
+              modifier = Modifier.size(40.dp),
+            )
+            Text(
+              text = "بارگذاری تصویر امکان‌پذیر نشد",
+              color = Color.White.copy(alpha = 0.85f),
+              style = MaterialTheme.typography.bodyMedium,
+            )
+            FilledTonalButton(onClick = onOpenExternal) { Text("باز کردن در مرورگر") }
+          }
+        }
+      }
+
+      Surface(
+        color = Color.Black.copy(alpha = 0.65f),
+        modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth(),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          IconButton(onClick = onDismiss) {
+            Icon(Icons.Default.Close, contentDescription = "بستن", tint = Color.White)
+          }
+          Text(
+            text = title,
+            color = Color.White,
+            style = MaterialTheme.typography.titleSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
+          )
+          IconButton(onClick = onCopyLink) {
+            Icon(Icons.Default.ContentCopy, contentDescription = "کپی لینک", tint = Color.White)
+          }
+          IconButton(onClick = onOpenExternal) {
+            Icon(Icons.Default.Download, contentDescription = "دانلود در مرورگر", tint = Color.White)
+          }
+        }
+      }
+    }
+  }
+}
+
+private val INVITE_CODE_REGEX = Regex("""#join=([A-Za-z0-9_-]{6,64})""")
+
+fun extractInviteCodesFromBody(body: String): List<String> =
+  INVITE_CODE_REGEX.findAll(body).map { it.groupValues[1] }.distinct().toList()
+
+fun extractGlassLinksFromBody(body: String): List<Pair<String, String>> =
+  com.example.util.GlassButtonParser.parse(body).buttons.map { it.label to it.url }
+
+/**
+ * Client-side safe Markdown & entity renderer (Section 6.4 ب).
+ * Uses Text + onTextLayout + pointerInput so tapping plain text delegates to [onPlainTextClick]
+ * while spoilers, @mentions, #join= codes, and URLs handle their own taps without triggering the menu.
+ */
+@Composable
+fun RichMessageText(
+  text: String,
+  textColor: Color,
+  linkColor: Color = MaterialTheme.colorScheme.secondary,
+  fontSize: TextUnit = TextUnit.Unspecified,
+  onUsernameClick: (String) -> Unit,
+  onInviteCodeClick: (String) -> Unit,
+  onUrlClick: (String) -> Unit,
+  onHashtagClick: (String) -> Unit = {},
+  onPlainTextClick: () -> Unit = {},
+  onLongPress: () -> Unit = {},
+  highlightUsername: String? = null,
+  modifier: Modifier = Modifier,
+) {
+  var revealedSpoilers by remember(text) { mutableStateOf<Set<Int>>(emptySet()) }
+  var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+  val codeBg = textColor.copy(alpha = 0.13f)
+  val cleanHighlightUser = highlightUsername?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }
+
+  val annotated =
+    remember(text, revealedSpoilers, textColor, linkColor, cleanHighlightUser) {
+      buildRichMessageAnnotatedString(
+        raw = text,
+        revealedSpoilers = revealedSpoilers,
+        baseColor = textColor,
+        linkColor = linkColor,
+        codeBg = codeBg,
+        highlightUsername = cleanHighlightUser,
+      )
+    }
+
+  val baseStyle = MaterialTheme.typography.bodyLarge.copy(
+    color = textColor,
+    fontSize = if (fontSize != TextUnit.Unspecified) fontSize else MaterialTheme.typography.bodyLarge.fontSize,
+    lineHeight = if (fontSize != TextUnit.Unspecified) (fontSize.value * 1.48f).sp else MaterialTheme.typography.bodyLarge.lineHeight,
+  )
+
+  Text(
+    text = annotated,
+    style = baseStyle,
+    onTextLayout = { textLayoutResult = it },
+    modifier =
+      modifier.pointerInput(annotated) {
+        detectTapGestures(
+          onTap = { tapOffset ->
+            val layout = textLayoutResult
+            if (layout == null) {
+              onPlainTextClick()
+              return@detectTapGestures
+            }
+            val line = layout.getLineForVerticalPosition(tapOffset.y)
+            val withinLineX =
+              tapOffset.x >= layout.getLineLeft(line) - 10f &&
+                tapOffset.x <= layout.getLineRight(line) + 10f
+            val withinLineY =
+              tapOffset.y >= layout.getLineTop(line) - 6f &&
+                tapOffset.y <= layout.getLineBottom(line) + 6f
+            if (!withinLineX || !withinLineY) {
+              onPlainTextClick()
+              return@detectTapGestures
+            }
+            val charOffset = layout.getOffsetForPosition(tapOffset)
+            val ann = annotated.getStringAnnotations(charOffset, charOffset).firstOrNull()
+            when (ann?.tag) {
+              "SPOILER" -> {
+                val idx = ann.item.toIntOrNull()
+                if (idx != null) {
+                  revealedSpoilers =
+                    if (idx in revealedSpoilers) revealedSpoilers - idx
+                    else revealedSpoilers + idx
+                }
+              }
+              "USERNAME" -> onUsernameClick(ann.item)
+              "INVITE" -> onInviteCodeClick(ann.item)
+              "HASHTAG" -> onHashtagClick(ann.item)
+              "URL" -> onUrlClick(ann.item)
+              else -> onPlainTextClick()
+            }
+          },
+          onLongPress = { onLongPress() },
+        )
+      },
+  )
+}
+
+// Supports 2..32 char @mentions (@ai, @vip, @support), *italic*, __underline__, ~~strike~~, `code`, ```block```, ||spoiler||, #hashtag, and > quote
+private val RICH_TOKEN_REGEX =
+  Regex(
+    """```(?:[a-zA-Z0-9_+-]*\n)?([\s\S]*?)```|`([^`\n]{1,300})`|https?://[^\s<]+|\|\|([^\n|]{1,400})\|\||\*\*([^\n*]{1,500})\*\*|(?<!\*)\*([^\s*\n][^\n*]{0,498})\*(?!\*)|__([^\n_]{1,500})__|~~([^\n~]{1,500})~~|(?<![a-zA-Z0-9._%+-])@([a-zA-Z][a-zA-Z0-9_]{1,31})(?![a-zA-Z0-9_])|(?<![\p{L}\p{N}_])#([\p{L}\p{N}_]{2,40})"""
+  )
+
+private val HASH_USERNAME_REGEX = Regex("""#@([a-zA-Z][a-zA-Z0-9_]{1,31})""")
+
+private fun buildRichMessageAnnotatedString(
+  raw: String,
+  revealedSpoilers: Set<Int>,
+  baseColor: Color,
+  linkColor: Color,
+  codeBg: Color,
+  highlightUsername: String? = null,
+) = buildAnnotatedString {
+  val lines = raw.split('\n')
+  var spoilerCounter = 0
+
+  lines.forEachIndexed { lineIdx, lineRaw ->
+    val isQuote = lineRaw.trimStart().startsWith("> ")
+    val lineText = if (isQuote) "▎ " + lineRaw.trimStart().removePrefix("> ") else lineRaw
+    val quoteStart = length
+    var lastIndex = 0
+
+    for (match in RICH_TOKEN_REGEX.findAll(lineText)) {
+      if (match.range.first > lastIndex) {
+        append(lineText.substring(lastIndex, match.range.first))
+      }
+      val token = match.value
+      val codeBlockInner = match.groups[1]?.value
+      val inlineCodeInner = match.groups[2]?.value
+      val spoilerInner = match.groups[3]?.value
+      val boldInner = match.groups[4]?.value
+      val starItalicInner = match.groups[5]?.value
+      val underlineInner = match.groups[6]?.value
+      val strikeInner = match.groups[7]?.value
+      val mentionUsername = match.groups[8]?.value
+      val hashtag = match.groups[9]?.value
+
+      when {
+        codeBlockInner != null -> {
+          val start = length
+          append(codeBlockInner.trimEnd('\n'))
+          addStyle(
+            SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg, fontSize = 13.sp),
+            start,
+            length,
+          )
+        }
+        inlineCodeInner != null -> {
+          val start = length
+          append(inlineCodeInner)
+          addStyle(
+            SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg, fontSize = 13.sp),
+            start,
+            length,
+          )
+        }
+        token.startsWith("http://") || token.startsWith("https://") -> {
+          val cleanUrl = Formatters.trimTrailingUrlPunctuation(token)
+          val trailing = token.removePrefix(cleanUrl)
+          val start = length
+          append(cleanUrl)
+          addStyle(
+            SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline),
+            start,
+            length,
+          )
+          val joinMatch = INVITE_CODE_REGEX.find(cleanUrl)
+          val userMatch = HASH_USERNAME_REGEX.find(cleanUrl)
+          when {
+            joinMatch != null ->
+              addStringAnnotation("INVITE", joinMatch.groupValues[1], start, length)
+            userMatch != null ->
+              addStringAnnotation("USERNAME", userMatch.groupValues[1], start, length)
+            else -> addStringAnnotation("URL", cleanUrl, start, length)
+          }
+          if (trailing.isNotEmpty()) append(trailing)
+        }
+        spoilerInner != null -> {
+          val idx = spoilerCounter++
+          val isRevealed = idx in revealedSpoilers
+          val start = length
+          append(spoilerInner)
+          addStringAnnotation("SPOILER", idx.toString(), start, length)
+          if (!isRevealed) {
+            addStyle(
+              SpanStyle(
+                color = Color.Transparent,
+                background = baseColor.copy(alpha = 0.30f),
+              ),
+              start,
+              length,
+            )
+          } else {
+            addStyle(SpanStyle(background = baseColor.copy(alpha = 0.11f)), start, length)
+          }
+        }
+        boldInner != null -> {
+          val start = length
+          append(boldInner)
+          addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, length)
+        }
+        starItalicInner != null -> {
+          val start = length
+          append(starItalicInner)
+          addStyle(SpanStyle(fontStyle = FontStyle.Italic), start, length)
+        }
+        underlineInner != null -> {
+          val start = length
+          append(underlineInner)
+          addStyle(SpanStyle(textDecoration = TextDecoration.Underline), start, length)
+        }
+        strikeInner != null -> {
+          val start = length
+          append(strikeInner)
+          addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), start, length)
+        }
+        mentionUsername != null -> {
+          val start = length
+          val isSelfMention =
+            highlightUsername != null && mentionUsername.equals(highlightUsername, ignoreCase = true)
+          append("@$mentionUsername")
+          addStyle(
+            if (isSelfMention) {
+              SpanStyle(
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                background = linkColor.copy(alpha = 0.72f),
+              )
+            } else {
+              SpanStyle(color = linkColor, fontWeight = FontWeight.Medium)
+            },
+            start,
+            length,
+          )
+          addStringAnnotation("USERNAME", mentionUsername, start, length)
+        }
+        hashtag != null -> {
+          val start = length
+          append("#$hashtag")
+          addStyle(SpanStyle(color = linkColor, fontWeight = FontWeight.Medium), start, length)
+          addStringAnnotation("HASHTAG", "#$hashtag", start, length)
+        }
+        else -> append(token)
+      }
+      lastIndex = match.range.last + 1
+    }
+    if (lastIndex < lineText.length) {
+      append(lineText.substring(lastIndex))
+    }
+    if (isQuote && length > quoteStart) {
+      addStyle(
+        SpanStyle(fontStyle = FontStyle.Italic, color = baseColor.copy(alpha = 0.85f)),
+        quoteStart,
+        length,
+      )
+    }
+    if (lineIdx < lines.lastIndex) append('\n')
+  }
+}
+
+/**
+ * Shared 100% opaque Cardinal dialog surface with darkened scrim and rounded chrome.
+ * Ensures dialogs never appear muddy/translucent over chat wallpapers or message lists.
+ */
+@Composable
+fun CardinalAlertDialog(
+  onDismissRequest: () -> Unit,
+  title: (@Composable () -> Unit)? = null,
+  text: (@Composable () -> Unit)? = null,
+  confirmButton: @Composable () -> Unit,
+  dismissButton: (@Composable () -> Unit)? = null,
+  modifier: Modifier = Modifier,
+) {
+  val extColors = LocalCardinalColors.current
+  val dialogBg = if (extColors.isDark) Color(0xFF1C2130) else Color.White
+  val dialogBorder = if (extColors.isDark) Color(0x2EFFFFFF) else Color(0x1F0F172A)
+
+  Dialog(
+    onDismissRequest = onDismissRequest,
+    properties = DialogProperties(usePlatformDefaultWidth = false),
+  ) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(Color.Black.copy(alpha = 0.65f))
+        .clickable(
+          interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+          indication = null,
+          onClick = onDismissRequest,
+        )
+        .padding(horizontal = 24.dp, vertical = 20.dp),
+      contentAlignment = Alignment.Center,
+    ) {
+      Surface(
+        modifier = modifier
+          .fillMaxWidth()
+          .widthIn(max = 420.dp)
+          .imePadding()
+          .clickable(
+            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+            indication = null,
+            onClick = {},
+          ),
+        shape = RoundedCornerShape(24.dp),
+        color = dialogBg,
+        contentColor = extColors.textPrimary,
+        tonalElevation = 0.dp,
+        shadowElevation = 18.dp,
+        border = BorderStroke(1.dp, dialogBorder),
+      ) {
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 20.dp),
+          verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+          if (title != null) {
+            ProvideTextStyle(
+              value = MaterialTheme.typography.titleMedium.copy(
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+                color = extColors.textPrimary,
+              )
+            ) {
+              title()
+            }
+          }
+          if (text != null) {
+            ProvideTextStyle(
+              value = MaterialTheme.typography.bodyMedium.copy(
+                color = extColors.textPrimary.copy(alpha = 0.90f),
+              )
+            ) {
+              text()
+            }
+          }
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            if (dismissButton != null) {
+              dismissButton()
+            }
+            confirmButton()
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Shared recessed high-contrast TextField for dialogs and forms.
+ * Keeps explicit border, recessed fill, and optional LTR layout/direction for handles, phones, URLs, and dates.
+ */
+@Composable
+fun CardinalTextField(
+  value: String,
+  onValueChange: (String) -> Unit,
+  modifier: Modifier = Modifier,
+  label: (@Composable () -> Unit)? = null,
+  placeholder: (@Composable () -> Unit)? = null,
+  leadingIcon: (@Composable () -> Unit)? = null,
+  trailingIcon: (@Composable () -> Unit)? = null,
+  singleLine: Boolean = true,
+  maxLines: Int = if (singleLine) 1 else 6,
+  minLines: Int = 1,
+  enabled: Boolean = true,
+  isError: Boolean = false,
+  isLtr: Boolean = false,
+  visualTransformation: VisualTransformation = VisualTransformation.None,
+  keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+  supportingText: (@Composable () -> Unit)? = null,
+) {
+  val extColors = LocalCardinalColors.current
+  val fieldBg = if (extColors.isDark) Color(0xFF121620) else Color(0xFFF1F5F9)
+  val borderUnfocused = if (extColors.isDark) Color(0x3DFFFFFF) else Color(0x330F172A)
+  val currentLayoutDir = LocalLayoutDirection.current
+  val targetLayoutDir = if (isLtr) LayoutDirection.Ltr else currentLayoutDir
+  val textStyle = LocalTextStyle.current.copy(
+    color = extColors.textPrimary,
+    textDirection = if (isLtr) TextDirection.Ltr else TextDirection.ContentOrRtl,
+  )
+  val colors = OutlinedTextFieldDefaults.colors(
+    focusedContainerColor = fieldBg,
+    unfocusedContainerColor = fieldBg,
+    disabledContainerColor = fieldBg.copy(alpha = 0.6f),
+    errorContainerColor = fieldBg,
+    focusedBorderColor = extColors.accent,
+    unfocusedBorderColor = borderUnfocused,
+    errorBorderColor = BannedRed,
+    focusedTextColor = extColors.textPrimary,
+    unfocusedTextColor = extColors.textPrimary,
+    focusedLabelColor = extColors.accentText,
+    unfocusedLabelColor = extColors.textSecondary,
+    focusedPlaceholderColor = extColors.textSecondary.copy(alpha = 0.72f),
+    unfocusedPlaceholderColor = extColors.textSecondary.copy(alpha = 0.72f),
+    cursorColor = extColors.accent,
+  )
+
+  CompositionLocalProvider(LocalLayoutDirection provides targetLayoutDir) {
+    OutlinedTextField(
+      value = value,
+      onValueChange = onValueChange,
+      modifier = modifier,
+      label = label,
+      placeholder = placeholder,
+      leadingIcon = leadingIcon,
+      trailingIcon = trailingIcon,
+      singleLine = singleLine,
+      maxLines = maxLines,
+      minLines = minLines,
+      enabled = enabled,
+      isError = isError,
+      textStyle = textStyle,
+      visualTransformation = visualTransformation,
+      keyboardOptions = keyboardOptions,
+      supportingText = supportingText,
+      shape = RoundedCornerShape(14.dp),
+      colors = colors,
+    )
+  }
+}
+
+

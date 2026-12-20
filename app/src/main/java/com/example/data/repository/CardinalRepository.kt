@@ -1,0 +1,1090 @@
+package com.example.data.repository
+
+import android.content.Context
+import com.example.data.local.*
+import com.example.data.model.*
+import com.example.data.remote.*
+import com.example.util.Formatters
+import java.io.IOException
+import java.util.Collections
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.withContext
+import retrofit2.Response
+
+class CardinalRepository(context: Context) {
+  val appContext: Context = context.applicationContext
+  private val db = CardinalDatabase.getInstance(appContext)
+  private val chatDao = db.chatCacheDao()
+  private val messageDao = db.messageCacheDao()
+  private val folderDao = db.folderCacheDao()
+  private val draftDao = db.draftDao()
+  val prefs = SessionPreferences(appContext)
+  private val tokenProvider = TokenProvider()
+  private val api: CardinalApiService = NetworkModule.createApiService(tokenProvider)
+
+  private val chatAdapter = NetworkModule.moshi.adapter(ChatDto::class.java)
+  private val messageAdapter = NetworkModule.moshi.adapter(MessageDto::class.java)
+  private val folderAdapter = NetworkModule.moshi.adapter(ChatFolderDto::class.java)
+
+  private val _unauthorizedEvents = MutableSharedFlow<String>(extraBufferCapacity = 1)
+  val unauthorizedEvents: SharedFlow<String> = _unauthorizedEvents.asSharedFlow()
+
+  private val viewedAdIdsThisSession: MutableSet<Long> =
+    Collections.synchronizedSet(mutableSetOf())
+
+  val tokenFlow: Flow<String?> = prefs.tokenFlow
+  val currentUserFlow: Flow<UserDto?> = prefs.currentUserFlow
+  val themeModeFlow: Flow<ThemeMode> = prefs.themeModeFlow
+  val wallpaperFlow: Flow<String> = prefs.wallpaperFlow
+  val messageFontSizeFlow: Flow<Float> = prefs.messageFontSizeFlow
+
+  suspend fun hydrateTokenFromStorage() {
+    tokenProvider.token = prefs.getToken()
+  }
+
+  fun observeCachedChats(ownerUserId: Long): Flow<List<ChatDto>> =
+    chatDao
+      .observeChats(ownerUserId)
+      .distinctUntilChanged { old, new ->
+        old.size == new.size &&
+          old.zip(new).all { (a, b) ->
+            a.chatId == b.chatId && a.sortTimestamp == b.sortTimestamp && a.chatJson == b.chatJson
+          }
+      }
+      .map { entities ->
+        entities
+          .mapNotNull { runCatching { chatAdapter.fromJson(it.chatJson) }.getOrNull() }
+          .distinctBy { it.id }
+          .sortedWith(
+            compareByDescending<ChatDto> { it.isPinned }
+              .thenByDescending {
+                if (it.isPinned) Formatters.parseIsoMillis(it.pinnedAt) ?: 0L else 0L
+              }
+              .thenByDescending {
+                Formatters.parseIsoMillis(it.lastMessageAt ?: it.createdAt) ?: 0L
+              }
+          )
+      }
+      .distinctUntilChanged()
+      .flowOn(Dispatchers.Default)
+
+  fun observeCachedMessages(ownerUserId: Long, chatId: Long): Flow<List<MessageDto>> =
+    messageDao
+      .observeMessages(ownerUserId, chatId)
+      .distinctUntilChanged()
+      .map { entities ->
+        entities
+          .mapNotNull { runCatching { messageAdapter.fromJson(it.messageJson) }.getOrNull() }
+          .distinctBy { it.id }
+      }
+      .distinctUntilChanged()
+      .flowOn(Dispatchers.Default)
+
+  private suspend fun <T> safeCall(
+    checkAuthFailure: Boolean = true,
+    call: suspend () -> Response<ApiEnvelope<T>>,
+  ): ApiResult<T> =
+    withContext(Dispatchers.IO) {
+      try {
+        if (tokenProvider.token.isNullOrBlank()) {
+          tokenProvider.token = prefs.getToken()
+        }
+        val response = call()
+        val result = NetworkModule.parseResponse(response)
+        if (
+          checkAuthFailure &&
+            result is ApiResult.Error &&
+            result.httpCode == 401 &&
+            result.errorCode in setOf("UNAUTHORIZED", "INVALID_TOKEN", "TOKEN_EXPIRED")
+        ) {
+          clearLocalUserState()
+          _unauthorizedEvents.tryEmit(result.message)
+        }
+        result
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: IOException) {
+        ApiResult.Error(
+          httpCode = 0,
+          errorCode = "NETWORK_ERROR",
+          message = "خطا در اتصال به سرور. لطفاً اینترنت خود را بررسی کنید.",
+        )
+      } catch (e: Exception) {
+        ApiResult.Error(
+          httpCode = 0,
+          errorCode = "CLIENT_ERROR",
+          message = e.localizedMessage ?: "خطای غیرمنتظره رخ داد.",
+        )
+      }
+    }
+
+  fun observeCachedFolders(ownerUserId: Long): Flow<List<ChatFolderDto>> =
+    folderDao
+      .observeFolders(ownerUserId)
+      .distinctUntilChanged()
+      .map { entities ->
+        entities.mapNotNull { runCatching { folderAdapter.fromJson(it.folderJson) }.getOrNull() }
+      }
+      .distinctUntilChanged()
+      .flowOn(Dispatchers.Default)
+
+  fun observeDrafts(ownerUserId: Long): Flow<Map<Long, String>> =
+    draftDao
+      .observeDrafts(ownerUserId)
+      .map { list -> list.filter { it.text.isNotBlank() }.associate { it.chatId to it.text } }
+      .distinctUntilChanged()
+      .flowOn(Dispatchers.Default)
+
+  suspend fun getDraftText(chatId: Long): String {
+    val uid = prefs.getUserId() ?: return ""
+    return withContext(Dispatchers.IO) { draftDao.getDraftText(uid, chatId).orEmpty() }
+  }
+
+  suspend fun saveDraft(chatId: Long, text: String) {
+    val uid = prefs.getUserId() ?: return
+    withContext(Dispatchers.IO) {
+      if (text.isBlank()) {
+        draftDao.deleteDraft(uid, chatId)
+      } else {
+        draftDao.upsertDraft(DraftEntity(uid, chatId, text, System.currentTimeMillis()))
+      }
+    }
+  }
+
+  suspend fun clearDraft(chatId: Long) {
+    val uid = prefs.getUserId() ?: return
+    withContext(Dispatchers.IO) { draftDao.deleteDraft(uid, chatId) }
+  }
+
+  private suspend fun patchCachedChat(
+    ownerUserId: Long,
+    chatId: Long,
+    transform: (ChatDto) -> ChatDto,
+  ) {
+    withContext(Dispatchers.IO) {
+      val entity = chatDao.getChat(ownerUserId, chatId) ?: return@withContext
+      val current = runCatching { chatAdapter.fromJson(entity.chatJson) }.getOrNull() ?: return@withContext
+      val updated = transform(current)
+      val json = chatAdapter.toJson(updated)
+      if (json != entity.chatJson) {
+        chatDao.upsertChats(
+          listOf(
+            entity.copy(chatJson = json)
+          )
+        )
+      }
+    }
+  }
+
+  private suspend fun clearPinnedMessageIfMatches(
+    ownerUserId: Long,
+    chatId: Long,
+    deletedIds: Collection<Long>,
+  ) {
+    if (deletedIds.isEmpty()) return
+    val idSet = if (deletedIds is Set<Long>) deletedIds else deletedIds.toHashSet()
+    patchCachedChat(ownerUserId, chatId) { chat ->
+      val pinned = chat.pinnedMessage
+      if (pinned != null && pinned.id in idSet) chat.copy(pinnedMessage = null) else chat
+    }
+  }
+
+  private suspend fun clearPinnedMessageAcrossChats(
+    ownerUserId: Long,
+    deletedIds: Set<Long>,
+  ) {
+    if (deletedIds.isEmpty()) return
+    withContext(Dispatchers.IO) {
+      val entities = chatDao.getAllChatsForUser(ownerUserId)
+      val changed = mutableListOf<CachedChatEntity>()
+      for (entity in entities) {
+        val chat = runCatching { chatAdapter.fromJson(entity.chatJson) }.getOrNull() ?: continue
+        val pinned = chat.pinnedMessage
+        if (pinned != null && pinned.id in deletedIds) {
+          changed.add(entity.copy(chatJson = chatAdapter.toJson(chat.copy(pinnedMessage = null))))
+        }
+      }
+      if (changed.isNotEmpty()) {
+        chatDao.upsertChats(changed)
+      }
+    }
+  }
+
+  private suspend fun clearLocalUserState() {
+    withContext(Dispatchers.IO) {
+      val uid = prefs.getUserId()
+      if (uid != null) {
+        chatDao.deleteAllChatsForUser(uid)
+        messageDao.deleteAllMessagesForUser(uid)
+        folderDao.deleteAllFoldersForUser(uid)
+        draftDao.deleteAllDraftsForUser(uid)
+      }
+      runCatching { db.clearAllTables() }
+    }
+    viewedAdIdsThisSession.clear()
+    tokenProvider.token = null
+    prefs.clearSession()
+  }
+
+  // 5.1 Health
+  suspend fun getHealth(): ApiResult<HealthDto> = safeCall(checkAuthFailure = false) { api.getHealth() }
+
+  // 5.2 Auth & Sessions
+  suspend fun getRegistrationStatus(): ApiResult<RegistrationStatusDto> =
+    safeCall(checkAuthFailure = false) { api.getRegistrationStatus() }
+
+  suspend fun register(
+    phone: String,
+    fullName: String,
+    password: String,
+    username: String?,
+  ): ApiResult<AuthResponseDto> {
+    val res =
+      safeCall(checkAuthFailure = false) {
+        api.register(
+          RegisterRequest(
+            phone = phone.trim(),
+            fullName = fullName.trim(),
+            password = password,
+            username = username?.trim()?.ifBlank { null },
+          )
+        )
+      }
+    if (res is ApiResult.Success) {
+      tokenProvider.token = res.data.token
+      prefs.saveSession(res.data.token, res.data.user)
+    }
+    return res
+  }
+
+  suspend fun login(phone: String, password: String): ApiResult<AuthResponseDto> {
+    val res =
+      safeCall(checkAuthFailure = false) {
+        api.login(LoginRequest(phone = phone.trim(), password = password))
+      }
+    if (res is ApiResult.Success) {
+      tokenProvider.token = res.data.token
+      prefs.saveSession(res.data.token, res.data.user)
+    }
+    return res
+  }
+
+  suspend fun logout(): ApiResult<LogoutResponseDto> {
+    val res = safeCall(checkAuthFailure = false) { api.logout() }
+    clearLocalUserState()
+    return res
+  }
+
+  suspend fun getSessions(): ApiResult<SessionsWrapperDto> = safeCall { api.getSessions() }
+
+  suspend fun revokeSession(target: String): ApiResult<GenericActionResponseDto> = safeCall {
+    api.revokeSession(target)
+  }
+
+  // 5.3 Users & Profile
+  suspend fun refreshMe(): ApiResult<MeResponseDto> {
+    val res = safeCall { api.getMe() }
+    if (res is ApiResult.Success) {
+      prefs.updateUser(res.data.user)
+    }
+    return res
+  }
+
+  suspend fun updateMe(request: UpdateProfileRequest): ApiResult<UserWrapperDto> {
+    val res = safeCall { api.updateMe(request) }
+    if (res is ApiResult.Success) {
+      prefs.updateUser(res.data.user)
+    }
+    return res
+  }
+
+  suspend fun updateEmojiStatus(
+    emoji: String?,
+    durationMinutes: Int? = null,
+  ): ApiResult<EmojiStatusResponseDto> {
+    val res = safeCall { api.updateEmojiStatus(EmojiStatusRequest(emoji, durationMinutes)) }
+    if (res is ApiResult.Success) {
+      val current = currentUserFlow.firstOrNull()
+      if (current != null) {
+        prefs.updateUser(current.copy(statusEmoji = res.data.statusEmoji))
+      }
+    }
+    return res
+  }
+
+  suspend fun deleteAccount(password: String): ApiResult<DeletedResponseDto> {
+    val res = safeCall { api.deleteAccount(DeleteAccountRequest(password)) }
+    if (res is ApiResult.Success) {
+      clearLocalUserState()
+    }
+    return res
+  }
+
+  suspend fun changePassword(request: ChangePasswordRequest): ApiResult<PasswordChangedDto> = safeCall {
+    api.changePassword(request)
+  }
+
+  suspend fun changePhone(request: ChangePhoneRequest): ApiResult<UserWrapperDto> {
+    val res = safeCall { api.changePhone(request) }
+    if (res is ApiResult.Success) {
+      prefs.updateUser(res.data.user)
+    }
+    return res
+  }
+
+  suspend fun getContacts(query: String? = null): ApiResult<ContactsWrapperDto> = safeCall {
+    api.getContacts(query = query?.trim()?.ifBlank { null })
+  }
+
+  suspend fun addContact(request: AddContactRequest): ApiResult<ContactWrapperDto> = safeCall {
+    api.addContact(request)
+  }
+
+  suspend fun deleteContact(id: Long): ApiResult<GenericActionResponseDto> = safeCall {
+    api.deleteContact(id)
+  }
+
+  suspend fun searchUsers(query: String? = null): ApiResult<UsersWrapperDto> = safeCall {
+    api.searchUsers(query = query?.trim()?.ifBlank { null })
+  }
+
+  suspend fun getBlockedUsers(): ApiResult<BlockedUsersWrapperDto> = safeCall {
+    api.getBlockedUsers()
+  }
+
+  suspend fun sendHeartbeat(): ApiResult<OnlineUserStatusDto> = safeCall { api.heartbeat() }
+
+  suspend fun blockUser(id: Long): ApiResult<GenericActionResponseDto> = safeCall {
+    api.blockUser(id)
+  }
+
+  suspend fun unblockUser(id: Long): ApiResult<GenericActionResponseDto> = safeCall {
+    api.unblockUser(id)
+  }
+
+  suspend fun getUser(id: Long): ApiResult<UserWrapperDto> = safeCall { api.getUser(id) }
+
+  // 5.4 Chats
+  suspend fun refreshChats(): ApiResult<ChatsWrapperDto> {
+    val res = safeCall { api.getChats() }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      cacheChats(uid, res.data.chats)
+    }
+    return res
+  }
+
+  private suspend fun cacheChats(ownerUserId: Long, chats: List<ChatDto>) {
+    withContext(Dispatchers.IO) {
+      val existingById = chatDao.getAllChatsForUser(ownerUserId).associateBy { it.chatId }
+      val changedEntities = ArrayList<CachedChatEntity>(chats.size)
+      val currentIds = HashSet<Long>(chats.size)
+      for (chat in chats) {
+        currentIds.add(chat.id)
+        val existing = existingById[chat.id]
+        val sortTs = chat.lastMessageAt ?: chat.createdAt ?: ""
+        val json = chatAdapter.toJson(chat)
+        if (existing == null || existing.chatJson != json || existing.sortTimestamp != sortTs) {
+          changedEntities.add(
+            CachedChatEntity(
+              ownerUserId = ownerUserId,
+              chatId = chat.id,
+              chatJson = json,
+              sortTimestamp = sortTs,
+              lastSyncTime = existing?.lastSyncTime,
+            )
+          )
+        }
+      }
+      if (changedEntities.isNotEmpty()) {
+        chatDao.upsertChats(changedEntities)
+      }
+      val staleIds = existingById.keys.filter { it !in currentIds }
+      if (staleIds.isNotEmpty()) {
+        chatDao.deleteChatsByIds(ownerUserId, staleIds)
+      }
+    }
+  }
+
+  suspend fun getCachedChat(ownerUserId: Long, chatId: Long): ChatDto? =
+    withContext(Dispatchers.IO) {
+      val entity = chatDao.getChat(ownerUserId, chatId) ?: return@withContext null
+      runCatching { chatAdapter.fromJson(entity.chatJson) }.getOrNull()
+    }
+
+  suspend fun cacheSingleChat(chat: ChatDto) {
+    val uid = prefs.getUserId() ?: return
+    withContext(Dispatchers.IO) {
+      val existing = chatDao.getChat(uid, chat.id)
+      val sortTs = chat.lastMessageAt ?: chat.createdAt ?: ""
+      val json = chatAdapter.toJson(chat)
+      if (existing == null || existing.chatJson != json || existing.sortTimestamp != sortTs) {
+        chatDao.upsertChats(
+          listOf(
+            CachedChatEntity(
+              ownerUserId = uid,
+              chatId = chat.id,
+              chatJson = json,
+              sortTimestamp = sortTs,
+              lastSyncTime = existing?.lastSyncTime,
+            )
+          )
+        )
+      }
+    }
+  }
+
+  suspend fun startPrivateChat(request: StartPrivateChatRequest): ApiResult<ChatWrapperDto> {
+    val res = safeCall { api.startPrivateChat(request) }
+    if (res is ApiResult.Success) cacheSingleChat(res.data.chat)
+    return res
+  }
+
+  suspend fun createGroup(request: CreateGroupRequest): ApiResult<ChatWrapperDto> {
+    val res = safeCall { api.createGroup(request) }
+    if (res is ApiResult.Success) cacheSingleChat(res.data.chat)
+    return res
+  }
+
+  suspend fun createChannel(request: CreateChannelRequest): ApiResult<ChatWrapperDto> {
+    val res = safeCall { api.createChannel(request) }
+    if (res is ApiResult.Success) cacheSingleChat(res.data.chat)
+    return res
+  }
+
+  suspend fun discoverChannels(
+    query: String? = null,
+    type: String = "all",
+  ): ApiResult<DiscoverChannelsWrapperDto> = safeCall {
+    api.discoverChannels(query = query?.trim()?.ifBlank { null }, type = type)
+  }
+
+  suspend fun searchGlobal(
+    query: String,
+    limit: Int = 15,
+  ): ApiResult<GlobalSearchResponseDto> = safeCall {
+    api.searchGlobal(query = query.trim(), limit = limit)
+  }
+
+  suspend fun previewPublicChat(
+    id: Long,
+    limit: Int = 25,
+  ): ApiResult<PublicChatPreviewResponseDto> = safeCall { api.previewPublicChat(id, limit) }
+
+  suspend fun joinChat(id: Long): ApiResult<ChatWrapperDto> {
+    val res = safeCall { api.joinChat(id) }
+    if (res is ApiResult.Success) cacheSingleChat(res.data.chat)
+    return res
+  }
+
+  suspend fun leaveChat(id: Long): ApiResult<GenericActionResponseDto> {
+    val res = safeCall { api.leaveChat(id) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      chatDao.deleteChat(uid, id)
+      messageDao.deleteMessagesForChat(uid, id)
+    }
+    return res
+  }
+
+  suspend fun getChatDetail(id: Long): ApiResult<ChatWrapperDto> {
+    val res = safeCall { api.getChatDetail(id) }
+    if (res is ApiResult.Success) cacheSingleChat(res.data.chat)
+    return res
+  }
+
+  suspend fun updateChat(id: Long, request: UpdateChatRequest): ApiResult<ChatWrapperDto> {
+    val res = safeCall { api.updateChat(id, request) }
+    if (res is ApiResult.Success) cacheSingleChat(res.data.chat)
+    return res
+  }
+
+  suspend fun deleteChat(id: Long): ApiResult<GenericActionResponseDto> {
+    val res = safeCall { api.deleteChat(id) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      chatDao.deleteChat(uid, id)
+      messageDao.deleteMessagesForChat(uid, id)
+    }
+    return res
+  }
+
+  suspend fun addMembers(id: Long, request: AddMembersRequest): ApiResult<AddMembersResponseDto> =
+    safeCall {
+      api.addMembers(id, request)
+    }
+
+  suspend fun removeMember(id: Long, uid: Long): ApiResult<GenericActionResponseDto> = safeCall {
+    api.removeMember(id, uid)
+  }
+
+  suspend fun setAdmin(id: Long, request: AdminPromoteRequest): ApiResult<GenericActionResponseDto> =
+    safeCall {
+      api.setAdmin(id, request)
+    }
+
+  suspend fun transferOwner(id: Long, targetUserId: Long): ApiResult<GenericActionResponseDto> =
+    safeCall {
+      api.transferOwner(id, TransferOwnerRequest(targetUserId))
+    }
+
+  suspend fun regenerateInviteLink(id: Long): ApiResult<InviteLinkResponseDto> = safeCall {
+    api.regenerateInviteLink(id)
+  }
+
+  suspend fun joinByInvite(code: String): ApiResult<ChatWrapperDto> {
+    val cleanCode = code.substringAfter("#join=").trim()
+    val res = safeCall { api.joinByInvite(cleanCode) }
+    if (res is ApiResult.Success) cacheSingleChat(res.data.chat)
+    return res
+  }
+
+  suspend fun getChatBans(id: Long): ApiResult<ChatBansWrapperDto> = safeCall {
+    api.getChatBans(id)
+  }
+
+  suspend fun banMember(id: Long, userId: Long, reason: String?): ApiResult<GenericActionResponseDto> =
+    safeCall {
+      api.banMember(id, BanMemberRequest(userId, reason?.trim()?.ifBlank { null }))
+    }
+
+  suspend fun unbanMember(id: Long, uid: Long): ApiResult<GenericActionResponseDto> = safeCall {
+    api.unbanMember(id, uid)
+  }
+
+  suspend fun markRead(id: Long, lastReadMessageId: Long? = null): ApiResult<ReadResponseDto> =
+    safeCall {
+      api.markRead(id, MarkReadRequest(lastReadMessageId))
+    }
+
+  suspend fun sendTyping(id: Long, isTyping: Boolean = true): ApiResult<GenericActionResponseDto> =
+    safeCall {
+      api.sendTyping(id, TypingRequest(isTyping))
+    }
+
+  suspend fun toggleMute(id: Long, isMuted: Boolean? = null): ApiResult<MuteResponseDto> =
+    safeCall {
+      api.toggleMute(id, MuteRequest(isMuted))
+    }
+
+  suspend fun togglePinChat(
+    id: Long,
+    isPinned: Boolean? = null,
+  ): ApiResult<PinChatResponseDto> {
+    val res = safeCall { api.togglePinChat(id, PinChatRequest(isPinned)) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      patchCachedChat(uid, id) { chat ->
+        chat.copy(
+          isPinned = res.data.isPinned,
+          pinnedAt = res.data.pinnedAt,
+          isArchived = res.data.isArchived ?: if (res.data.isPinned) false else chat.isArchived,
+        )
+      }
+    }
+    return res
+  }
+
+  suspend fun archiveChat(id: Long, archived: Boolean): ApiResult<ArchiveChatResponseDto> {
+    val res = safeCall { api.archiveChat(id, ArchiveChatRequest(archived)) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      patchCachedChat(uid, id) { chat ->
+        chat.copy(
+          isArchived = res.data.isArchived,
+          isPinned = res.data.isPinned ?: if (res.data.isArchived) false else chat.isPinned,
+        )
+      }
+    }
+    return res
+  }
+
+  suspend fun markChatUnread(id: Long, unread: Boolean): ApiResult<MarkUnreadResponseDto> {
+    val res = safeCall { api.markChatUnread(id, MarkUnreadRequest(unread)) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      patchCachedChat(uid, id) { chat -> chat.copy(isMarkedUnread = res.data.isMarkedUnread) }
+    }
+    return res
+  }
+
+  suspend fun markMentionRead(
+    chatId: Long,
+    messageId: Long,
+  ): ApiResult<MarkMentionReadResponseDto> {
+    val res = safeCall { api.markMentionRead(chatId, MarkMentionReadRequest(messageId)) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      patchCachedChat(uid, chatId) { chat ->
+        chat.copy(
+          unreadMentionsCount = res.data.unreadMentionsCount,
+          unreadMentionMessageIds = res.data.unreadMentionMessageIds,
+        )
+      }
+    }
+    return res
+  }
+
+  suspend fun setChatAutoDelete(id: Long, seconds: Int): ApiResult<AutoDeleteResponseDto> {
+    val res = safeCall { api.setChatAutoDelete(id, AutoDeleteRequest(seconds)) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      patchCachedChat(uid, id) { chat -> chat.copy(autoDeleteSeconds = res.data.autoDeleteSeconds) }
+    }
+    return res
+  }
+
+  suspend fun setChatTheme(id: Long, themeColor: String): ApiResult<ChatThemeResponseDto> {
+    val res = safeCall { api.setChatTheme(id, ChatThemeRequest(themeColor)) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      patchCachedChat(uid, id) { chat -> chat.copy(themeColor = res.data.themeColor) }
+    }
+    return res
+  }
+
+  suspend fun pinMessage(
+    id: Long,
+    messageId: Long,
+    pinForBoth: Boolean = false,
+  ): ApiResult<PinnedWrapperDto> {
+    val res = safeCall { api.pinMessage(id, PinMessageRequest(messageId = messageId, pinForBoth = pinForBoth)) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      patchCachedChat(uid, id) { chat -> chat.copy(pinnedMessage = res.data.pinnedMessage) }
+    }
+    return res
+  }
+
+  suspend fun unpinMessage(
+    id: Long,
+    unpinForBoth: Boolean = false,
+  ): ApiResult<PinnedWrapperDto> {
+    val res = safeCall { api.unpinMessage(id, UnpinMessageRequest(unpinForBoth = unpinForBoth)) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      patchCachedChat(uid, id) { chat -> chat.copy(pinnedMessage = res.data.pinnedMessage) }
+    }
+    return res
+  }
+
+  suspend fun getChatMedia(
+    id: Long,
+    type: String = "all",
+    limit: Int = 50,
+  ): ApiResult<MediaGalleryWrapperDto> = safeCall { api.getChatMedia(id, type, limit) }
+
+  suspend fun clearHistory(id: Long, forBoth: Boolean = false): ApiResult<ClearHistoryResponseDto> {
+    val res = safeCall { api.clearHistory(id, ClearHistoryRequest(forBoth)) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      messageDao.deleteClearedMessages(uid, id, res.data.clearedBeforeMessageId)
+      patchCachedChat(uid, id) { chat -> chat.copy(pinnedMessage = null) }
+    }
+    return res
+  }
+
+  // Scheduled Messages (v3.4.1)
+  suspend fun getScheduledMessages(chatId: Long): ApiResult<ScheduledWrapperDto> = safeCall {
+    api.getScheduledMessages(chatId)
+  }
+
+  suspend fun sendScheduledNow(scheduledId: Long): ApiResult<MessageWrapperDto> {
+    val res = safeCall { api.sendScheduledNow(scheduledId) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      cacheMessages(uid, res.data.message.chatId, listOf(res.data.message))
+    }
+    return res
+  }
+
+  suspend fun deleteScheduledMessage(scheduledId: Long): ApiResult<GenericActionResponseDto> =
+    safeCall { api.deleteScheduledMessage(scheduledId) }
+
+  // Custom Chat Folders (v3.4.1)
+  suspend fun refreshFolders(): ApiResult<FoldersWrapperDto> {
+    val res = safeCall { api.getFolders() }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      withContext(Dispatchers.IO) {
+        folderDao.deleteAllFoldersForUser(uid)
+        val entities =
+          res.data.folders.mapIndexed { idx, folder ->
+            CachedFolderEntity(
+              ownerUserId = uid,
+              folderId = folder.id,
+              sortOrder = if (folder.sortOrder != 0) folder.sortOrder else idx,
+              folderJson = folderAdapter.toJson(folder),
+            )
+          }
+        if (entities.isNotEmpty()) folderDao.upsertFolders(entities)
+      }
+    }
+    return res
+  }
+
+  suspend fun saveFolder(request: SaveFolderRequest): ApiResult<FolderWrapperDto> {
+    val res = safeCall { api.saveFolder(request) }
+    if (res is ApiResult.Success) {
+      val uid = prefs.getUserId()
+      if (uid != null) {
+        withContext(Dispatchers.IO) {
+          val f = res.data.folder
+          folderDao.upsertFolders(
+            listOf(
+              CachedFolderEntity(
+                ownerUserId = uid,
+                folderId = f.id,
+                sortOrder = f.sortOrder,
+                folderJson = folderAdapter.toJson(f),
+              )
+            )
+          )
+        }
+      }
+    }
+    return res
+  }
+
+  suspend fun deleteFolder(folderId: Long): ApiResult<GenericActionResponseDto> {
+    val res = safeCall { api.deleteFolder(folderId) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      withContext(Dispatchers.IO) { folderDao.deleteFolder(uid, folderId) }
+    }
+    return res
+  }
+
+  // 5.5 Messages & Delta Sync (Section 6.1 Local-First pattern)
+  suspend fun syncChatMessagesDelta(chatId: Long): ApiResult<MessagesResponseDto> {
+    val uid = prefs.getUserId() ?: return ApiResult.Error(401, "UNAUTHORIZED", "نیاز به ورود")
+    val maxCachedId = messageDao.getMaxMessageId(uid, chatId)
+    val lastChatSync = chatDao.getChat(uid, chatId)?.lastSyncTime
+
+    if (maxCachedId > 0L) {
+      val deltaRes = safeCall {
+        api.getMessages(
+          id = chatId,
+          limit = 60,
+          afterId = maxCachedId,
+          sinceEditedAt = lastChatSync,
+        )
+      }
+      if (deltaRes is ApiResult.Success) {
+        val data = deltaRes.data
+        if (data.clearedBeforeMessageId > 0L) {
+          messageDao.deleteClearedMessages(uid, chatId, data.clearedBeforeMessageId)
+        }
+        if (data.deletedMessageIds.isNotEmpty()) {
+          messageDao.deleteMessagesInChatByIds(uid, chatId, data.deletedMessageIds)
+        }
+        if (data.hasMore) {
+          // Gap > 60 messages: replace fresh window of 40 messages
+          val freshRes = safeCall { api.getMessages(id = chatId, limit = 40) }
+          if (freshRes is ApiResult.Success) {
+            messageDao.deleteMessagesForChat(uid, chatId)
+            cacheMessages(uid, chatId, freshRes.data.messages)
+            chatDao.updateChatSyncTime(uid, chatId, freshRes.data.syncTime)
+          }
+          return freshRes
+        } else {
+          val toUpsert = data.updatedMessages + data.messages
+          if (toUpsert.isNotEmpty()) {
+            cacheMessages(uid, chatId, toUpsert)
+          }
+          chatDao.updateChatSyncTime(uid, chatId, data.syncTime)
+          return deltaRes
+        }
+      }
+      return deltaRes
+    } else {
+      val initialRes = safeCall { api.getMessages(id = chatId, limit = 40) }
+      if (initialRes is ApiResult.Success) {
+        cacheMessages(uid, chatId, initialRes.data.messages)
+        chatDao.updateChatSyncTime(uid, chatId, initialRes.data.syncTime)
+      }
+      return initialRes
+    }
+  }
+
+  /**
+   * Fetches the latest channel window without `after_id`/`since_edited_at` so the server
+   * registers this user's unique view in `message_views` and returns updated `views_count`
+   * values (which do not bump `edited_at`).
+   */
+  suspend fun refreshChannelLatestWindow(
+    chatId: Long,
+    limit: Int = 40,
+  ): ApiResult<MessagesResponseDto> {
+    val uid = prefs.getUserId() ?: return ApiResult.Error(401, "UNAUTHORIZED", "نیاز به ورود")
+    val res = safeCall { api.getMessages(id = chatId, limit = limit) }
+    if (res is ApiResult.Success) {
+      if (res.data.deletedMessageIds.isNotEmpty()) {
+        messageDao.deleteMessagesInChatByIds(uid, chatId, res.data.deletedMessageIds)
+      }
+      cacheMessages(uid, chatId, res.data.messages)
+      chatDao.updateChatSyncTime(uid, chatId, res.data.syncTime)
+    }
+    return res
+  }
+
+  suspend fun loadOlderMessages(chatId: Long, beforeId: Long): ApiResult<MessagesResponseDto> {
+    val uid = prefs.getUserId()
+    val res = safeCall { api.getMessages(id = chatId, limit = 40, beforeId = beforeId) }
+    if (res is ApiResult.Success && uid != null) {
+      cacheMessages(uid, chatId, res.data.messages, trimToLimit = false)
+    }
+    return res
+  }
+
+  /**
+   * Read-only older message pagination for public channel/group preview mode.
+   * Intentionally does NOT write to Room cache or update chat sync time.
+   */
+  suspend fun loadPreviewOlderMessages(
+    chatId: Long,
+    beforeId: Long,
+    limit: Int = 30,
+  ): ApiResult<MessagesResponseDto> = safeCall {
+    api.getMessages(id = chatId, limit = limit, beforeId = beforeId)
+  }
+
+  private suspend fun cacheMessages(
+    ownerUserId: Long,
+    chatId: Long,
+    messages: List<MessageDto>,
+    trimToLimit: Boolean = true,
+  ) {
+    if (messages.isEmpty()) return
+    withContext(Dispatchers.IO) {
+      val entities =
+        messages.map { msg ->
+          CachedMessageEntity(
+            ownerUserId = ownerUserId,
+            chatId = chatId,
+            messageId = msg.id,
+            messageJson = messageAdapter.toJson(msg),
+          )
+        }
+      messageDao.upsertMessages(entities)
+      if (trimToLimit && messageDao.getMessageCount(ownerUserId, chatId) > CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT) {
+        messageDao.trimMessagesToLimit(
+          ownerUserId,
+          chatId,
+          CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT,
+        )
+      }
+    }
+  }
+
+  suspend fun sendMessage(
+    chatId: Long,
+    request: SendMessageRequest,
+  ): ApiResult<MessageWrapperDto> {
+    val res = safeCall { api.sendMessage(chatId, request) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      cacheMessages(uid, chatId, listOf(res.data.message))
+    }
+    return res
+  }
+
+  suspend fun searchChatMessages(
+    chatId: Long,
+    query: String,
+  ): ApiResult<SearchMessagesWrapperDto> = safeCall {
+    api.searchChatMessages(chatId, query.trim())
+  }
+
+  suspend fun forwardMessage(
+    targetChatId: Long,
+    sourceMessageId: Long,
+  ): ApiResult<MessageWrapperDto> {
+    val res = safeCall { api.forwardMessage(targetChatId, ForwardMessageRequest(sourceMessageId)) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      cacheMessages(uid, targetChatId, listOf(res.data.message))
+    }
+    return res
+  }
+
+  suspend fun toggleReaction(
+    messageId: Long,
+    emoji: String,
+  ): ApiResult<ReactionToggleResponseDto> = safeCall {
+    api.toggleReaction(messageId, ReactionToggleRequest(emoji))
+  }
+
+  suspend fun getStarredMessages(): ApiResult<StarredMessagesWrapperDto> = safeCall {
+    api.getStarredMessages()
+  }
+
+  suspend fun toggleStarMessage(
+    messageId: Long,
+    starred: Boolean,
+  ): ApiResult<StarMessageResponseDto> = safeCall {
+    api.toggleStarMessage(messageId, StarMessageRequest(starred))
+  }
+
+  suspend fun getMessageReaders(messageId: Long): ApiResult<ReadersWrapperDto> = safeCall {
+    api.getMessageReaders(messageId)
+  }
+
+  suspend fun createPoll(
+    chatId: Long,
+    request: CreatePollRequest,
+  ): ApiResult<MessageWrapperDto> {
+    val res = safeCall { api.createPoll(chatId, request) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      cacheMessages(uid, chatId, listOf(res.data.message))
+    }
+    return res
+  }
+
+  suspend fun votePoll(
+    messageId: Long,
+    optionIndexes: List<Int>,
+  ): ApiResult<PollWrapperDto> = safeCall {
+    api.votePoll(messageId, PollVoteRequest(optionIndexes))
+  }
+
+  suspend fun getPollVoters(messageId: Long): ApiResult<PollVotersWrapperDto> = safeCall {
+    api.getPollVoters(messageId)
+  }
+
+  suspend fun closePoll(messageId: Long): ApiResult<PollWrapperDto> = safeCall {
+    api.closePoll(messageId)
+  }
+
+  suspend fun editMessage(messageId: Long, body: String): ApiResult<MessageWrapperDto> {
+    val res = safeCall { api.editMessage(messageId, EditMessageRequest(body)) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      cacheMessages(uid, res.data.message.chatId, listOf(res.data.message))
+    }
+    return res
+  }
+
+  suspend fun deleteMessage(messageId: Long, chatId: Long? = null): ApiResult<GenericActionResponseDto> {
+    val res = safeCall { api.deleteMessage(messageId) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      withContext(Dispatchers.IO) {
+        messageDao.deleteMessageById(uid, messageId)
+      }
+      if (chatId != null) {
+        clearPinnedMessageIfMatches(uid, chatId, listOf(messageId))
+      } else {
+        clearPinnedMessageAcrossChats(uid, setOf(messageId))
+      }
+    }
+    return res
+  }
+
+  suspend fun bulkDeleteMessages(
+    chatId: Long,
+    messageIds: List<Long>,
+  ): ApiResult<BulkDeleteResponseDto> {
+    val res = safeCall { api.bulkDeleteMessages(chatId, BulkDeleteMessagesRequest(messageIds)) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      val deletedIds = res.data.deletedMessageIds
+      if (deletedIds.isNotEmpty()) {
+        withContext(Dispatchers.IO) {
+          messageDao.deleteMessagesInChatByIds(uid, chatId, deletedIds)
+        }
+        clearPinnedMessageIfMatches(uid, chatId, deletedIds)
+      }
+    }
+    return res
+  }
+
+  // 5.8 Delta Sync
+  suspend fun syncTick(activeChatId: Long?): ApiResult<SyncResponseDto> {
+    val uid = prefs.getUserId() ?: return ApiResult.Error(401, "UNAUTHORIZED", "نیاز به ورود")
+    val sinceId = prefs.getSinceMessageId()
+    val sinceEditedAt = prefs.getSinceEditedAt()
+    val res = safeCall {
+      api.sync(
+        sinceMessageId = sinceId,
+        activeChatId = activeChatId,
+        sinceEditedAt = sinceEditedAt,
+      )
+    }
+    if (res is ApiResult.Success) {
+      val sync = res.data
+      prefs.updateSyncCursor(sync.latestMessageId, sync.syncTime)
+      val allMsgs = sync.newMessages + sync.updatedMessages
+      allMsgs
+        .groupBy { it.chatId }
+        .forEach { (cId, list) -> cacheMessages(uid, cId, list) }
+      if (sync.deletedMessages.isNotEmpty() || sync.deletedMessageIds.isNotEmpty()) {
+        withContext(Dispatchers.IO) {
+          val handledIds = HashSet<Long>()
+          sync.deletedMessages
+            .groupBy { it.chatId }
+            .forEach { (cId, refs) ->
+              val ids = refs.map { it.id }
+              handledIds.addAll(ids)
+              messageDao.deleteMessagesInChatByIds(uid, cId, ids)
+              clearPinnedMessageIfMatches(uid, cId, ids)
+            }
+          val remainingIds = sync.deletedMessageIds.filter { it !in handledIds }
+          if (remainingIds.isNotEmpty()) {
+            messageDao.deleteMessagesByIds(uid, remainingIds)
+            clearPinnedMessageAcrossChats(uid, remainingIds.toHashSet())
+          }
+        }
+      }
+      // Patch synced auto-delete and theme updates into Room chat cache
+      sync.chatAutoDelete.forEach { (k, secs) ->
+        k.toLongOrNull()?.let { cId ->
+          patchCachedChat(uid, cId) { it.copy(autoDeleteSeconds = secs) }
+        }
+      }
+      sync.chatThemes.forEach { (k, theme) ->
+        k.toLongOrNull()?.let { cId ->
+          patchCachedChat(uid, cId) { it.copy(themeColor = theme) }
+        }
+      }
+    }
+    return res
+  }
+
+  // 5.9 Reports
+  suspend fun submitReport(request: ReportRequest): ApiResult<ReportResponseDto> = safeCall {
+    api.submitReport(request)
+  }
+
+  // 5.10 Ads
+  suspend fun getActiveAds(): ApiResult<AdsWrapperDto> = safeCall { api.getActiveAds() }
+
+  suspend fun trackAdViewOnce(adId: Long) {
+    if (viewedAdIdsThisSession.add(adId)) {
+      safeCall { api.trackAdView(adId) }
+    }
+  }
+
+  fun pruneTrackedAdViews(activeIds: Set<Long>) {
+    synchronized(viewedAdIdsThisSession) {
+      viewedAdIdsThisSession.retainAll(activeIds)
+    }
+  }
+
+  suspend fun trackAdClick(adId: Long): ApiResult<GenericActionResponseDto> = safeCall {
+    api.trackAdClick(adId)
+  }
+
+  // [78] Global Resolve (supports 2..32 char @handles via query param with path fallback)
+  suspend fun resolveUsername(username: String): ApiResult<ResolveResponseDto> {
+    val clean = username.trim().removePrefix("@")
+    val queryRes = safeCall { api.resolveUsernameQuery(clean) }
+    if (queryRes is ApiResult.Success || (queryRes is ApiResult.Error && queryRes.httpCode != 404)) {
+      return queryRes
+    }
+    return safeCall { api.resolveUsername(clean) }
+  }
+}

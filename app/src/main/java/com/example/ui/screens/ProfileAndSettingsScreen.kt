@@ -1,0 +1,1311 @@
+package com.example.ui.screens
+
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.local.ThemeMode
+import com.example.data.model.*
+import com.example.data.remote.ApiResult
+import com.example.data.repository.CardinalRepository
+import com.example.ui.components.*
+import com.example.ui.theme.*
+import com.example.ui.viewmodel.MainViewModel
+import com.example.util.CardinalNotificationHelper
+import com.example.util.Formatters
+import com.example.util.hasVipOrOfficialBadge
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.Brush
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ProfileAndSettingsScreen(
+  repo: CardinalRepository,
+  mainViewModel: MainViewModel,
+  onBack: () -> Unit,
+  onOpenStarred: () -> Unit = {},
+) {
+  val mainState by mainViewModel.uiState.collectAsStateWithLifecycle()
+  val themeMode by mainViewModel.themeMode.collectAsStateWithLifecycle()
+  val wallpaperKey by mainViewModel.wallpaper.collectAsStateWithLifecycle()
+  val messageFontSize by mainViewModel.messageFontSize.collectAsStateWithLifecycle()
+  val extColors = LocalCardinalColors.current
+  val context = LocalContext.current
+  val scope = rememberCoroutineScope()
+
+  val me = mainState.currentUser
+  var sessions by remember { mutableStateOf<List<SessionDto>>(emptyList()) }
+  var blockedUsers by remember { mutableStateOf<List<UserDto>>(emptyList()) }
+  var statusMessage by remember { mutableStateOf<String?>(null) }
+  var hasNotificationPermission by remember {
+    mutableStateOf(CardinalNotificationHelper.hasNotificationPermission(context))
+  }
+
+  val notifPermissionLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+      hasNotificationPermission = granted
+      statusMessage =
+        if (granted) "اعلان پیام‌های جدید با موفقیت فعال شد."
+        else "مجوز اعلان داده نشد؛ از تنظیمات گوشی می‌توانید آن را فعال کنید."
+    }
+
+  var showEditProfileDialog by remember { mutableStateOf(false) }
+  var showChangePasswordDialog by remember { mutableStateOf(false) }
+  var showChangePhoneDialog by remember { mutableStateOf(false) }
+  var showDeleteAccountDialog by remember { mutableStateOf(false) }
+  var showEmojiStatusSheet by remember { mutableStateOf(false) }
+
+  fun refreshExtra() {
+    scope.launch {
+      mainViewModel.refreshInitialData()
+      hasNotificationPermission = CardinalNotificationHelper.hasNotificationPermission(context)
+      val sRes = repo.getSessions()
+      if (sRes is ApiResult.Success) sessions = sRes.data.sessions.distinctBy { it.id }
+      val bRes = repo.getBlockedUsers()
+      if (bRes is ApiResult.Success) blockedUsers = bRes.data.blockedUsers.distinctBy { it.id }
+    }
+  }
+
+  LaunchedEffect(Unit) { refreshExtra() }
+
+  Scaffold(
+    containerColor = extColors.groupedBackground,
+    topBar = {
+      Column(modifier = Modifier.background(extColors.topBarBackground).statusBarsPadding()) {
+        Row(
+          modifier = Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          IconButton(onClick = onBack, modifier = Modifier.testTag("settings_back_button")) {
+            Icon(
+              Icons.AutoMirrored.Filled.ArrowBack,
+              contentDescription = "بازگشت",
+              tint = extColors.textPrimary,
+            )
+          }
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(
+            text = "پروفایل و تنظیمات",
+            style = MaterialTheme.typography.titleLarge,
+            color = extColors.textPrimary,
+            modifier = Modifier.weight(1f),
+          )
+        }
+        HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+      }
+    },
+  ) { innerPadding ->
+    LazyColumn(
+      modifier = Modifier.fillMaxSize().padding(innerPadding),
+      contentPadding = PaddingValues(bottom = 28.dp),
+      verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      if (me != null) {
+        item(key = "profile_header", contentType = "header") {
+          Column(
+            modifier =
+              Modifier.fillMaxWidth()
+                .background(extColors.topBarBackground)
+                .padding(horizontal = 16.dp, vertical = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+          ) {
+            val meLiveBadge = mainState.meBadges
+            val meYellowExpiry = meLiveBadge?.yellowBadgeExpiresAt ?: me.yellowBadgeExpiresAt
+            val meIsVerifiedBlue = me.isVerifiedBlue || (meLiveBadge?.isVerifiedBlue == true)
+            val meIsPremiumYellowRaw =
+              me.isPremiumYellow || (meLiveBadge?.isPremiumYellow == true)
+            val meIsPremiumYellow =
+              remember(meIsPremiumYellowRaw, meYellowExpiry) {
+                Formatters.isYellowBadgeActive(meIsPremiumYellowRaw, meYellowExpiry)
+              }
+            val meHasVip =
+              meIsVerifiedBlue || meIsPremiumYellow || me.hasVipOrOfficialBadge()
+            val meStatusEmoji =
+              if (meHasVip) (meLiveBadge?.statusEmoji ?: me.statusEmoji)?.takeIf { it.isNotBlank() } else null
+            CardinalAvatar(
+              title = me.fullName,
+              avatarUrl = me.avatarUrl,
+              avatarColor = me.avatarColor,
+              avatarIsHeavy = me.avatarIsHeavy,
+              isOnline = true,
+              onlineBorderColor = extColors.topBarBackground,
+              ringStyle = resolveAvatarRingStyle(
+                isVerifiedBlue = meIsVerifiedBlue,
+                isPremiumYellow = meIsPremiumYellow,
+              ),
+              size = 86.dp,
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+            ) {
+              Text(
+                text = me.fullName,
+                style = MaterialTheme.typography.headlineSmall.copy(fontSize = 20.sp),
+                fontWeight = FontWeight.Bold,
+                color = extColors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+              )
+              VerifiedBadgesRow(
+                isVerifiedBlue = meIsVerifiedBlue,
+                isPremiumYellow = meIsPremiumYellow,
+                badgeSize = 18.dp,
+              )
+              if (meStatusEmoji != null) {
+                Text(
+                  text = meStatusEmoji,
+                  fontSize = 18.sp,
+                  modifier = Modifier.clickable { showEmojiStatusSheet = true },
+                )
+              }
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+              text =
+                listOfNotNull(
+                    me.phone?.takeIf { it.isNotBlank() }?.let { Formatters.formatPhone(it) },
+                    me.username?.takeIf { it.isNotBlank() }?.let { Formatters.formatHandle(it) },
+                  )
+                  .joinToString(" • "),
+              style = MaterialTheme.typography.bodyMedium,
+              color = extColors.textSecondary,
+            )
+            if (meIsPremiumYellow) {
+              val days = remember(meYellowExpiry) { Formatters.formatRemainingDays(meYellowExpiry) }
+              if (days != null && days > 0) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                  color = PremiumYellow.copy(alpha = 0.16f),
+                  border = BorderStroke(0.75.dp, PremiumYellow.copy(alpha = 0.35f)),
+                  shape = RoundedCornerShape(999.dp),
+                ) {
+                  Text(
+                    text = "اشتراک ویژه: ${Formatters.formatInt(days)} روز باقی‌مانده",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (extColors.isDark) PremiumGoldStart else Color(0xFFB45309),
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                  )
+                }
+              }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              HeroQuickActionButton(
+                icon = Icons.Default.Edit,
+                label = "ویرایش",
+                onClick = { showEditProfileDialog = true },
+                modifier = Modifier.weight(1f),
+              )
+              HeroQuickActionButton(
+                icon = Icons.Default.Key,
+                label = "رمز عبور",
+                onClick = { showChangePasswordDialog = true },
+                modifier = Modifier.weight(1f),
+              )
+              HeroQuickActionButton(
+                icon = Icons.Default.PhoneAndroid,
+                label = "شماره",
+                onClick = { showChangePhoneDialog = true },
+                modifier = Modifier.weight(1f),
+              )
+              HeroQuickActionButton(
+                icon =
+                  when (themeMode) {
+                    ThemeMode.DARK -> Icons.Default.DarkMode
+                    ThemeMode.LIGHT -> Icons.Default.LightMode
+                    ThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
+                  },
+                label = "تم",
+                onClick = {
+                  val next =
+                    when (themeMode) {
+                      ThemeMode.SYSTEM -> ThemeMode.LIGHT
+                      ThemeMode.LIGHT -> ThemeMode.DARK
+                      ThemeMode.DARK -> ThemeMode.SYSTEM
+                    }
+                  mainViewModel.setThemeMode(next)
+                },
+                modifier = Modifier.weight(1f),
+              )
+            }
+          }
+          HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+        }
+      }
+
+      if (!statusMessage.isNullOrBlank()) {
+        item(key = "status_banner", contentType = "banner") {
+          Surface(
+            color = extColors.accentSoft,
+            modifier = Modifier.fillMaxWidth().animateContentSize(),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                statusMessage.orEmpty(),
+                color = extColors.textPrimary,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f),
+              )
+              IconButton(onClick = { statusMessage = null }) {
+                Icon(Icons.Default.Close, contentDescription = "بستن", tint = extColors.textSecondary)
+              }
+            }
+          }
+        }
+      }
+
+      if (me != null) {
+        // Account Info Grouped Section
+        item(key = "account_card", contentType = "section") {
+          CardinalGroupedSection {
+            Text(
+              text = "حساب کاربری",
+              style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
+              fontWeight = FontWeight.SemiBold,
+              color = extColors.accentText,
+              modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            )
+            Column(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+              Text(
+                text = me.phone?.takeIf { it.isNotBlank() }?.let { Formatters.formatPhone(it) }.orEmpty(),
+                style = MaterialTheme.typography.bodyLarge,
+                color = extColors.textPrimary,
+              )
+              Text(
+                text = "شماره موبایل",
+                style = MaterialTheme.typography.labelSmall,
+                color = extColors.textSecondary,
+              )
+            }
+            CardinalRowDivider(startIndent = 16.dp)
+            if (!me.username.isNullOrBlank()) {
+              Column(
+                modifier =
+                  Modifier.fillMaxWidth()
+                    .clickable { showEditProfileDialog = true }
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+              ) {
+                Text(
+                  text = Formatters.formatHandle(me.username),
+                  style = MaterialTheme.typography.bodyLarge,
+                  color = extColors.textPrimary,
+                )
+                Text(
+                  text = "نام کاربری",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = extColors.textSecondary,
+                )
+              }
+              CardinalRowDivider(startIndent = 16.dp)
+            }
+            Column(
+              modifier =
+                Modifier.fillMaxWidth()
+                  .clickable { showEditProfileDialog = true }
+                  .padding(horizontal = 16.dp, vertical = 10.dp)
+            ) {
+              Text(
+                text = me.bio?.takeIf { it.isNotBlank() } ?: "بیوگرافی ثبت نشده است",
+                style = MaterialTheme.typography.bodyLarge,
+                color = if (!me.bio.isNullOrBlank()) extColors.textPrimary else extColors.textDim,
+              )
+              Text(
+                text = "درباره من",
+                style = MaterialTheme.typography.labelSmall,
+                color = extColors.textSecondary,
+              )
+            }
+            CardinalRowDivider(startIndent = 16.dp)
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Text(
+                text = "سهمیه مالکیت گروه و کانال",
+                style = MaterialTheme.typography.bodyMedium,
+                color = extColors.textSecondary,
+              )
+              Text(
+                text = "${Formatters.formatInt(mainState.ownedCount)} از ${Formatters.formatInt(mainState.maxOwnedCount)}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = extColors.accentText,
+                fontWeight = FontWeight.SemiBold,
+              )
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+          }
+        }
+
+        // Grouped General Settings: Notifications, Theme, Auto-Purge
+        item(key = "general_settings_card", contentType = "section") {
+          CardinalGroupedSection {
+            Text(
+              text = "ظاهر و اعلان‌ها",
+              style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
+              fontWeight = FontWeight.SemiBold,
+              color = extColors.accentText,
+              modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            )
+            Column(modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                SettingsIconBadge(
+                  icon =
+                    if (hasNotificationPermission) Icons.Default.NotificationsActive
+                    else Icons.Default.NotificationsOff,
+                  tint = if (hasNotificationPermission) OnlineEmerald else PremiumYellow,
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                  Text("اعلان پیام‌های جدید", style = MaterialTheme.typography.titleMedium)
+                  Text(
+                    text =
+                      if (hasNotificationPermission)
+                        "برای گفت‌وگوهای باصدا، داخل و خارج از برنامه اعلان ارسال می‌شود"
+                      else "برای دریافت اعلان مجوز را فعال کنید",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+                Surface(
+                  color =
+                    if (hasNotificationPermission) OnlineEmerald.copy(alpha = 0.16f)
+                    else extColors.textDim.copy(alpha = 0.16f),
+                  shape = RoundedCornerShape(999.dp),
+                ) {
+                  Text(
+                    text = if (hasNotificationPermission) "فعال" else "غیرفعال",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (hasNotificationPermission) OnlineEmerald else extColors.textSecondary,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                  )
+                }
+              }
+              if (!hasNotificationPermission) {
+                Button(
+                  onClick = {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                      runCatching {
+                        context.startActivity(
+                          Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                          }
+                        )
+                      }
+                    }
+                  },
+                  shape = RoundedCornerShape(12.dp),
+                  modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
+                  Text("فعال‌سازی اعلان‌ها")
+                }
+              }
+
+              HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.45f))
+
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                SettingsIconBadge(Icons.Default.Palette, Color(0xFF8B5CF6))
+                Text("ظاهر اپلیکیشن", style = MaterialTheme.typography.titleMedium)
+              }
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                listOf(
+                    ThemeMode.SYSTEM to "سیستم",
+                    ThemeMode.LIGHT to "روشن",
+                    ThemeMode.DARK to "تاریک",
+                  )
+                  .forEach { (mode, label) ->
+                    SegmentedOptionChip(
+                      label = label,
+                      selected = themeMode == mode,
+                      onClick = { mainViewModel.setThemeMode(mode) },
+                      modifier = Modifier.weight(1f),
+                    )
+                  }
+              }
+
+              HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.45f))
+
+              val meLiveBadgeInner = mainState.meBadges
+              val meHasVipInner =
+                me.isVerifiedBlue ||
+                  (meLiveBadgeInner?.isVerifiedBlue == true) ||
+                  Formatters.isYellowBadgeActive(
+                    me.isPremiumYellow || (meLiveBadgeInner?.isPremiumYellow == true),
+                    meLiveBadgeInner?.yellowBadgeExpiresAt ?: me.yellowBadgeExpiresAt,
+                  ) ||
+                  me.hasVipOrOfficialBadge()
+              val currentEmojiInner =
+                (meLiveBadgeInner?.statusEmoji ?: me.statusEmoji)?.takeIf { it.isNotBlank() }
+
+              Row(
+                modifier = Modifier.fillMaxWidth()
+                  .heightIn(min = 48.dp)
+                  .clip(RoundedCornerShape(10.dp))
+                  .clickable { showEmojiStatusSheet = true }
+                  .padding(vertical = 4.dp)
+                  .testTag("settings_emoji_status_row"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                SettingsIconBadge(Icons.Default.AutoAwesome, PremiumYellow, size = 34.dp)
+                Column(modifier = Modifier.weight(1f)) {
+                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                      text = "وضعیت ایموجی",
+                      fontSize = 15.sp,
+                      fontWeight = FontWeight.Medium,
+                      color = extColors.textPrimary,
+                    )
+                    if (!meHasVipInner) VipChip()
+                  }
+                  Text(
+                    text = if (currentEmojiInner != null) "فعال: $currentEmojiInner" else "نمایش ایموجی کنار نام شما",
+                    fontSize = 12.5.sp,
+                    color = extColors.textSecondary,
+                  )
+                }
+                Icon(
+                  imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                  contentDescription = null,
+                  tint = extColors.textDim,
+                  modifier = Modifier.size(20.dp),
+                )
+              }
+
+              HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.45f))
+
+              Row(
+                modifier = Modifier.fillMaxWidth()
+                  .heightIn(min = 48.dp)
+                  .clip(RoundedCornerShape(10.dp))
+                  .clickable { onOpenStarred() }
+                  .padding(vertical = 4.dp)
+                  .testTag("settings_starred_row"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                SettingsIconBadge(Icons.Default.Star, PremiumYellow, size = 34.dp)
+                Column(modifier = Modifier.weight(1f)) {
+                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                      text = "پیام‌های نشان‌شده",
+                      fontSize = 15.sp,
+                      fontWeight = FontWeight.Medium,
+                      color = extColors.textPrimary,
+                    )
+                    if (!meHasVipInner) VipChip()
+                  }
+                  Text(
+                    text = "مشاهده پیام‌های ستاره‌دار شما",
+                    fontSize = 12.5.sp,
+                    color = extColors.textSecondary,
+                  )
+                }
+                Icon(
+                  imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                  contentDescription = null,
+                  tint = extColors.textDim,
+                  modifier = Modifier.size(20.dp),
+                )
+              }
+
+              HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.45f))
+
+              Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                  text = "تصویر پس‌زمینه گفت‌وگو",
+                  fontSize = 14.sp,
+                  fontWeight = FontWeight.Medium,
+                  color = extColors.textPrimary,
+                )
+                Row(
+                  modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  CardinalWallpapers.all.forEach { spec ->
+                    val selected = wallpaperKey == spec.key
+                    val swatchColors = if (extColors.isDark) spec.darkColors else spec.lightColors
+                    Column(
+                      horizontalAlignment = Alignment.CenterHorizontally,
+                      modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { mainViewModel.setWallpaper(spec.key) }
+                        .padding(horizontal = 4.dp, vertical = 4.dp)
+                        .testTag("wallpaper_chip_${spec.key}"),
+                    ) {
+                      Box(
+                        modifier = Modifier
+                          .size(48.dp)
+                          .clip(RoundedCornerShape(12.dp))
+                          .background(Brush.verticalGradient(swatchColors))
+                          .border(
+                            width = if (selected) 2.2.dp else 0.8.dp,
+                            color = if (selected) extColors.accent else extColors.divider,
+                            shape = RoundedCornerShape(12.dp),
+                          ),
+                        contentAlignment = Alignment.Center,
+                      ) {
+                        if (selected) {
+                          Box(
+                            modifier = Modifier.size(20.dp).clip(CircleShape).background(extColors.accent),
+                            contentAlignment = Alignment.Center,
+                          ) {
+                            Icon(Icons.Default.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                          }
+                        }
+                      }
+                      Spacer(modifier = Modifier.height(4.dp))
+                      Text(
+                        text = spec.labelFa,
+                        fontSize = 10.5.sp,
+                        color = if (selected) extColors.accentText else extColors.textSecondary,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                      )
+                    }
+                  }
+                }
+              }
+
+              HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.45f))
+
+              Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = "اندازه فونت پیام‌ها",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = extColors.textPrimary,
+                  )
+                  Text(
+                    text = "${Formatters.formatInt(messageFontSize.toInt())} پیکسل",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = extColors.accentText,
+                  )
+                }
+                Slider(
+                  value = messageFontSize,
+                  onValueChange = { mainViewModel.setMessageFontSize(it) },
+                  valueRange = 12f..20f,
+                  steps = 7,
+                  colors =
+                    SliderDefaults.colors(
+                      thumbColor = extColors.accent,
+                      activeTrackColor = extColors.accent,
+                      inactiveTrackColor = extColors.accent.copy(alpha = 0.22f),
+                      activeTickColor = Color.Transparent,
+                      inactiveTickColor = Color.Transparent,
+                    ),
+                  thumb = {
+                    Box(
+                      modifier =
+                        Modifier.size(18.dp)
+                          .clip(CircleShape)
+                          .background(extColors.accent)
+                          .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
+                    )
+                  },
+                  track = { sliderState ->
+                    SliderDefaults.Track(
+                      sliderState = sliderState,
+                      modifier = Modifier.height(6.dp),
+                      thumbTrackGapSize = 0.dp,
+                      drawStopIndicator = null,
+                    )
+                  },
+                  modifier = Modifier.fillMaxWidth().testTag("message_font_size_slider"),
+                )
+              }
+
+              HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.45f))
+
+              val purgeDays = me.inactiveDeleteDays ?: 30
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                SettingsIconBadge(Icons.Default.AutoDelete, CardinalSky, size = 34.dp)
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "حذف خودکار حساب",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = extColors.textPrimary,
+                  )
+                  Text(
+                    text = "در صورت عدم فعالیت به مدت ${Formatters.formatInt(purgeDays)} روز",
+                    fontSize = 12.5.sp,
+                    color = extColors.textSecondary,
+                  )
+                }
+                Icon(
+                  imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                  contentDescription = null,
+                  tint = extColors.textDim,
+                  modifier = Modifier.size(20.dp),
+                )
+              }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+          }
+        }
+
+        // 6 Privacy Settings Grouped Card
+        item(key = "privacy_card", contentType = "section") {
+          CardinalGroupedSection {
+            Text(
+              text = "حریم خصوصی و امنیت (۶ تنظیم)",
+              style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
+              fontWeight = FontWeight.SemiBold,
+              color = extColors.accentText,
+              modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            )
+            Column(
+              modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+              verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              PrivacySelectorRow("نمایش شماره موبایل", me.phonePrivacy) { value ->
+                scope.launch {
+                  repo.updateMe(UpdateProfileRequest(phonePrivacy = value))
+                  refreshExtra()
+                }
+              }
+              HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+              PrivacySelectorRow("آخرین بازدید و آنلاین بودن", me.lastSeenPrivacy) { value ->
+                scope.launch {
+                  repo.updateMe(UpdateProfileRequest(lastSeenPrivacy = value))
+                  refreshExtra()
+                }
+              }
+              HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+              PrivacySelectorRow("نمایش تصویر پروفایل", me.avatarPrivacy) { value ->
+                scope.launch {
+                  repo.updateMe(UpdateProfileRequest(avatarPrivacy = value))
+                  refreshExtra()
+                }
+              }
+              HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+              PrivacySelectorRow("تاریخ تولد", me.birthdayPrivacy) { value ->
+                scope.launch {
+                  repo.updateMe(UpdateProfileRequest(birthdayPrivacy = value))
+                  refreshExtra()
+                }
+              }
+              HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+              PrivacySelectorRow("لینک فرستنده در فوروارد", me.forwardPrivacy) { value ->
+                scope.launch {
+                  repo.updateMe(UpdateProfileRequest(forwardPrivacy = value))
+                  refreshExtra()
+                }
+              }
+              HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+              PrivacySelectorRow("افزودن به گروه و کانال", me.groupInvitePrivacy) { value ->
+                scope.launch {
+                  repo.updateMe(UpdateProfileRequest(groupInvitePrivacy = value))
+                  refreshExtra()
+                }
+              }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+          }
+        }
+
+        // Active Sessions Grouped Section
+        item(key = "sessions_group", contentType = "section") {
+          CardinalGroupedSection {
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = "نشست‌های فعال (${Formatters.formatInt(sessions.size)})",
+                style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
+                fontWeight = FontWeight.SemiBold,
+                color = extColors.accentText,
+                modifier = Modifier.weight(1f),
+              )
+              if (sessions.size > 1) {
+                TextButton(
+                  onClick = {
+                    scope.launch {
+                      val res = repo.revokeSession("others")
+                      if (res is ApiResult.Success) {
+                        statusMessage = "سایر نشست‌ها بسته شدند."
+                        refreshExtra()
+                      }
+                    }
+                  }
+                ) {
+                  Text("بستن سایر دستگاه‌ها", color = BannedRed, style = MaterialTheme.typography.labelMedium)
+                }
+              }
+            }
+            if (sessions.isEmpty()) {
+              Text(
+                text = "در حال بارگذاری نشست‌ها...",
+                style = MaterialTheme.typography.bodySmall,
+                color = extColors.textSecondary,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+              )
+            } else {
+              sessions.forEachIndexed { idx, session ->
+                Row(
+                  modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 11.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  SettingsIconBadge(
+                    icon =
+                      if (session.platform == "android" || session.platform == "ios")
+                        Icons.Default.Smartphone
+                      else Icons.Default.Computer,
+                    tint = if (session.isCurrent) extColors.accent else VerifiedBlue,
+                  )
+                  Spacer(modifier = Modifier.width(12.dp))
+                  Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                      Text(
+                        text = Formatters.formatDeviceName(session.deviceName, session.platform),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = extColors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                      )
+                      if (session.isCurrent) {
+                        Surface(
+                          color = OnlineEmerald.copy(alpha = 0.16f),
+                          shape = RoundedCornerShape(999.dp),
+                        ) {
+                          Text(
+                            text = "دستگاه فعلی",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = OnlineEmerald,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                          )
+                        }
+                      }
+                    }
+                    Text(
+                      text =
+                        listOfNotNull(
+                            session.ipAddress?.takeIf { it.isNotBlank() }?.let { Formatters.ltrIsolate(it) },
+                            Formatters.formatSessionDateTime(session.lastUsedAt, session.createdAt).ifBlank { null },
+                          )
+                          .joinToString(" • "),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = extColors.textSecondary,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                  if (!session.isCurrent) {
+                    IconButton(
+                      onClick = {
+                        scope.launch {
+                          repo.revokeSession(session.id.toString())
+                          refreshExtra()
+                        }
+                      }
+                    ) {
+                      Icon(
+                        Icons.Default.Close,
+                        contentDescription = "پایان نشست",
+                        tint = BannedRed,
+                      )
+                    }
+                  }
+                }
+                if (idx < sessions.lastIndex) {
+                  CardinalRowDivider(startIndent = 64.dp)
+                }
+              }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+          }
+        }
+
+        // Blocked Users Grouped Section
+        item(key = "blocked_group", contentType = "section") {
+          CardinalGroupedSection {
+            Text(
+              text = "کاربران مسدودشده (${Formatters.formatInt(blockedUsers.size)})",
+              style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
+              fontWeight = FontWeight.SemiBold,
+              color = extColors.accentText,
+              modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            )
+            if (blockedUsers.isEmpty()) {
+              Text(
+                text = "هیچ کاربری مسدود نشده است.",
+                style = MaterialTheme.typography.bodySmall,
+                color = extColors.textSecondary,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+              )
+            } else {
+              blockedUsers.forEachIndexed { idx, user ->
+                Row(
+                  modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  CardinalAvatar(
+                    title = user.fullName,
+                    avatarUrl = user.avatarUrl,
+                    avatarColor = user.avatarColor,
+                    size = 40.dp,
+                  )
+                  Spacer(modifier = Modifier.width(10.dp))
+                  Text(user.fullName, color = extColors.textPrimary, modifier = Modifier.weight(1f))
+                  TextButton(
+                    onClick = {
+                      scope.launch {
+                        repo.unblockUser(user.id)
+                        refreshExtra()
+                      }
+                    }
+                  ) {
+                    Text("رفع مسدودیت", color = extColors.accentText)
+                  }
+                }
+                if (idx < blockedUsers.lastIndex) {
+                  CardinalRowDivider(startIndent = 66.dp)
+                }
+              }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+          }
+        }
+
+        // Delete Account
+        item(key = "delete_account_btn", contentType = "action") {
+          CardinalGroupedSection {
+            Row(
+              modifier =
+                Modifier.fillMaxWidth()
+                  .heightIn(min = 52.dp)
+                  .clickable { showDeleteAccountDialog = true }
+                  .padding(horizontal = 16.dp, vertical = 12.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+              Icon(
+                Icons.Default.DeleteForever,
+                contentDescription = null,
+                tint = BannedRed,
+                modifier = Modifier.size(22.dp),
+              )
+              Text(
+                text = "حذف دائمی حساب کاربری",
+                style = MaterialTheme.typography.bodyLarge,
+                color = BannedRed,
+                fontWeight = FontWeight.Medium,
+              )
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+          }
+        }
+      }
+    }
+  }
+
+  if (showEditProfileDialog && me != null) {
+    var fullName by remember { mutableStateOf(me.fullName) }
+    var username by remember { mutableStateOf(me.username.orEmpty()) }
+    var bio by remember { mutableStateOf(me.bio.orEmpty()) }
+    var avatarUrl by remember { mutableStateOf(me.avatarUrl.orEmpty()) }
+    var birthDate by remember { mutableStateOf(me.birthDate.orEmpty()) }
+
+    CardinalAlertDialog(
+      onDismissRequest = { showEditProfileDialog = false },
+      title = { Text("ویرایش پروفایل") },
+      text = {
+        Column(
+          modifier = Modifier.verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          CardinalTextField(
+            value = fullName,
+            onValueChange = { fullName = it },
+            label = { Text("نام کامل") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          CardinalTextField(
+            value = username,
+            onValueChange = { username = it },
+            label = { Text("نام کاربری (@username)") },
+            singleLine = true,
+            isLtr = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          CardinalTextField(
+            value = bio,
+            onValueChange = { if (it.length <= 300) bio = it },
+            label = { Text("بیوگرافی (حداکثر ۳۰۰ کاراکتر)") },
+            singleLine = false,
+            maxLines = 3,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          CardinalTextField(
+            value = avatarUrl,
+            onValueChange = { avatarUrl = it },
+            label = { Text("لینک تصویر آواتار (https://...)") },
+            singleLine = true,
+            isLtr = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          CardinalTextField(
+            value = birthDate,
+            onValueChange = { birthDate = it },
+            label = { Text("تاریخ تولد (YYYY-MM-DD)") },
+            singleLine = true,
+            isLtr = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            showEditProfileDialog = false
+            scope.launch {
+              when (
+                val res =
+                  repo.updateMe(
+                    UpdateProfileRequest(
+                      fullName = fullName.trim().ifBlank { null },
+                      username = username.trim().removePrefix("@"),
+                      bio = bio.trim(),
+                      avatarUrl = avatarUrl.trim(),
+                      birthDate = birthDate.trim().ifBlank { null },
+                    )
+                  )
+              ) {
+                is ApiResult.Success -> {
+                  statusMessage = "پروفایل به‌روزرسانی شد."
+                  refreshExtra()
+                }
+                is ApiResult.Error -> statusMessage = res.message
+              }
+            }
+          }
+        ) {
+          Text("ذخیره")
+        }
+      },
+      dismissButton = { TextButton(onClick = { showEditProfileDialog = false }) { Text("لغو") } },
+    )
+  }
+
+  if (showChangePasswordDialog) {
+    var currentPass by remember { mutableStateOf("") }
+    var newPass by remember { mutableStateOf("") }
+    var revokeOthers by remember { mutableStateOf(true) }
+    CardinalAlertDialog(
+      onDismissRequest = { showChangePasswordDialog = false },
+      title = { Text("تغییر رمز عبور") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          CardinalTextField(
+            value = currentPass,
+            onValueChange = { currentPass = it },
+            label = { Text("رمز عبور فعلی") },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            isLtr = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          CardinalTextField(
+            value = newPass,
+            onValueChange = { newPass = it },
+            label = { Text("رمز عبور جدید (حداقل ۶ کاراکتر)") },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            isLtr = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = revokeOthers, onCheckedChange = { revokeOthers = it })
+            Text("بستن همه دستگاه‌های دیگر", style = MaterialTheme.typography.bodySmall)
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            if (currentPass.isNotBlank() && newPass.length >= 6) {
+              showChangePasswordDialog = false
+              scope.launch {
+                when (
+                  val res =
+                    repo.changePassword(ChangePasswordRequest(currentPass, newPass, revokeOthers))
+                ) {
+                  is ApiResult.Success -> statusMessage = "رمز عبور تغییر کرد."
+                  is ApiResult.Error -> statusMessage = res.message
+                }
+              }
+            }
+          }
+        ) {
+          Text("تأیید")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showChangePasswordDialog = false }) { Text("لغو") }
+      },
+    )
+  }
+
+  if (showChangePhoneDialog) {
+    var currentPass by remember { mutableStateOf("") }
+    var newPhone by remember { mutableStateOf("") }
+    CardinalAlertDialog(
+      onDismissRequest = { showChangePhoneDialog = false },
+      title = { Text("تغییر شماره موبایل") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          CardinalTextField(
+            value = newPhone,
+            onValueChange = { newPhone = it },
+            label = { Text("شماره موبایل جدید") },
+            singleLine = true,
+            isLtr = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          CardinalTextField(
+            value = currentPass,
+            onValueChange = { currentPass = it },
+            label = { Text("رمز عبور فعلی") },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            isLtr = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            if (newPhone.isNotBlank() && currentPass.isNotBlank()) {
+              showChangePhoneDialog = false
+              scope.launch {
+                when (val res = repo.changePhone(ChangePhoneRequest(currentPass, newPhone))) {
+                  is ApiResult.Success -> {
+                    statusMessage = "شماره موبایل تغییر یافت."
+                    refreshExtra()
+                  }
+                  is ApiResult.Error -> statusMessage = res.message
+                }
+              }
+            }
+          }
+        ) {
+          Text("ذخیره")
+        }
+      },
+      dismissButton = { TextButton(onClick = { showChangePhoneDialog = false }) { Text("لغو") } },
+    )
+  }
+
+  if (showDeleteAccountDialog) {
+    var pass by remember { mutableStateOf("") }
+    CardinalAlertDialog(
+      onDismissRequest = { showDeleteAccountDialog = false },
+      title = { Text("حذف دائمی حساب کاربری") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Text("این عملیات غیرقابل بازگشت است و تمام پیام‌ها و اطلاعات شما حذف می‌شود.")
+          CardinalTextField(
+            value = pass,
+            onValueChange = { pass = it },
+            label = { Text("رمز عبور فعلی برای تأیید") },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            isLtr = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            if (pass.isNotBlank()) {
+              showDeleteAccountDialog = false
+              scope.launch {
+                val res = repo.deleteAccount(pass)
+                if (res is ApiResult.Error) statusMessage = res.message
+              }
+            }
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+        ) {
+          Text("حذف دائمی")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showDeleteAccountDialog = false }) { Text("انصراف") }
+      },
+    )
+  }
+
+  if (showEmojiStatusSheet && me != null) {
+    val meLiveBadge = mainState.meBadges
+    val hasVip =
+      me.isVerifiedBlue ||
+        (meLiveBadge?.isVerifiedBlue == true) ||
+        Formatters.isYellowBadgeActive(
+          me.isPremiumYellow || (meLiveBadge?.isPremiumYellow == true),
+          meLiveBadge?.yellowBadgeExpiresAt ?: me.yellowBadgeExpiresAt,
+        ) ||
+        me.hasVipOrOfficialBadge()
+    EmojiStatusSheet(
+      currentEmoji = meLiveBadge?.statusEmoji ?: me.statusEmoji,
+      hasVipAccess = hasVip,
+      onSelectEmoji = { emoji, duration ->
+        mainViewModel.updateEmojiStatus(emoji, duration)
+        showEmojiStatusSheet = false
+      },
+      onLockedTap = {
+        statusMessage = "وضعیت ایموجی ویژه دارندگان تیک طلایی (VIP) یا تیک آبی رسمی است."
+      },
+      onDismiss = { showEmojiStatusSheet = false },
+    )
+  }
+}
+
+@Composable
+private fun SegmentedOptionChip(
+  label: String,
+  selected: Boolean,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val extColors = LocalCardinalColors.current
+  val accent = if (extColors.isDark) Color(0xFF8774E1) else Color(0xFF2AABEE)
+  val bgColor =
+    if (selected) accent.copy(alpha = if (extColors.isDark) 0.24f else 0.16f)
+    else Color.Transparent
+  val borderColor = if (selected) accent else extColors.divider
+  val borderWidth = if (selected) 1.2.dp else 0.8.dp
+  val textColor =
+    when {
+      selected && extColors.isDark -> Color.White
+      selected -> Color(0xFF1C88C7)
+      extColors.isDark -> Color(0xFF8B93A1)
+      else -> extColors.textSecondary
+    }
+
+  Box(
+    modifier =
+      modifier
+        .minimumInteractiveComponentSize()
+        .height(38.dp)
+        .clip(RoundedCornerShape(10.dp))
+        .background(bgColor)
+        .border(BorderStroke(borderWidth, borderColor), RoundedCornerShape(10.dp))
+        .clickable(onClick = onClick)
+        .padding(horizontal = 8.dp),
+    contentAlignment = Alignment.Center,
+  ) {
+    Text(
+      text = label,
+      fontSize = 13.sp,
+      fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+      color = textColor,
+      maxLines = 1,
+    )
+  }
+}
+
+@Composable
+private fun PrivacySelectorRow(
+  label: String,
+  currentValue: String?,
+  onSelect: (String) -> Unit,
+) {
+  Column(modifier = Modifier.fillMaxWidth()) {
+    Text(label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+    Spacer(modifier = Modifier.height(8.dp))
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      listOf("everybody" to "همه", "contacts" to "مخاطبین", "nobody" to "هیچ‌کس").forEach { (k, lbl) ->
+        SegmentedOptionChip(
+          label = lbl,
+          selected = (currentValue ?: "contacts") == k,
+          onClick = { onSelect(k) },
+          modifier = Modifier.weight(1f),
+        )
+      }
+    }
+  }
+}

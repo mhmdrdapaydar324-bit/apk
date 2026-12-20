@@ -1,0 +1,149 @@
+package com.example.util
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import com.example.MainActivity
+import com.example.R
+import com.example.data.model.ChatDto
+import com.example.data.model.MessageDto
+
+object CardinalNotificationHelper {
+  const val CHANNEL_MESSAGES = "cardinal_messages"
+  const val CHANNEL_SYNC_STATUS = "cardinal_sync_status"
+  const val EXTRA_OPEN_CHAT_ID = "open_chat_id"
+
+  fun ensureChannels(context: Context) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        ?: return
+
+      if (manager.getNotificationChannel(CHANNEL_MESSAGES) == null) {
+        val channel =
+          NotificationChannel(
+              CHANNEL_MESSAGES,
+              "پیام‌های جدید کاردینال",
+              NotificationManager.IMPORTANCE_HIGH,
+            )
+            .apply {
+              description = "اعلان دریافت پیام‌های جدید در گفت‌وگوهای دارای اعلان فعال"
+              enableVibration(true)
+              enableLights(true)
+            }
+        manager.createNotificationChannel(channel)
+      }
+
+      if (manager.getNotificationChannel(CHANNEL_SYNC_STATUS) == null) {
+        val syncChannel =
+          NotificationChannel(
+              CHANNEL_SYNC_STATUS,
+              "همگام‌سازی پس‌زمینه کاردینال",
+              NotificationManager.IMPORTANCE_MIN,
+            )
+            .apply {
+              description = "نمایشگر بی‌صدا برای دریافت آنی پیام‌ها خارج از برنامه"
+              setSound(null, null)
+              enableVibration(false)
+              setShowBadge(false)
+            }
+        manager.createNotificationChannel(syncChannel)
+      }
+    }
+  }
+
+  fun hasNotificationPermission(context: Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+        PackageManager.PERMISSION_GRANTED
+    } else {
+      NotificationManagerCompat.from(context).areNotificationsEnabled()
+    }
+  }
+
+  fun cancelChatNotification(context: Context, chatId: Long) {
+    runCatching { NotificationManagerCompat.from(context).cancel(chatId.toInt()) }
+  }
+
+  fun cancelAllNotifications(context: Context) {
+    runCatching { NotificationManagerCompat.from(context).cancelAll() }
+  }
+
+  fun showNewMessageNotification(
+    context: Context,
+    chat: ChatDto?,
+    message: MessageDto,
+  ) {
+    if (!hasNotificationPermission(context)) return
+    ensureChannels(context)
+
+    val chatId = message.chatId
+    val chatTitle =
+      if (chat != null) Formatters.chatDisplayTitle(chat)
+      else message.sender?.fullName ?: "پیام جدید در کاردینال"
+
+    val rawPreview =
+      when (message.messageType) {
+        "image_link" ->
+          if (!message.body.isNullOrBlank()) "تصویر: ${message.body}" else "لینک تصویر جدید"
+        "video_link" ->
+          if (!message.body.isNullOrBlank()) "ویدیو: ${message.body}" else "لینک ویدیوی جدید"
+        "file_link" ->
+          if (!message.body.isNullOrBlank()) "فایل: ${message.body}"
+          else "فایل: ${message.media?.filename ?: "پیوست"}"
+        "contact" -> "مخاطب: ${message.contact?.fullName ?: message.body ?: "کارت مخاطب"}"
+        else -> message.body?.ifBlank { null } ?: "پیام جدید"
+      }
+
+    val senderPrefix =
+      if (chat?.type == "group" && !message.sender?.fullName.isNullOrBlank()) {
+        "${message.sender?.fullName}: "
+      } else {
+        ""
+      }
+
+    val contentText = "$senderPrefix$rawPreview"
+
+    val intent =
+      Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        putExtra(EXTRA_OPEN_CHAT_ID, chatId)
+      }
+
+    val pendingIntent =
+      PendingIntent.getActivity(
+        context,
+        chatId.toInt(),
+        intent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val notification =
+      NotificationCompat.Builder(context, CHANNEL_MESSAGES)
+        .setSmallIcon(R.drawable.ic_notification_cardinal)
+        .setContentTitle(chatTitle)
+        .setContentText(contentText)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setDefaults(Notification.DEFAULT_ALL)
+        .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+        .setAutoCancel(true)
+        .setContentIntent(pendingIntent)
+        .build()
+
+    try {
+      NotificationManagerCompat.from(context).notify(chatId.toInt(), notification)
+    } catch (_: SecurityException) {
+      // Permission revoked concurrently; ignore safely
+    }
+  }
+}

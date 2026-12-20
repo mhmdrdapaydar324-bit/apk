@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">کاردینال</string>
+    <string name="app_subtitle">پیام‌رسان کاردینال</string>
+    <string name="error_network">خطا در اتصال به سرور. لطفاً اینترنت خود را بررسی کنید.</string>
+    <string name="error_unknown">خطای غیرمنتظره‌ای رخ داد.</string>
+    <string name="saved_messages">پیام‌های ذخیره‌شده</string>
+</resources>

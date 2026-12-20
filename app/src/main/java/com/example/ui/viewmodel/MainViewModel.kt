@@ -1,0 +1,861 @@
+package com.example.ui.viewmodel
+
+import android.content.Intent
+import androidx.compose.runtime.Immutable
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.ThemeMode
+import com.example.data.model.*
+import com.example.data.remote.ApiResult
+import com.example.data.repository.CardinalRepository
+import com.example.sync.CardinalSyncEngine
+import com.example.sync.CardinalSyncService
+import com.example.util.CardinalNotificationHelper
+import com.example.util.Formatters
+import com.example.util.hasVipOrOfficialBadge
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+
+enum class ChatFilterTab(val label: String) {
+  ALL("همه"),
+  PRIVATE("خصوصی"),
+  GROUP("گروه‌ها"),
+  CHANNEL("کانال‌ها"),
+  UNREAD("خوانده‌نشده"),
+}
+
+@Immutable
+data class HomeChatsSnapshot(
+  val archivedChats: List<ChatDto> = emptyList(),
+  val archivedUnreadCount: Int = 0,
+  val chatsByTab: Map<ChatFilterTab, List<ChatDto>> = emptyMap(),
+  val unreadByTab: Map<ChatFilterTab, Int> = emptyMap(),
+  val folderChats: List<ChatDto> = emptyList(),
+)
+
+@Immutable
+data class MainUiState(
+  val currentUser: UserDto? = null,
+  val ownedCount: Int = 0,
+  val maxOwnedCount: Int = 20,
+  val chats: List<ChatDto> = emptyList(),
+  val folders: List<ChatFolderDto> = emptyList(),
+  val selectedFolderId: Long? = null,
+  val showArchived: Boolean = false,
+  val drafts: Map<Long, String> = emptyMap(),
+  val selectedTab: ChatFilterTab = ChatFilterTab.ALL,
+  val isRefreshingChats: Boolean = false,
+  val activeAds: List<AdDto> = emptyList(),
+  val typingByChat: Map<Long, List<TypingUserDto>> = emptyMap(),
+  val onlineUsers: Map<Long, OnlineUserStatusDto> = emptyMap(),
+  val groupOnlineCounts: Map<Long, Int> = emptyMap(),
+  val activeChatReactions: Map<Long, List<ReactionDto>> = emptyMap(),
+  val activeChatViews: Map<Long, Int> = emptyMap(),
+  val activeChatPolls: Map<Long, PollDto> = emptyMap(),
+  val activeChatPinnedMessage: PinnedMessageDto? = null,
+  val activeChatHasPinnedSnapshot: Boolean = false,
+  val activeChatSenderBadges: Map<Long, BadgeStatusDto> = emptyMap(),
+  val meBadges: BadgeStatusDto? = null,
+  val chatBadges: Map<Long, BadgeStatusDto> = emptyMap(),
+  val chatAutoDelete: Map<Long, Int> = emptyMap(),
+  val chatThemes: Map<Long, String> = emptyMap(),
+  val manualUnreadChats: Set<Long> = emptySet(),
+  val readReceipts: Map<Long, Long> = emptyMap(),
+  val deliveryReceipts: Map<Long, Long> = emptyMap(),
+  val unreadOverrides: Map<Long, Int> = emptyMap(),
+  val unreadMentionsByChat: Map<Long, UnreadMentionInfoDto> = emptyMap(),
+  val bannerMessage: String? = null,
+  val resolvedEntity: ResolveResponseDto? = null,
+  val resolveErrorMessage: String? = null,
+  val isResolving: Boolean = false,
+  val globalSearchResults: GlobalSearchResponseDto? = null,
+  val isGlobalSearching: Boolean = false,
+  val cachedContacts: List<UserDto> = emptyList(),
+  val cachedDiscoverUsers: List<UserDto> = emptyList(),
+  val cachedDiscoverGroups: List<DiscoverChannelDto> = emptyList(),
+  val cachedDiscoverChannels: List<DiscoverChannelDto> = emptyList(),
+)
+
+class MainViewModel(
+  private val repo: CardinalRepository,
+  private val syncEngine: CardinalSyncEngine,
+) : ViewModel() {
+  private val _uiState = MutableStateFlow(MainUiState())
+  val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+  private var cacheJob: Job? = null
+  private var foldersJob: Job? = null
+  private var draftsJob: Job? = null
+  private var globalSearchJob: Job? = null
+  private var observedUserId: Long? = null
+
+  val themeMode: StateFlow<ThemeMode> =
+    repo.themeModeFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ThemeMode.DARK)
+
+  val wallpaper: StateFlow<String> =
+    repo.wallpaperFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "default")
+
+  val messageFontSize: StateFlow<Float> =
+    repo.messageFontSizeFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 14.5f)
+
+  val recentEmojis: StateFlow<List<String>> =
+    repo.prefs.recentEmojisFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val homeChatsSnapshot: StateFlow<HomeChatsSnapshot> =
+    _uiState
+      .map { st ->
+        Triple(st.chats, st.unreadOverrides to st.manualUnreadChats, st.folders to st.selectedFolderId)
+      }
+      .distinctUntilChanged()
+      .map { (rawChats, unreadPair, folderPair) ->
+        val (unreadOverrides, manualUnread) = unreadPair
+        val (folders, selectedFolderId) = folderPair
+        val sortedAll =
+          rawChats
+            .distinctBy { it.id }
+            .sortedWith(
+              compareByDescending<ChatDto> { it.isPinned }
+                .thenByDescending {
+                  if (it.isPinned) Formatters.parseIsoMillis(it.pinnedAt) ?: 0L else 0L
+                }
+                .thenByDescending {
+                  Formatters.parseIsoMillis(it.lastMessageAt ?: it.createdAt) ?: 0L
+                }
+            )
+        val archived = sortedAll.filter { it.isArchived }
+        val nonArchived = sortedAll.filter { !it.isArchived }
+        fun isUnread(c: ChatDto): Boolean =
+          (unreadOverrides[c.id] ?: c.unreadCount) > 0 ||
+            c.isMarkedUnread ||
+            c.id in manualUnread
+        val privateList = nonArchived.filter { it.type == "private" || it.type == "saved" }
+        val groupList = nonArchived.filter { it.type == "group" }
+        val channelList = nonArchived.filter { it.type == "channel" }
+        val unreadList = nonArchived.filter(::isUnread)
+        val activeFolder = selectedFolderId?.let { fid -> folders.firstOrNull { it.id == fid } }
+        val folderList =
+          if (activeFolder == null) emptyList()
+          else {
+            val ids = activeFolder.chatIds.toSet()
+            nonArchived.filter { it.id in ids }
+          }
+        HomeChatsSnapshot(
+          archivedChats = archived,
+          archivedUnreadCount = archived.count(::isUnread),
+          chatsByTab = mapOf(
+            ChatFilterTab.ALL to nonArchived,
+            ChatFilterTab.PRIVATE to privateList,
+            ChatFilterTab.GROUP to groupList,
+            ChatFilterTab.CHANNEL to channelList,
+            ChatFilterTab.UNREAD to unreadList,
+          ),
+          unreadByTab = mapOf(
+            ChatFilterTab.ALL to 0,
+            ChatFilterTab.PRIVATE to privateList.count(::isUnread),
+            ChatFilterTab.GROUP to groupList.count(::isUnread),
+            ChatFilterTab.CHANNEL to channelList.count(::isUnread),
+            ChatFilterTab.UNREAD to unreadList.size,
+          ),
+          folderChats = folderList,
+        )
+      }
+      .flowOn(Dispatchers.Default)
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HomeChatsSnapshot())
+
+  init {
+    viewModelScope.launch {
+      syncEngine.liveState.collect { live ->
+        var userToPersist: UserDto? = null
+        _uiState.update { state ->
+          val cur = state.currentUser
+          val senderMe = cur?.id?.let { live.activeChatSenderBadges[it] }
+          val liveMe = live.meBadges
+          val prevMe = state.meBadges
+          val hasBadgeSource = liveMe != null || senderMe != null || prevMe != null
+          val mergedBadge =
+            if (!hasBadgeSource) null
+            else {
+              val blue =
+                (cur?.isVerifiedBlue == true) ||
+                  (liveMe?.isVerifiedBlue == true) ||
+                  (senderMe?.isVerifiedBlue == true) ||
+                  (prevMe?.isVerifiedBlue == true)
+              val yellow =
+                (cur?.isPremiumYellow == true) ||
+                  (liveMe?.isPremiumYellow == true) ||
+                  (senderMe?.isPremiumYellow == true) ||
+                  (prevMe?.isPremiumYellow == true)
+              val expiry =
+                senderMe?.yellowBadgeExpiresAt
+                  ?: liveMe?.yellowBadgeExpiresAt
+                  ?: prevMe?.yellowBadgeExpiresAt
+                  ?: cur?.yellowBadgeExpiresAt
+              val emoji =
+                if (liveMe != null) liveMe.statusEmoji
+                else (senderMe?.statusEmoji ?: cur?.statusEmoji ?: prevMe?.statusEmoji)
+              BadgeStatusDto(
+                isVerifiedBlue = blue,
+                isPremiumYellow = yellow,
+                yellowBadgeExpiresAt = expiry,
+                yellowBadgeFromOwner =
+                  (liveMe?.yellowBadgeFromOwner == true) ||
+                    (senderMe?.yellowBadgeFromOwner == true),
+                statusEmoji = emoji,
+              )
+            }
+          val updatedUser =
+            if (mergedBadge != null && cur != null) {
+              if (
+                cur.isVerifiedBlue != mergedBadge.isVerifiedBlue ||
+                  cur.isPremiumYellow != mergedBadge.isPremiumYellow ||
+                  cur.yellowBadgeExpiresAt != mergedBadge.yellowBadgeExpiresAt ||
+                  cur.statusEmoji != mergedBadge.statusEmoji
+              ) {
+                cur.copy(
+                  isVerifiedBlue = mergedBadge.isVerifiedBlue,
+                  isPremiumYellow = mergedBadge.isPremiumYellow,
+                  yellowBadgeExpiresAt = mergedBadge.yellowBadgeExpiresAt,
+                  statusEmoji = mergedBadge.statusEmoji,
+                ).also { userToPersist = it }
+              } else {
+                cur
+              }
+            } else {
+              cur
+            }
+          val nextState =
+            state.copy(
+              currentUser = updatedUser,
+              meBadges = mergedBadge ?: state.meBadges,
+              typingByChat = live.typingByChat,
+              onlineUsers = live.onlineUsers,
+              groupOnlineCounts = live.groupOnlineCounts,
+              activeChatReactions = live.activeChatReactions,
+              activeChatViews = live.activeChatViews,
+              activeChatPolls = live.activeChatPolls,
+              activeChatPinnedMessage = live.activeChatPinnedMessage,
+              activeChatHasPinnedSnapshot = live.activeChatHasPinnedSnapshot,
+              activeChatSenderBadges = live.activeChatSenderBadges,
+              chatBadges = live.chatBadges,
+              chatAutoDelete = live.chatAutoDelete,
+              chatThemes = live.chatThemes,
+              manualUnreadChats = live.manualUnreadChats,
+              readReceipts = live.readReceipts,
+              deliveryReceipts = live.deliveryReceipts,
+              unreadOverrides = live.unreadOverrides,
+              unreadMentionsByChat = live.unreadMentionsByChat,
+              activeAds = live.activeAds,
+            )
+          if (nextState == state) state else nextState
+        }
+        userToPersist?.let { repo.prefs.updateUser(it) }
+      }
+    }
+
+    viewModelScope.launch {
+      repo.currentUserFlow.collect { user ->
+        _uiState.update { state ->
+          val merged = user?.let { mergeMeBadges(it, state.meBadges) }
+          state.copy(
+            currentUser = merged,
+            meBadges =
+              if (merged != null && (merged.isVerifiedBlue || merged.isPremiumYellow)) {
+                BadgeStatusDto(
+                  isVerifiedBlue = merged.isVerifiedBlue,
+                  isPremiumYellow = merged.isPremiumYellow,
+                  yellowBadgeExpiresAt = merged.yellowBadgeExpiresAt ?: state.meBadges?.yellowBadgeExpiresAt,
+                )
+              } else {
+                state.meBadges
+              },
+          )
+        }
+        if (user != null) {
+          if (observedUserId != user.id) {
+            observedUserId = user.id
+            observeUserChats(user.id)
+          }
+        } else {
+          observedUserId = null
+          syncEngine.resetSessionState()
+          cacheJob?.cancel()
+          foldersJob?.cancel()
+          draftsJob?.cancel()
+          _uiState.update { MainUiState() }
+        }
+      }
+    }
+  }
+
+  private fun mergeMeBadges(user: UserDto, stateMeBadges: BadgeStatusDto?): UserDto {
+    val live = syncEngine.liveState.value
+    val liveMe = live.meBadges
+    val senderMe = live.activeChatSenderBadges[user.id]
+    val blue =
+      user.isVerifiedBlue ||
+        (liveMe?.isVerifiedBlue == true) ||
+        (senderMe?.isVerifiedBlue == true) ||
+        (stateMeBadges?.isVerifiedBlue == true)
+    val yellow =
+      user.isPremiumYellow ||
+        (liveMe?.isPremiumYellow == true) ||
+        (senderMe?.isPremiumYellow == true) ||
+        (stateMeBadges?.isPremiumYellow == true)
+    val expiry =
+      user.yellowBadgeExpiresAt
+        ?: senderMe?.yellowBadgeExpiresAt
+        ?: liveMe?.yellowBadgeExpiresAt
+        ?: stateMeBadges?.yellowBadgeExpiresAt
+    return user.copy(
+      isVerifiedBlue = blue,
+      isPremiumYellow = yellow,
+      yellowBadgeExpiresAt = expiry,
+    )
+  }
+
+  fun reportMeBadge(badge: BadgeStatusDto) {
+    syncEngine.updateMeBadgesIfPresent(badge)
+  }
+
+  private fun observeUserChats(userId: Long) {
+    cacheJob?.cancel()
+    cacheJob =
+      viewModelScope.launch {
+        repo.observeCachedChats(userId).distinctUntilChanged().collect { cachedChats ->
+          val deduped = cachedChats.distinctBy { c -> c.id }
+          _uiState.update { if (it.chats == deduped) it else it.copy(chats = deduped) }
+        }
+      }
+    foldersJob?.cancel()
+    foldersJob =
+      viewModelScope.launch {
+        repo.observeCachedFolders(userId).distinctUntilChanged().collect { cachedFolders ->
+          _uiState.update { if (it.folders == cachedFolders) it else it.copy(folders = cachedFolders) }
+        }
+      }
+    draftsJob?.cancel()
+    draftsJob =
+      viewModelScope.launch {
+        repo.observeDrafts(userId).distinctUntilChanged().collect { draftMap ->
+          _uiState.update { if (it.drafts == draftMap) it else it.copy(drafts = draftMap) }
+        }
+      }
+    refreshInitialData()
+  }
+
+  fun refreshMeSilently() {
+    viewModelScope.launch {
+      val meRes = repo.refreshMe()
+      if (meRes is ApiResult.Success) {
+        val fetched = meRes.data.user
+        syncEngine.updateMeBadgesIfPresent(
+          BadgeStatusDto(
+            isVerifiedBlue = fetched.isVerifiedBlue,
+            isPremiumYellow = fetched.isPremiumYellow,
+            yellowBadgeExpiresAt = fetched.yellowBadgeExpiresAt,
+          )
+        )
+        _uiState.update {
+          it.copy(
+            currentUser = mergeMeBadges(fetched, it.meBadges),
+            ownedCount = meRes.data.ownedGroupsChannelsCount,
+            maxOwnedCount = meRes.data.maxOwnedGroupsChannels,
+          )
+        }
+      }
+    }
+  }
+
+  fun refreshInitialData() {
+    viewModelScope.launch {
+      _uiState.update { it.copy(isRefreshingChats = true) }
+      val meRes = repo.refreshMe()
+      if (meRes is ApiResult.Success) {
+        val fetched = meRes.data.user
+        syncEngine.updateMeBadgesIfPresent(
+          BadgeStatusDto(
+            isVerifiedBlue = fetched.isVerifiedBlue,
+            isPremiumYellow = fetched.isPremiumYellow,
+            yellowBadgeExpiresAt = fetched.yellowBadgeExpiresAt,
+          )
+        )
+        _uiState.update {
+          it.copy(
+            currentUser = mergeMeBadges(fetched, it.meBadges),
+            ownedCount = meRes.data.ownedGroupsChannelsCount,
+            maxOwnedCount = meRes.data.maxOwnedGroupsChannels,
+          )
+        }
+      }
+      repo.refreshChats()
+      repo.refreshFolders()
+      val adsRes = repo.getActiveAds()
+      if (adsRes is ApiResult.Success) {
+        syncEngine.replaceActiveAds(adsRes.data.ads)
+        _uiState.update { st ->
+          if (st.activeAds == adsRes.data.ads) st else st.copy(activeAds = adsRes.data.ads)
+        }
+      }
+      _uiState.update { it.copy(isRefreshingChats = false) }
+    }
+  }
+
+  fun refreshActiveAdsAndSync() {
+    viewModelScope.launch {
+      val adsRes = repo.getActiveAds()
+      if (adsRes is ApiResult.Success) {
+        syncEngine.replaceActiveAds(adsRes.data.ads)
+        _uiState.update { st ->
+          if (st.activeAds == adsRes.data.ads) st else st.copy(activeAds = adsRes.data.ads)
+        }
+      }
+      syncEngine.performSyncTick()
+    }
+  }
+
+  fun updateContactsCache(contacts: List<UserDto>) {
+    _uiState.update { st -> if (st.cachedContacts == contacts) st else st.copy(cachedContacts = contacts) }
+  }
+
+  fun updateDiscoverCache(
+    users: List<UserDto>,
+    groups: List<DiscoverChannelDto>,
+    channels: List<DiscoverChannelDto>,
+  ) {
+    _uiState.update { st ->
+      if (st.cachedDiscoverUsers == users &&
+        st.cachedDiscoverGroups == groups &&
+        st.cachedDiscoverChannels == channels
+      ) {
+        st
+      } else {
+        st.copy(
+          cachedDiscoverUsers = users,
+          cachedDiscoverGroups = groups,
+          cachedDiscoverChannels = channels,
+        )
+      }
+    }
+  }
+
+  fun setForeground(foreground: Boolean) {
+    syncEngine.setForeground(foreground)
+  }
+
+  fun setActiveChatId(chatId: Long?) {
+    syncEngine.setActiveChatId(chatId)
+  }
+
+  fun selectTab(tab: ChatFilterTab) {
+    _uiState.update { it.copy(selectedTab = tab, selectedFolderId = null, showArchived = false) }
+  }
+
+  fun selectFolder(folderId: Long?) {
+    _uiState.update { it.copy(selectedFolderId = folderId, showArchived = false) }
+  }
+
+  fun setShowArchived(show: Boolean) {
+    _uiState.update { it.copy(showArchived = show) }
+  }
+
+  fun clearBanner() {
+    _uiState.update { it.copy(bannerMessage = null) }
+  }
+
+  fun showBanner(msg: String) {
+    _uiState.update { it.copy(bannerMessage = msg) }
+  }
+
+  fun setThemeMode(mode: ThemeMode) {
+    viewModelScope.launch { repo.prefs.setThemeMode(mode) }
+  }
+
+  fun setWallpaper(wallpaperKey: String) {
+    viewModelScope.launch { repo.prefs.setWallpaper(wallpaperKey) }
+  }
+
+  fun setMessageFontSize(sizeSp: Float) {
+    viewModelScope.launch { repo.prefs.setMessageFontSize(sizeSp) }
+  }
+
+  fun updateEmojiStatus(emoji: String?, durationMinutes: Int? = null, onDone: ((Boolean) -> Unit)? = null) {
+    val curUser = _uiState.value.currentUser
+    if (!emoji.isNullOrBlank() && curUser != null && !curUser.hasVipOrOfficialBadge()) {
+      showBanner("وضعیت ایموجی ویژه دارندگان تیک طلایی (VIP) یا تیک آبی رسمی است.")
+      onDone?.invoke(false)
+      return
+    }
+    viewModelScope.launch {
+      when (val res = repo.updateEmojiStatus(emoji, durationMinutes)) {
+        is ApiResult.Success -> {
+          _uiState.update { st ->
+            st.copy(
+              currentUser = st.currentUser?.copy(statusEmoji = res.data.statusEmoji),
+              meBadges = st.meBadges?.copy(statusEmoji = res.data.statusEmoji),
+            )
+          }
+          showBanner(if (emoji.isNullOrBlank()) "وضعیت ایموجی پاک شد." else "وضعیت ایموجی بروزرسانی شد.")
+          onDone?.invoke(true)
+        }
+        is ApiResult.Error -> {
+          showBanner(res.message)
+          onDone?.invoke(false)
+        }
+      }
+    }
+  }
+
+  fun saveFolder(request: SaveFolderRequest) {
+    viewModelScope.launch {
+      when (val res = repo.saveFolder(request)) {
+        is ApiResult.Success -> {
+          repo.refreshFolders()
+          showBanner("پوشه «${res.data.folder.title}» ذخیره شد.")
+        }
+        is ApiResult.Error -> showBanner(res.message)
+      }
+    }
+  }
+
+  fun deleteFolder(folderId: Long) {
+    viewModelScope.launch {
+      when (val res = repo.deleteFolder(folderId)) {
+        is ApiResult.Success -> {
+          if (_uiState.value.selectedFolderId == folderId) {
+            _uiState.update { it.copy(selectedFolderId = null) }
+          }
+          repo.refreshFolders()
+        }
+        is ApiResult.Error -> showBanner(res.message)
+      }
+    }
+  }
+
+  fun toggleArchiveChat(chat: ChatDto) {
+    viewModelScope.launch {
+      when (val res = repo.archiveChat(chat.id, !chat.isArchived)) {
+        is ApiResult.Success -> {
+          repo.refreshChats()
+          showBanner(if (res.data.isArchived) "گفت‌وگو بایگانی شد." else "گفت‌وگو از بایگانی خارج شد.")
+        }
+        is ApiResult.Error -> showBanner(res.message)
+      }
+    }
+  }
+
+  fun toggleMarkUnread(chat: ChatDto) {
+    val currentlyUnread = chat.isMarkedUnread || chat.id in _uiState.value.manualUnreadChats
+    viewModelScope.launch {
+      when (val res = repo.markChatUnread(chat.id, !currentlyUnread)) {
+        is ApiResult.Success -> repo.refreshChats()
+        is ApiResult.Error -> showBanner(res.message)
+      }
+    }
+  }
+
+  fun trackAdView(adId: Long) {
+    viewModelScope.launch { repo.trackAdViewOnce(adId) }
+  }
+
+  fun trackAdClick(adId: Long) {
+    viewModelScope.launch { repo.trackAdClick(adId) }
+  }
+
+  fun resolveUsername(username: String) {
+    val clean = username.trim().removePrefix("@")
+    val validSyntax = Regex("""^[A-Za-z][A-Za-z0-9_]{1,31}$""").matches(clean)
+    if (!validSyntax) {
+      _uiState.update {
+        it.copy(
+          isResolving = false,
+          resolveErrorMessage =
+            "آیدی «@${clean.ifBlank { username.trim() }}» نامعتبر است. آیدی باید با حرف انگلیسی شروع شود و حداقل ۲ کاراکتر (حروف انگلیسی، عدد یا _) داشته باشد.",
+        )
+      }
+      return
+    }
+    viewModelScope.launch {
+      _uiState.update { it.copy(isResolving = true, resolveErrorMessage = null) }
+      when (val res = repo.resolveUsername(clean)) {
+        is ApiResult.Success ->
+          _uiState.update { it.copy(isResolving = false, resolvedEntity = res.data) }
+        is ApiResult.Error ->
+          _uiState.update {
+            it.copy(
+              isResolving = false,
+              resolveErrorMessage =
+                res.message.ifBlank { "این آیدی (@$clean) نامعتبر است یا وجود ندارد." },
+            )
+          }
+      }
+    }
+  }
+
+  fun dismissResolvedEntity() {
+    _uiState.update { it.copy(resolvedEntity = null) }
+  }
+
+  fun dismissResolveError() {
+    _uiState.update { it.copy(resolveErrorMessage = null) }
+  }
+
+  fun searchGlobal(query: String) {
+    globalSearchJob?.cancel()
+    val trimmed = query.trim()
+    if (trimmed.isEmpty()) {
+      _uiState.update { it.copy(globalSearchResults = null, isGlobalSearching = false) }
+      return
+    }
+    globalSearchJob =
+      viewModelScope.launch {
+        kotlinx.coroutines.delay(220L)
+        _uiState.update { it.copy(isGlobalSearching = true) }
+        when (val res = repo.searchGlobal(trimmed)) {
+          is ApiResult.Success ->
+            _uiState.update {
+              it.copy(globalSearchResults = res.data, isGlobalSearching = false)
+            }
+          is ApiResult.Error ->
+            _uiState.update { it.copy(isGlobalSearching = false) }
+        }
+      }
+  }
+
+  fun clearGlobalSearch() {
+    globalSearchJob?.cancel()
+    _uiState.update { it.copy(globalSearchResults = null, isGlobalSearching = false) }
+  }
+
+  fun joinByInvite(code: String, onJoined: (Long) -> Unit) {
+    viewModelScope.launch {
+      when (val res = repo.joinByInvite(code)) {
+        is ApiResult.Success -> {
+          repo.refreshChats()
+          onJoined(res.data.chat.id)
+        }
+        is ApiResult.Error -> showBanner(res.message)
+      }
+    }
+  }
+
+  fun startPrivateChat(
+    peerUserId: Long? = null,
+    phone: String? = null,
+    username: String? = null,
+    onOpened: (Long) -> Unit,
+  ) {
+    viewModelScope.launch {
+      when (
+        val res =
+          repo.startPrivateChat(
+            StartPrivateChatRequest(peerUserId = peerUserId, phone = phone, username = username)
+          )
+      ) {
+        is ApiResult.Success -> {
+          dismissResolvedEntity()
+          repo.refreshChats()
+          onOpened(res.data.chat.id)
+        }
+        is ApiResult.Error -> showBanner(res.message)
+      }
+    }
+  }
+
+  fun openSavedMessages(onOpened: (Long) -> Unit) {
+    val existing = _uiState.value.chats.firstOrNull { it.type == "saved" }
+    if (existing != null) {
+      onOpened(existing.id)
+      return
+    }
+    val uid = _uiState.value.currentUser?.id ?: return
+    startPrivateChat(peerUserId = uid, onOpened = onOpened)
+  }
+
+  fun joinPublicChat(chatId: Long, onJoined: (Long) -> Unit) {
+    viewModelScope.launch {
+      when (val res = repo.joinChat(chatId)) {
+        is ApiResult.Success -> {
+          dismissResolvedEntity()
+          repo.refreshChats()
+          onJoined(res.data.chat.id)
+        }
+        is ApiResult.Error -> showBanner(res.message)
+      }
+    }
+  }
+
+  fun createGroup(
+    title: String,
+    description: String?,
+    avatarUrl: String?,
+    isPublic: Boolean,
+    memberIds: List<Long>,
+    onCreated: (Long) -> Unit,
+    username: String? = null,
+    allowGlassMessages: Boolean = true,
+  ) {
+    viewModelScope.launch {
+      when (
+        val res =
+          repo.createGroup(
+            CreateGroupRequest(
+              title = title.trim(),
+              description = description?.trim()?.ifBlank { null },
+              avatarUrl = avatarUrl?.trim()?.ifBlank { null },
+              isPublic = isPublic,
+              username = if (isPublic) username?.trim()?.removePrefix("@")?.ifBlank { null } else null,
+              allowGlassMessages = allowGlassMessages,
+              memberIds = memberIds.ifEmpty { null },
+            )
+          )
+      ) {
+        is ApiResult.Success -> {
+          repo.refreshChats()
+          onCreated(res.data.chat.id)
+        }
+        is ApiResult.Error -> showBanner(res.message)
+      }
+    }
+  }
+
+  fun createChannel(
+    title: String,
+    description: String?,
+    avatarUrl: String?,
+    username: String?,
+    isPublic: Boolean,
+    onCreated: (Long) -> Unit,
+  ) {
+    viewModelScope.launch {
+      when (
+        val res =
+          repo.createChannel(
+            CreateChannelRequest(
+              title = title.trim(),
+              description = description?.trim()?.ifBlank { null },
+              avatarUrl = avatarUrl?.trim()?.ifBlank { null },
+              username = username?.trim()?.removePrefix("@")?.ifBlank { null },
+              isPublic = isPublic,
+            )
+          )
+      ) {
+        is ApiResult.Success -> {
+          repo.refreshChats()
+          onCreated(res.data.chat.id)
+        }
+        is ApiResult.Error -> showBanner(res.message)
+      }
+    }
+  }
+
+  fun toggleMute(chatId: Long) {
+    viewModelScope.launch {
+      when (repo.toggleMute(chatId)) {
+        is ApiResult.Success -> repo.refreshChats()
+        is ApiResult.Error -> showBanner("تغییر وضعیت اعلان ناموفق بود.")
+      }
+    }
+  }
+
+  fun togglePinChat(chat: ChatDto) {
+    viewModelScope.launch {
+      when (val res = repo.togglePinChat(chat.id, !chat.isPinned)) {
+        is ApiResult.Success -> repo.refreshChats()
+        is ApiResult.Error -> {
+          val msg =
+            if (res.errorCode == "PIN_LIMIT_REACHED") {
+              res.message.ifBlank { "حداکثر ۵ گفت‌وگو را می‌توانید سنجاق کنید." }
+            } else {
+              res.message.ifBlank { "تغییر وضعیت سنجاق گفت‌وگو ناموفق بود." }
+            }
+          showBanner(msg)
+        }
+      }
+    }
+  }
+
+  fun clearChatHistory(chatId: Long, forBoth: Boolean = false) {
+    viewModelScope.launch {
+      when (val res = repo.clearHistory(chatId, forBoth)) {
+        is ApiResult.Success -> {
+          repo.refreshChats()
+          showBanner("تاریخچه پیام‌ها پاک شد.")
+        }
+        is ApiResult.Error -> showBanner(res.message)
+      }
+    }
+  }
+
+  fun refreshChatsSilently() {
+    viewModelScope.launch { repo.refreshChats() }
+  }
+
+  fun recordRecentEmoji(emoji: String) {
+    viewModelScope.launch { repo.prefs.recordRecentEmoji(emoji) }
+  }
+
+  fun markMentionRead(chatId: Long, messageId: Long) {
+    if (messageId <= 0L) return
+    val currentLive = _uiState.value.unreadMentionsByChat[chatId]
+    val chatFallback = _uiState.value.chats.firstOrNull { it.id == chatId }
+    val currentIds =
+      (currentLive?.messageIds ?: chatFallback?.unreadMentionMessageIds.orEmpty())
+        .filter { it != messageId }
+    val nextCount = currentIds.size
+    syncEngine.applyMentionReadUpdate(chatId, nextCount, currentIds)
+    _uiState.update { st ->
+      val updatedChats =
+        st.chats.map { c ->
+          if (c.id == chatId) {
+            c.copy(unreadMentionsCount = nextCount, unreadMentionMessageIds = currentIds)
+          } else c
+        }
+      val nextMap = st.unreadMentionsByChat.toMutableMap()
+      if (nextCount == 0) nextMap.remove(chatId)
+      else nextMap[chatId] = UnreadMentionInfoDto(count = nextCount, messageIds = currentIds)
+      st.copy(chats = updatedChats, unreadMentionsByChat = nextMap)
+    }
+    viewModelScope.launch {
+      val res = repo.markMentionRead(chatId, messageId)
+      if (res is ApiResult.Success) {
+        syncEngine.applyMentionReadUpdate(
+          chatId,
+          res.data.unreadMentionsCount,
+          res.data.unreadMentionMessageIds,
+        )
+      }
+    }
+  }
+
+  fun deleteOrLeaveChat(chat: ChatDto) {
+    viewModelScope.launch {
+      val res =
+        if (chat.type == "private") repo.deleteChat(chat.id) else repo.leaveChat(chat.id)
+      when (res) {
+        is ApiResult.Success -> repo.refreshChats()
+        is ApiResult.Error -> showBanner(res.message)
+      }
+    }
+  }
+
+  fun logout() {
+    viewModelScope.launch {
+      syncEngine.resetSessionState()
+      runCatching { repo.appContext.stopService(Intent(repo.appContext, CardinalSyncService::class.java)) }
+      CardinalNotificationHelper.cancelAllNotifications(repo.appContext)
+      repo.logout()
+    }
+  }
+
+  class Factory(
+    private val repo: CardinalRepository,
+    private val syncEngine: CardinalSyncEngine,
+  ) : ViewModelProvider.Factory {
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T =
+      MainViewModel(repo, syncEngine) as T
+  }
+}

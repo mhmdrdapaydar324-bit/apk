@@ -1,0 +1,580 @@
+package com.example.util
+
+import androidx.compose.ui.graphics.Color
+import com.example.data.model.ChatDto
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import kotlin.math.ceil
+
+object Formatters {
+  private val persianDigits = charArrayOf('۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹')
+
+  private val isoRegex =
+    Regex(
+      """^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$"""
+    )
+
+  fun toPersianDigits(input: String): String {
+    val sb = StringBuilder(input.length)
+    for (ch in input) {
+      if (ch in '0'..'9') {
+        sb.append(persianDigits[ch - '0'])
+      } else {
+        sb.append(ch)
+      }
+    }
+    return sb.toString()
+  }
+
+  fun formatInt(value: Int): String = toPersianDigits(value.toString())
+
+  fun parseHexColor(hex: String?, fallback: Color = Color(0xFF0284C7)): Color {
+    if (hex.isNullOrBlank()) return fallback
+    return try {
+      val clean = hex.trim().removePrefix("#")
+      val colorLong =
+        when (clean.length) {
+          6 -> ("FF$clean").toLong(16)
+          8 -> clean.toLong(16)
+          else -> return fallback
+        }
+      Color(colorLong)
+    } catch (_: Exception) {
+      fallback
+    }
+  }
+
+  fun parseIsoMillis(iso: String?): Long? {
+    if (iso.isNullOrBlank()) return null
+    val match = isoRegex.matchEntire(iso.trim())
+    if (match != null) {
+      return try {
+        val year = match.groupValues[1].toInt()
+        val month = match.groupValues[2].toInt() - 1
+        val day = match.groupValues[3].toInt()
+        val hour = match.groupValues[4].toInt()
+        val minute = match.groupValues[5].toInt()
+        val second = match.groupValues[6].toInt()
+        val tzRaw = match.groupValues[7]
+
+        val tz =
+          when {
+            tzRaw.isEmpty() -> TimeZone.getDefault()
+            tzRaw == "Z" -> TimeZone.getTimeZone("UTC")
+            else -> {
+              val normalized =
+                if (tzRaw.contains(":")) "GMT$tzRaw"
+                else "GMT${tzRaw.substring(0, 3)}:${tzRaw.substring(3)}"
+              TimeZone.getTimeZone(normalized)
+            }
+          }
+        val cal =
+          Calendar.getInstance(tz).apply {
+            set(Calendar.YEAR, year)
+            set(Calendar.MONTH, month)
+            set(Calendar.DAY_OF_MONTH, day)
+            set(Calendar.HOUR_OF_DAY, hour)
+            set(Calendar.MINUTE, minute)
+            set(Calendar.SECOND, second)
+            set(Calendar.MILLISECOND, 0)
+          }
+        cal.timeInMillis
+      } catch (_: Exception) {
+        null
+      }
+    }
+    val patterns =
+      listOf(
+        "yyyy-MM-dd'T'HH:mm:ssZZZZZ",
+        "yyyy-MM-dd'T'HH:mm:ss'Z'",
+        "yyyy-MM-dd HH:mm:ss",
+      )
+    for (pattern in patterns) {
+      try {
+        val sdf = SimpleDateFormat(pattern, Locale.US)
+        if (pattern.endsWith("'Z'")) {
+          sdf.timeZone = TimeZone.getTimeZone("UTC")
+        }
+        val date = sdf.parse(iso)
+        if (date != null) return date.time
+      } catch (_: Exception) {
+      }
+    }
+    return null
+  }
+
+  fun formatMessageTime(iso: String?): String {
+    val millis = parseIsoMillis(iso) ?: return ""
+    val fmt = SimpleDateFormat("HH:mm", Locale.US)
+    return toPersianDigits(fmt.format(Date(millis)))
+  }
+
+  fun formatShortDateTime(iso: String?): String {
+    val millis = parseIsoMillis(iso) ?: return ""
+    val calNow = Calendar.getInstance()
+    val calMsg = Calendar.getInstance().apply { timeInMillis = millis }
+
+    val sameDay =
+      calNow.get(Calendar.YEAR) == calMsg.get(Calendar.YEAR) &&
+        calNow.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR)
+    if (sameDay) return formatMessageTime(iso)
+
+    val calYesterday =
+      Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
+    val isYesterday =
+      calYesterday.get(Calendar.YEAR) == calMsg.get(Calendar.YEAR) &&
+        calYesterday.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR)
+    if (isYesterday) return "دیروز"
+
+    val fmt = SimpleDateFormat("MM/dd", Locale.US)
+    return toPersianDigits(fmt.format(Date(millis)))
+  }
+
+  fun formatDayKey(iso: String?): String {
+    val millis = parseIsoMillis(iso) ?: return ""
+    val cal = Calendar.getInstance().apply { timeInMillis = millis }
+    return "${cal.get(Calendar.YEAR)}-${cal.get(Calendar.DAY_OF_YEAR)}"
+  }
+
+  fun formatDayHeader(iso: String?): String {
+    val millis = parseIsoMillis(iso) ?: return ""
+    val calNow = Calendar.getInstance()
+    val calMsg = Calendar.getInstance().apply { timeInMillis = millis }
+    if (
+      calNow.get(Calendar.YEAR) == calMsg.get(Calendar.YEAR) &&
+        calNow.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR)
+    ) {
+      return "امروز"
+    }
+    val calYesterday = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
+    if (
+      calYesterday.get(Calendar.YEAR) == calMsg.get(Calendar.YEAR) &&
+        calYesterday.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR)
+    ) {
+      return "دیروز"
+    }
+    val fmt = SimpleDateFormat("yyyy/MM/dd", Locale.US)
+    return toPersianDigits(fmt.format(Date(millis)))
+  }
+
+  fun resolveMediaUrl(raw: String?): String? {
+    var trimmed = raw?.trim()?.trim('"', '\'')?.ifBlank { null } ?: return null
+    if (trimmed.equals("null", ignoreCase = true) || trimmed.equals("undefined", ignoreCase = true)) {
+      return null
+    }
+    if (trimmed.startsWith("data:image/", ignoreCase = true)) {
+      return trimmed
+    }
+    trimmed = trimmed.replace("&amp;", "&").replace("\\/", "/").replace(" ", "%20")
+    val absolute =
+      when {
+        trimmed.startsWith("http://", ignoreCase = true) ||
+          trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+        trimmed.startsWith("//") -> "https:$trimmed"
+        trimmed.startsWith("www.", ignoreCase = true) -> "https://$trimmed"
+        trimmed.startsWith("/") -> "https://best-zone.ir$trimmed"
+        else -> "https://best-zone.ir/messenger/$trimmed"
+      }
+    return encodeNonAsciiUrlChars(absolute)
+  }
+
+  private fun encodeNonAsciiUrlChars(url: String): String {
+    if (url.all { it.code < 128 }) return url
+    val sb = StringBuilder(url.length + 16)
+    val hex = "0123456789ABCDEF"
+    for (ch in url) {
+      if (ch.code < 128) {
+        sb.append(ch)
+      } else {
+        for (byte in ch.toString().toByteArray(Charsets.UTF_8)) {
+          val v = byte.toInt() and 0xFF
+          sb.append('%').append(hex[v ushr 4]).append(hex[v and 0x0F])
+        }
+      }
+    }
+    return sb.toString()
+  }
+
+  fun formatRemainingDays(expiresAtIso: String?): Int? {
+    val millis = parseIsoMillis(expiresAtIso) ?: return null
+    val diff = millis - System.currentTimeMillis()
+    if (diff <= 0) return 0
+    return ceil(diff / (1000.0 * 60.0 * 60.0 * 24.0)).toInt()
+  }
+
+  fun formatBytes(bytes: Long?): String {
+    if (bytes == null || bytes <= 0L) return ""
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return toPersianDigits(String.format(Locale.US, "%.0f KB", kb))
+    val mb = kb / 1024.0
+    return toPersianDigits(String.format(Locale.US, "%.1f MB", mb))
+  }
+
+  fun formatSlowMode(seconds: Int): String =
+    when (seconds) {
+      0 -> "غیرفعال"
+      10 -> "۱۰ ثانیه"
+      30 -> "۳۰ ثانیه"
+      60 -> "۱ دقیقه"
+      300 -> "۵ دقیقه"
+      900 -> "۱۵ دقیقه"
+      3600 -> "۱ ساعت"
+      else -> "${formatInt(seconds)} ثانیه"
+    }
+
+  fun privacyLabel(value: String?): String =
+    when (value) {
+      "everybody" -> "همه"
+      "contacts" -> "مخاطبین من"
+      "nobody" -> "هیچ‌کس"
+      else -> "مخاطبین من"
+    }
+
+  fun adminPermissionLabel(key: String): String =
+    when (key) {
+      "can_change_info" -> "تغییر اطلاعات چت"
+      "can_view_members" -> "مشاهده فهرست اعضا"
+      "can_view_admins" -> "مشاهده فهرست مدیران"
+      "can_pin_messages" -> "سنجاق پیام‌ها"
+      "can_post_messages" -> "انتشار پست در کانال"
+      "can_edit_messages" -> "ویرایش پیام‌های دیگران"
+      "can_delete_messages" -> "حذف پیام‌های دیگران"
+      "can_invite_users" -> "افزودن عضو جدید"
+      "can_invite_via_link" -> "مدیریت لینک دعوت"
+      "can_restrict_members" -> "اخراج و مسدود کردن اعضا"
+      "can_promote_members" -> "افزودن و عزل مدیران"
+      else -> key
+    }
+
+  fun chatDisplayTitle(chat: ChatDto): String =
+    when (chat.type) {
+      "saved" -> "پیام‌های ذخیره‌شده"
+      "private" ->
+        chat.peer?.customName?.ifBlank { null } ?: chat.peer?.fullName ?: chat.title ?: "کاربر"
+      else -> chat.title ?: "گفت‌وگو"
+    }
+
+  fun chatInitials(title: String): String {
+    val cleaned =
+      title
+        .replace(Regex("[\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]"), "")
+        .trim()
+    val parts = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() }
+    return when {
+      parts.isEmpty() -> "؟"
+      parts.size == 1 -> parts[0].take(1).ifBlank { "؟" }
+      else -> "${parts[0].take(1)} ${parts[1].take(1)}".trim().ifBlank { "؟" }
+    }
+  }
+
+  private val persianMonths = arrayOf(
+    "فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+    "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"
+  )
+
+  private fun gregorianToJalali(gy: Int, gm: Int, gd: Int): Triple<Int, Int, Int> {
+    val gdm = intArrayOf(0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334)
+    val gy2 = if (gm > 2) gy + 1 else gy
+    var days =
+      355666 + (365 * gy) + ((gy2 + 3) / 4) - ((gy2 + 99) / 100) + ((gy2 + 399) / 400) + gd + gdm[gm - 1]
+    var jy = -1595 + (33 * (days / 12053))
+    days %= 12053
+    jy += 4 * (days / 1461)
+    days %= 1461
+    if (days > 365) {
+      jy += (days - 1) / 365
+      days = (days - 1) % 365
+    }
+    val jm = if (days < 186) 1 + (days / 31) else 7 + ((days - 186) / 30)
+    val jd = 1 + (if (days < 186) days % 31 else (days - 186) % 30)
+    return Triple(jy, jm, jd)
+  }
+
+  /**
+   * Formats active session timestamps in Asia/Tehran timezone using Persian relative/Jalali style:
+   * "امروز، ۱۱:۵۳", "دیروز، ۲۲:۱۰", or "۲۵ آذر، ۱۴:۲۰".
+   */
+  fun formatSessionDateTime(lastUsedIso: String?, fallbackIso: String? = null): String {
+    val millis = parseIsoMillis(lastUsedIso) ?: parseIsoMillis(fallbackIso) ?: return ""
+    val tehranTz = TimeZone.getTimeZone("Asia/Tehran")
+    val calNow = Calendar.getInstance(tehranTz)
+    val calMsg = Calendar.getInstance(tehranTz).apply { timeInMillis = millis }
+    val timeFmt = SimpleDateFormat("HH:mm", Locale.US).apply { timeZone = tehranTz }
+    val timeStr = toPersianDigits(timeFmt.format(Date(millis)))
+
+    val sameDay =
+      calNow.get(Calendar.YEAR) == calMsg.get(Calendar.YEAR) &&
+        calNow.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR)
+    if (sameDay) return "امروز، $timeStr"
+
+    val calYesterday = Calendar.getInstance(tehranTz).apply { add(Calendar.DAY_OF_YEAR, -1) }
+    val isYesterday =
+      calYesterday.get(Calendar.YEAR) == calMsg.get(Calendar.YEAR) &&
+        calYesterday.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR)
+    if (isYesterday) return "دیروز، $timeStr"
+
+    val (_, jm, jd) = gregorianToJalali(
+      calMsg.get(Calendar.YEAR),
+      calMsg.get(Calendar.MONTH) + 1,
+      calMsg.get(Calendar.DAY_OF_MONTH),
+    )
+    val monthName = persianMonths.getOrElse(jm - 1) { "" }
+    return "${formatInt(jd)} $monthName، $timeStr"
+  }
+
+  /** Forces LTR rendering for handles (@username), phone numbers (+98...), and Latin tokens inside RTL text. */
+  fun ltrIsolate(text: String): String = "\u2066$text\u2069"
+
+  /** Isolates bidirectional text (e.g., mixed Persian/Latin sender names) so surrounding punctuation stays aligned. */
+  fun bidiIsolate(text: String): String = "\u2068$text\u2069"
+
+  private val VALID_HANDLE_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9_]{1,31}$""")
+
+  fun isValidAsciiHandle(raw: String): Boolean =
+    VALID_HANDLE_REGEX.matches(raw.trim().removePrefix("@"))
+
+  fun formatHandle(username: String): String = ltrIsolate("@${username.trim().removePrefix("@")}")
+
+  fun formatPhone(phone: String): String = ltrIsolate(phone.trim())
+
+  fun isYellowBadgeActive(isPremiumYellow: Boolean, expiresAtIso: String?): Boolean {
+    if (!isPremiumYellow) return false
+    if (expiresAtIso.isNullOrBlank()) return true
+    val remaining = formatRemainingDays(expiresAtIso) ?: return true
+    return remaining > 0
+  }
+
+  fun formatDeviceName(raw: String?, platform: String?): String {
+    val cleaned = raw?.trim().orEmpty()
+    val looksLikeUa =
+      cleaned.startsWith("Mozilla/", ignoreCase = true) ||
+        cleaned.contains("AppleWebKit", ignoreCase = true) ||
+        cleaned.contains("Gecko", ignoreCase = true) ||
+        (cleaned.contains("(") && cleaned.contains(")"))
+
+    if (looksLikeUa) {
+      val lower = cleaned.lowercase(Locale.US)
+      val browser =
+        when {
+          "edg/" in lower || "edge/" in lower -> "Edge"
+          "opr/" in lower || "opera" in lower -> "Opera"
+          "chrome/" in lower || "crios/" in lower -> "Chrome"
+          "firefox/" in lower || "fxios/" in lower -> "Firefox"
+          "safari/" in lower -> "Safari"
+          else -> null
+        }
+      val os =
+        when {
+          "windows" in lower -> "Windows"
+          "android" in lower -> "Android"
+          "iphone" in lower || "ipad" in lower || "ios" in lower -> "iOS"
+          "mac os x" in lower || "macintosh" in lower || "macos" in lower -> "macOS"
+          "linux" in lower -> "Linux"
+          else -> null
+        }
+      return when {
+        browser != null && os != null -> "مرورگر ${ltrIsolate(browser)} • ${ltrIsolate(os)}"
+        browser != null -> "مرورگر ${ltrIsolate(browser)}"
+        os != null -> "وب‌اپ کاردینال • ${ltrIsolate(os)}"
+        else -> "مرورگر وب"
+      }
+    }
+
+    if (cleaned.isNotBlank()) return cleaned
+
+    return when (platform?.lowercase(Locale.US)) {
+      "android" -> "اپ اندروید کاردینال"
+      "ios" -> "اپ آیفون کاردینال"
+      "web" -> "وب‌اپ کاردینال"
+      else -> "دستگاه"
+    }
+  }
+
+  fun formatAutoDelete(seconds: Int): String =
+    when (seconds) {
+      0 -> "غیرفعال"
+      3600 -> "۱ ساعت"
+      86400 -> "۱ روز"
+      604800 -> "۱ هفته"
+      2592000 -> "۱ ماه"
+      else -> "${formatInt(seconds)} ثانیه"
+    }
+
+  fun formatAutoDeleteShort(seconds: Int): String =
+    when (seconds) {
+      3600 -> "۱س"
+      86400 -> "۱ر"
+      604800 -> "۱ه"
+      2592000 -> "۱م"
+      else -> if (seconds > 0) "${formatInt(seconds)}ث" else ""
+    }
+
+  fun formatScheduleDisplay(iso: String?): String {
+    val millis = parseIsoMillis(iso) ?: return iso.orEmpty()
+    val fmt = SimpleDateFormat("yyyy/MM/dd • HH:mm", Locale.US)
+    return toPersianDigits(fmt.format(Date(millis)))
+  }
+
+  /**
+   * Trims trailing punctuation from detected URLs while keeping balanced parentheses
+   * (e.g. Wikipedia links like https://en.wikipedia.org/wiki/Foo_(bar)).
+   */
+  fun trimTrailingUrlPunctuation(rawUrl: String): String {
+    var url = rawUrl
+    val simpleTrailing = setOf('.', ',', '!', '?', ';', ':', '،', '؛', '؟', ']', '}', '>', '"', '\'')
+    while (url.isNotEmpty()) {
+      val last = url.last()
+      if (last in simpleTrailing) {
+        url = url.dropLast(1)
+      } else if (last == ')') {
+        val openCount = url.count { it == '(' }
+        val closeCount = url.count { it == ')' }
+        if (closeCount > openCount) {
+          url = url.dropLast(1)
+        } else {
+          break
+        }
+      } else {
+        break
+      }
+    }
+    return url
+  }
+
+  /**
+   * Checks if text consists purely of 1..3 emojis (for Jumbo Emoji display).
+   */
+  fun isJumboEmoji(raw: String?): Boolean {
+    val text = raw?.trim().orEmpty()
+    if (text.isEmpty() || text.length > 24) return false
+    var i = 0
+    var emojiCount = 0
+    while (i < text.length) {
+      val cp = text.codePointAt(i)
+      val charCount = Character.charCount(cp)
+      when {
+        cp == 0x200D || cp == 0xFE0F || cp == 0xFE0E -> Unit // ZWJ / variation selector
+        cp in 0x1F3FB..0x1F3FF -> Unit // skin tone modifier
+        cp.isWhitespace() -> Unit
+        isEmojiCodePoint(cp) -> emojiCount++
+        else -> return false
+      }
+      i += charCount
+    }
+    return emojiCount in 1..3
+  }
+
+  private fun isEmojiCodePoint(cp: Int): Boolean =
+    cp in 0x1F300..0x1FAFF ||
+      cp in 0x2600..0x27BF ||
+      cp in 0x2300..0x23FF ||
+      cp in 0x1F1E6..0x1F1FF ||
+      cp in 0x2B00..0x2BFF ||
+      cp == 0x203C || cp == 0x2049 || cp == 0x2122 || cp == 0x2139 ||
+      cp == 0x2194 || cp == 0x2195 || cp == 0x21A9 || cp == 0x21AA ||
+      cp == 0x231A || cp == 0x231B || cp == 0x2934 || cp == 0x2935 ||
+      cp == 0x2B05 || cp == 0x2B06 || cp == 0x2B07 || cp == 0x2B1B ||
+      cp == 0x2B1C || cp == 0x2B50 || cp == 0x2B55 || cp == 0x3030 ||
+      cp == 0x303D || cp == 0x3297 || cp == 0x3299
+
+  fun processSlashCommand(input: String): String {
+    val trimmed = input.trim()
+    return when (trimmed.lowercase(Locale.US)) {
+      "/shrug" -> "¯\\_(ツ)_/¯"
+      "/time" -> {
+        val fmt = SimpleDateFormat("HH:mm", Locale.US)
+        "🕒 ساعت اکنون: ${toPersianDigits(fmt.format(Date()))}"
+      }
+      "/date" -> {
+        val fmt = SimpleDateFormat("yyyy/MM/dd", Locale.US)
+        "📅 تاریخ امروز: ${toPersianDigits(fmt.format(Date()))}"
+      }
+      "/flip" -> if (kotlin.random.Random.nextBoolean()) "🪙 شیر" else "🪙 خط"
+      "/roll" -> "🎲 عدد تاس: ${formatInt(kotlin.random.Random.nextInt(1, 7))}"
+      else -> input
+    }
+  }
+}
+
+fun ChatDto.isSupportBotChat(): Boolean =
+  isSupportBot ||
+    (type == "private" &&
+      peer != null &&
+      (peer.isSupportBot || peer.username.equals("support", ignoreCase = true)))
+
+fun ChatDto.isSavedChat(): Boolean = type == "saved"
+
+fun ChatDto.effectiveIsVerifiedBlue(): Boolean =
+  isSavedChat() || isSupportBotChat() || isVerifiedBlue || (peer?.isVerifiedBlue == true)
+
+fun com.example.data.model.UserDto.hasVipOrOfficialBadge(): Boolean =
+  isVerifiedBlue ||
+    isSupportBot ||
+    Formatters.isYellowBadgeActive(isPremiumYellow, yellowBadgeExpiresAt)
+
+fun com.example.data.model.MessageSenderDto.hasVipOrOfficialBadge(): Boolean =
+  isVerifiedBlue ||
+    isSupportBot ||
+    Formatters.isYellowBadgeActive(isPremiumYellow, yellowBadgeExpiresAt)
+
+fun com.example.data.model.BadgeStatusDto.hasVipOrOfficialBadge(): Boolean =
+  isVerifiedBlue || Formatters.isYellowBadgeActive(isPremiumYellow, yellowBadgeExpiresAt)
+
+fun com.example.data.model.OnlineUserStatusDto.hasVipOrOfficialBadge(): Boolean =
+  (isVerifiedBlue == true) ||
+    Formatters.isYellowBadgeActive(isPremiumYellow == true, yellowBadgeExpiresAt)
+
+fun com.example.data.model.MessageReaderDto.hasVipOrOfficialBadge(): Boolean =
+  isVerifiedBlue || Formatters.isYellowBadgeActive(isPremiumYellow, yellowBadgeExpiresAt)
+
+fun com.example.data.model.PollVoterDto.hasVipOrOfficialBadge(): Boolean =
+  isVerifiedBlue || Formatters.isYellowBadgeActive(isPremiumYellow, yellowBadgeExpiresAt)
+
+private fun Int.isWhitespace(): Boolean = Character.isWhitespace(this)
+
+data class GlassButton(val label: String, val url: String)
+
+data class ParsedGlassBody(
+  val cleanText: String,
+  val buttons: List<GlassButton>,
+)
+
+object GlassButtonParser {
+  private val GLASS_LINK_REGEX = Regex("""\[([^\]\n]{1,80})\]\((https?://[^\s\)\n]+)\)""")
+
+  /**
+   * Parses markdown-style glass buttons `[Label](https://url)` out of message body text
+   * and returns cleaned body text (stripped of matched tokens) alongside extracted buttons.
+   */
+  fun parse(raw: String): ParsedGlassBody {
+    val buttons = mutableListOf<GlassButton>()
+    val stripped = GLASS_LINK_REGEX.replace(raw) { match ->
+      val label = match.groupValues[1].trim()
+      val url = match.groupValues[2].trim()
+      if (label.isNotEmpty() && url.isNotEmpty()) {
+        buttons.add(GlassButton(label = label, url = url))
+      }
+      ""
+    }
+    val cleanLines =
+      stripped.lines()
+        .map { it.trimEnd() }
+        .joinToString("\n")
+        .replace(Regex("\n{3,}"), "\n\n")
+        .trim()
+    return ParsedGlassBody(cleanText = cleanLines, buttons = buttons)
+  }
+
+  /** Formats message previews (Chat List & Reply quotes) by replacing `[label](url)` with `🔗 label`. */
+  fun formatPreview(raw: String): String {
+    if (raw.isEmpty() || !raw.contains("](")) return raw
+    return GLASS_LINK_REGEX.replace(raw) { match ->
+      "🔗 ${match.groupValues[1].trim()}"
+    }.replace(Regex("\\s+"), " ").trim()
+  }
+}
+
+

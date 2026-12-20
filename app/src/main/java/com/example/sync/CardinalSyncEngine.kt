@@ -1,0 +1,387 @@
+package com.example.sync
+
+import com.example.data.model.AdDto
+import com.example.data.model.BadgeStatusDto
+import com.example.data.model.OnlineUserStatusDto
+import com.example.data.model.PinnedMessageDto
+import com.example.data.model.PollDto
+import com.example.data.model.ReactionDto
+import com.example.data.model.TypingUserDto
+import com.example.data.model.UnreadMentionInfoDto
+import com.example.data.remote.ApiResult
+import com.example.data.repository.CardinalRepository
+import com.example.util.CardinalNotificationHelper
+import java.util.Collections
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+import androidx.compose.runtime.Immutable
+
+@Immutable
+data class SyncLiveSnapshot(
+  val typingByChat: Map<Long, List<TypingUserDto>> = emptyMap(),
+  val onlineUsers: Map<Long, OnlineUserStatusDto> = emptyMap(),
+  val groupOnlineCounts: Map<Long, Int> = emptyMap(),
+  val activeChatReactions: Map<Long, List<ReactionDto>> = emptyMap(),
+  val activeChatViews: Map<Long, Int> = emptyMap(),
+  val activeChatPolls: Map<Long, PollDto> = emptyMap(),
+  val activeChatPinnedMessage: PinnedMessageDto? = null,
+  val activeChatHasPinnedSnapshot: Boolean = false,
+  val activeChatSenderBadges: Map<Long, BadgeStatusDto> = emptyMap(),
+  val meBadges: BadgeStatusDto? = null,
+  val chatBadges: Map<Long, BadgeStatusDto> = emptyMap(),
+  val chatAutoDelete: Map<Long, Int> = emptyMap(),
+  val chatThemes: Map<Long, String> = emptyMap(),
+  val manualUnreadChats: Set<Long> = emptySet(),
+  val readReceipts: Map<Long, Long> = emptyMap(),
+  val deliveryReceipts: Map<Long, Long> = emptyMap(),
+  val unreadOverrides: Map<Long, Int> = emptyMap(),
+  val unreadMentionsByChat: Map<Long, UnreadMentionInfoDto> = emptyMap(),
+  val activeAds: List<AdDto> = emptyList(),
+)
+
+class CardinalSyncEngine(private val repo: CardinalRepository) {
+  private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val syncMutex = Mutex()
+
+  private val _liveState = MutableStateFlow(SyncLiveSnapshot())
+  val liveState: StateFlow<SyncLiveSnapshot> = _liveState.asStateFlow()
+
+  private val _isForeground = MutableStateFlow(false)
+  val isForeground: StateFlow<Boolean> = _isForeground.asStateFlow()
+
+  private val activeChatIdFlow = MutableStateFlow<Long?>(null)
+  private val notifiedMessageIds: MutableSet<Long> = Collections.synchronizedSet(mutableSetOf())
+  @Volatile private var hasCompletedInitialSync = false
+
+  private var foregroundSyncJob: Job? = null
+  private var heartbeatJob: Job? = null
+
+  fun setForeground(foreground: Boolean) {
+    _isForeground.value = foreground
+    if (foreground) {
+      startForegroundLoops()
+    } else {
+      stopForegroundLoops()
+    }
+  }
+
+  fun setActiveChatId(chatId: Long?) {
+    val previous = activeChatIdFlow.value
+    activeChatIdFlow.value = chatId
+    if (previous != chatId) {
+      _liveState.update {
+        it.copy(
+          activeChatReactions = emptyMap(),
+          activeChatViews = emptyMap(),
+          activeChatPolls = emptyMap(),
+          activeChatPinnedMessage = null,
+          activeChatHasPinnedSnapshot = false,
+          activeChatSenderBadges = emptyMap(),
+        )
+      }
+    }
+    if (chatId != null) {
+      CardinalNotificationHelper.cancelChatNotification(repo.appContext, chatId)
+    }
+  }
+
+  fun startForegroundLoops() {
+    if (foregroundSyncJob?.isActive != true) {
+      foregroundSyncJob =
+        engineScope.launch {
+          while (isActive && _isForeground.value) {
+            if (!repo.prefs.getToken().isNullOrBlank()) {
+              performSyncTick()
+            }
+            delay(2500L)
+          }
+        }
+    }
+    if (heartbeatJob?.isActive != true) {
+      heartbeatJob =
+        engineScope.launch {
+          while (isActive && _isForeground.value) {
+            if (!repo.prefs.getToken().isNullOrBlank()) {
+              repo.sendHeartbeat()
+            }
+            delay(25000L)
+          }
+        }
+    }
+  }
+
+  fun stopForegroundLoops() {
+    foregroundSyncJob?.cancel()
+    foregroundSyncJob = null
+    heartbeatJob?.cancel()
+    heartbeatJob = null
+  }
+
+  fun resetSessionState() {
+    stopForegroundLoops()
+    hasCompletedInitialSync = false
+    notifiedMessageIds.clear()
+    activeChatIdFlow.value = null
+    _liveState.value = SyncLiveSnapshot()
+  }
+
+  fun replaceActiveAds(ads: List<AdDto>) {
+    repo.pruneTrackedAdViews(ads.map { it.id }.toSet())
+    _liveState.update { state ->
+      if (state.activeAds == ads) state else state.copy(activeAds = ads)
+    }
+  }
+
+  fun updateMeBadgesIfPresent(badge: BadgeStatusDto) {
+    _liveState.update { state ->
+      val prev = state.meBadges
+      val merged =
+        if (prev == null) badge
+        else
+          BadgeStatusDto(
+            isVerifiedBlue = prev.isVerifiedBlue || badge.isVerifiedBlue,
+            isPremiumYellow = prev.isPremiumYellow || badge.isPremiumYellow,
+            yellowBadgeExpiresAt = badge.yellowBadgeExpiresAt ?: prev.yellowBadgeExpiresAt,
+            yellowBadgeFromOwner = prev.yellowBadgeFromOwner || badge.yellowBadgeFromOwner,
+            statusEmoji = badge.statusEmoji ?: prev.statusEmoji,
+          )
+      if (prev == merged) state else state.copy(meBadges = merged)
+    }
+  }
+
+  fun applyMentionReadUpdate(chatId: Long, count: Int, messageIds: List<Long>) {
+    _liveState.update { state ->
+      val nextMap = state.unreadMentionsByChat.toMutableMap()
+      if (count <= 0 && messageIds.isEmpty()) {
+        nextMap.remove(chatId)
+      } else {
+        nextMap[chatId] = UnreadMentionInfoDto(count = count.coerceAtLeast(0), messageIds = messageIds)
+      }
+      state.copy(unreadMentionsByChat = nextMap)
+    }
+  }
+
+  suspend fun performSyncTick() {
+    syncMutex.withLock {
+      if (repo.prefs.getToken().isNullOrBlank()) return
+      val uid = repo.prefs.getUserId() ?: return
+      val hadSyncedBefore = hasCompletedInitialSync
+      val previousSinceId = repo.prefs.getSinceMessageId()
+      val activeId = activeChatIdFlow.value
+      val inForeground = _isForeground.value
+
+      val res = repo.syncTick(if (inForeground) activeId else null)
+      if (res is ApiResult.Success) {
+        val sync = res.data
+        if (
+          sync.newMessages.isNotEmpty() ||
+            sync.updatedMessages.isNotEmpty() ||
+            sync.deletedMessages.isNotEmpty() ||
+            sync.deletedMessageIds.isNotEmpty()
+        ) {
+          repo.refreshChats()
+        }
+        hasCompletedInitialSync = true
+
+        // Notify for incoming non-system messages in unmuted chats:
+        // - If app is in background (!inForeground): notify even for the last opened chat!
+        // - If app is in foreground: only notify for chats other than the one currently open.
+        if ((hadSyncedBefore || previousSinceId > 0L) && sync.newMessages.isNotEmpty()) {
+          val newestByChat =
+            sync.newMessages
+              .filter { msg ->
+                !msg.isMine &&
+                  !msg.isDeleted &&
+                  msg.messageType != "system" &&
+                  !(inForeground && activeId == msg.chatId) &&
+                  notifiedMessageIds.add(msg.id)
+              }
+              .groupBy { it.chatId }
+
+          newestByChat.forEach { (chatId, msgs) ->
+            val chat = repo.getCachedChat(uid, chatId)
+            if (chat == null || !chat.isMuted) {
+              msgs.lastOrNull()?.let { latestMsg ->
+                CardinalNotificationHelper.showNewMessageNotification(
+                  context = repo.appContext,
+                  chat = chat,
+                  message = latestMsg,
+                )
+              }
+            }
+          }
+        }
+
+        val syncedAds = sync.activeAds
+        if (syncedAds != null) {
+          repo.pruneTrackedAdViews(syncedAds.map { it.id }.toSet())
+        }
+
+        val nextTyping =
+          sync.typing.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        val nextOnlineDelta =
+          sync.onlineUsers.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        val nextGroupOnline =
+          sync.groupOnlineCounts.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        val nextReactions =
+          sync.activeChatReactions.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        val nextViewsDelta =
+          sync.activeChatViews.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        val nextPollsDelta =
+          sync.activeChatPolls.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        val nextSenderBadges =
+          sync.activeChatSenderBadges.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        val nextChatBadges =
+          sync.chatBadges.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        val nextAutoDeleteDelta =
+          sync.chatAutoDelete.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        val nextThemesDelta =
+          sync.chatThemes.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        val nextManualUnread = sync.manualUnreadChats.toSet()
+        val nextReadDelta =
+          sync.readReceipts.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        val nextDeliveryDelta =
+          sync.deliveryReceipts.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        val nextUnreadOverrides =
+          sync.unreadCounts.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        val nextUnreadMentions =
+          sync.unreadMentionsByChat
+            .mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }
+            .toMap()
+        val sameActiveChat = activeId != null && activeChatIdFlow.value == activeId
+
+        _liveState.update { state ->
+          val next =
+            state.copy(
+              typingByChat = if (state.typingByChat == nextTyping) state.typingByChat else nextTyping,
+              onlineUsers =
+                if (nextOnlineDelta.isEmpty()) state.onlineUsers
+                else {
+                  val merged = state.onlineUsers + nextOnlineDelta
+                  if (merged == state.onlineUsers) state.onlineUsers else merged
+                },
+              groupOnlineCounts =
+                if (state.groupOnlineCounts == nextGroupOnline) state.groupOnlineCounts
+                else nextGroupOnline,
+              activeChatReactions =
+                if (state.activeChatReactions == nextReactions) state.activeChatReactions
+                else nextReactions,
+              activeChatViews =
+                if (sameActiveChat && nextViewsDelta.isNotEmpty()) {
+                  val merged = state.activeChatViews + nextViewsDelta
+                  if (merged == state.activeChatViews) state.activeChatViews else merged
+                } else state.activeChatViews,
+              activeChatPolls =
+                if (sameActiveChat && nextPollsDelta.isNotEmpty()) {
+                  val merged = state.activeChatPolls + nextPollsDelta
+                  if (merged == state.activeChatPolls) state.activeChatPolls else merged
+                } else state.activeChatPolls,
+              activeChatPinnedMessage =
+                if (sameActiveChat) {
+                  val deletedHere =
+                    sync.deletedMessages.filter { it.chatId == activeId }.map { it.id }.toSet() +
+                      sync.deletedMessageIds.toSet()
+                  val syncedPin = sync.activeChatPinnedMessage
+                  if (syncedPin != null && syncedPin.id in deletedHere) null else syncedPin
+                } else state.activeChatPinnedMessage,
+              activeChatHasPinnedSnapshot = sameActiveChat,
+              activeChatSenderBadges =
+                if (sameActiveChat) {
+                  if (state.activeChatSenderBadges == nextSenderBadges) state.activeChatSenderBadges
+                  else nextSenderBadges
+                } else state.activeChatSenderBadges,
+              meBadges = run {
+                val serverMe = sync.meBadges
+                val senderMe =
+                  if (sameActiveChat) sync.activeChatSenderBadges[uid.toString()] else null
+                val prev = state.meBadges
+                if (serverMe == null && senderMe == null && prev == null) {
+                  null
+                } else {
+                  val blue =
+                    (serverMe?.isVerifiedBlue == true) ||
+                      (senderMe?.isVerifiedBlue == true) ||
+                      (prev?.isVerifiedBlue == true && !(serverMe != null && senderMe != null))
+                  val yellow =
+                    (serverMe?.isPremiumYellow == true) ||
+                      (senderMe?.isPremiumYellow == true) ||
+                      (prev?.isPremiumYellow == true && !(serverMe != null && senderMe != null))
+                  val expiry =
+                    senderMe?.yellowBadgeExpiresAt
+                      ?: serverMe?.yellowBadgeExpiresAt
+                      ?: prev?.yellowBadgeExpiresAt
+                  val emoji =
+                    if (serverMe != null) serverMe.statusEmoji
+                    else (senderMe?.statusEmoji ?: prev?.statusEmoji)
+                  val merged =
+                    BadgeStatusDto(
+                      isVerifiedBlue = blue,
+                      isPremiumYellow = yellow,
+                      yellowBadgeExpiresAt = expiry,
+                      yellowBadgeFromOwner =
+                        (serverMe?.yellowBadgeFromOwner == true) ||
+                          (senderMe?.yellowBadgeFromOwner == true),
+                      statusEmoji = emoji,
+                    )
+                  if (merged == prev) prev else merged
+                }
+              },
+              chatBadges =
+                if (state.chatBadges == nextChatBadges) state.chatBadges else nextChatBadges,
+              chatAutoDelete =
+                if (nextAutoDeleteDelta.isEmpty()) state.chatAutoDelete
+                else {
+                  val merged = state.chatAutoDelete + nextAutoDeleteDelta
+                  if (merged == state.chatAutoDelete) state.chatAutoDelete else merged
+                },
+              chatThemes =
+                if (nextThemesDelta.isEmpty()) state.chatThemes
+                else {
+                  val merged = state.chatThemes + nextThemesDelta
+                  if (merged == state.chatThemes) state.chatThemes else merged
+                },
+              manualUnreadChats =
+                if (state.manualUnreadChats == nextManualUnread) state.manualUnreadChats
+                else nextManualUnread,
+              readReceipts =
+                if (nextReadDelta.isEmpty()) state.readReceipts
+                else {
+                  val merged = state.readReceipts + nextReadDelta
+                  if (merged == state.readReceipts) state.readReceipts else merged
+                },
+              deliveryReceipts =
+                if (nextDeliveryDelta.isEmpty()) state.deliveryReceipts
+                else {
+                  val merged = state.deliveryReceipts + nextDeliveryDelta
+                  if (merged == state.deliveryReceipts) state.deliveryReceipts else merged
+                },
+              unreadOverrides =
+                if (state.unreadOverrides == nextUnreadOverrides) state.unreadOverrides
+                else nextUnreadOverrides,
+              unreadMentionsByChat =
+                if (state.unreadMentionsByChat == nextUnreadMentions) state.unreadMentionsByChat
+                else nextUnreadMentions,
+              // Unconditionally replace activeAds whenever server includes the field (even emptyList()!).
+              activeAds =
+                if (syncedAds != null) {
+                  if (state.activeAds == syncedAds) state.activeAds else syncedAds
+                } else state.activeAds,
+            )
+          if (next == state) state else next
+        }
+      }
+    }
+  }
+}

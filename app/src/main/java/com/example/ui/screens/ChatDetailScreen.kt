@@ -1,0 +1,4326 @@
+package com.example.ui.screens
+
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.AbsoluteRoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Reply
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.AbsoluteAlignment
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import android.app.Activity
+import android.view.WindowManager
+import com.example.data.model.BadgeStatusDto
+import com.example.data.model.CardinalConstants
+import com.example.data.model.MessageDto
+import com.example.data.model.ReactionDto
+import com.example.data.model.UserDto
+import com.example.ui.components.*
+import com.example.ui.theme.*
+import com.example.ui.viewmodel.ChatViewModel
+import com.example.ui.viewmodel.MainViewModel
+import com.example.util.Formatters
+import com.example.util.GlassButtonParser
+import com.example.util.effectiveIsVerifiedBlue
+import com.example.util.hasVipOrOfficialBadge
+import com.example.util.isSavedChat
+import com.example.util.isSupportBotChat
+import kotlin.math.abs
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
+@Composable
+fun ChatDetailScreen(
+  chatId: Long,
+  viewModel: ChatViewModel,
+  mainViewModel: MainViewModel,
+  onBack: () -> Unit,
+  onSwipeBackExit: (() -> Unit)? = null,
+  onOpenChatInfo: (Long, String) -> Unit,
+  onOpenChat: (Long) -> Unit,
+  initialJumpMessageId: Long? = null,
+) {
+  val state by viewModel.uiState.collectAsStateWithLifecycle()
+  val mainState by mainViewModel.uiState.collectAsStateWithLifecycle()
+  val wallpaperKey by mainViewModel.wallpaper.collectAsStateWithLifecycle()
+  val messageFontSize by mainViewModel.messageFontSize.collectAsStateWithLifecycle()
+  val extColors = LocalCardinalColors.current
+  val context = LocalContext.current
+  val scope = rememberCoroutineScope()
+  @Suppress("DEPRECATION")
+  val clipboard = LocalClipboardManager.current
+
+  val chat = state.chat ?: mainState.chats.firstOrNull { it.id == chatId }
+  val isSupportBot = chat?.isSupportBotChat() == true
+  val isSaved = chat?.isSavedChat() == true
+  val activeThemeKey = mainState.chatThemes[chatId] ?: chat?.themeColor ?: "default"
+  val activeThemeSpec = remember(activeThemeKey) { CardinalChatThemes.forKey(activeThemeKey) }
+  val effectiveAutoDelete = mainState.chatAutoDelete[chatId] ?: chat?.autoDeleteSeconds ?: 0
+  val listState = rememberLazyListState()
+
+  var showTopMenu by remember { mutableStateOf(false) }
+  var showSearchBar by remember { mutableStateOf(false) }
+  var searchQuery by remember { mutableStateOf("") }
+  var showAttachSheet by remember { mutableStateOf(false) }
+  var showLinkMediaDialog by remember { mutableStateOf(false) }
+  var showSpoilerDialog by remember { mutableStateOf(false) }
+  var showFormattingBar by remember { mutableStateOf(false) }
+  var showContactPickerDialog by remember { mutableStateOf(false) }
+  var showClearHistoryDialog by remember { mutableStateOf(false) }
+  var showThemeSheet by remember { mutableStateOf(false) }
+  var showAutoDeleteDialog by remember { mutableStateOf(false) }
+  var showScheduledSheet by remember { mutableStateOf(false) }
+  var showSchedulePicker by remember { mutableStateOf(false) }
+  var showCreatePollDialog by remember { mutableStateOf(false) }
+  var showSeenBySheet by remember { mutableStateOf(false) }
+  var showPollVotersDialog by remember { mutableStateOf(false) }
+  var selectedMessageForMenu by remember { mutableStateOf<MessageDto?>(null) }
+  var forwardMessageIds by remember { mutableStateOf<List<Long>?>(null) }
+  var reportTarget by remember { mutableStateOf<Pair<String, Long>?>(null) }
+  var isSelectionMode by remember(chatId) { mutableStateOf(false) }
+  var selectedMessageIds by remember(chatId) { mutableStateOf<Set<Long>>(emptySet()) }
+  var highlightedMessageId by remember(chatId) { mutableStateOf<Long?>(null) }
+  var pinDialogTarget by remember(chatId) { mutableStateOf<MessageDto?>(null) }
+  var showBulkDeleteConfirm by remember(chatId) { mutableStateOf(false) }
+  var draftFieldValue by remember(chatId) { mutableStateOf(TextFieldValue("")) }
+  var isExiting by remember(chatId) { mutableStateOf(false) }
+  var failedMessageActionTarget by remember(chatId) { mutableStateOf<MessageDto?>(null) }
+  var searchMatchIndex by remember(chatId) { mutableIntStateOf(0) }
+  var showPreviewInfoSheet by remember(chatId) { mutableStateOf(false) }
+
+  val recentEmojis by mainViewModel.recentEmojis.collectAsStateWithLifecycle()
+  var isEmojiOpen by remember(chatId) { mutableStateOf(false) }
+  var showSendOptionsMenu by remember(chatId) { mutableStateOf(false) }
+  var lastKnownKeyboardHeightDp by remember { mutableStateOf(290.dp) }
+  val composerFocusRequester = remember { FocusRequester() }
+
+  LaunchedEffect(chatId) {
+    showFormattingBar = false
+    showSearchBar = false
+    searchQuery = ""
+    searchMatchIndex = 0
+    isEmojiOpen = false
+    showSendOptionsMenu = false
+  }
+
+  BackHandler(enabled = isEmojiOpen) { isEmojiOpen = false }
+
+  val searchMatches = state.searchResults.orEmpty()
+  LaunchedEffect(state.searchResults) {
+    val matches = state.searchResults
+    if (!matches.isNullOrEmpty()) {
+      searchMatchIndex = 0
+      val firstId = matches.first().id
+      viewModel.jumpToMessage(firstId) { foundId ->
+        val idx = state.messages.distinctBy { it.id }.indexOfFirst { it.id == foundId }
+        if (idx >= 0) {
+          scope.launch {
+            listState.animateScrollToItem(idx)
+            highlightedMessageId = foundId
+          }
+        }
+      }
+    } else {
+      searchMatchIndex = 0
+    }
+  }
+
+  fun jumpToSearchMatch(nextIndex: Int) {
+    if (searchMatches.isEmpty()) return
+    val wrapped = ((nextIndex % searchMatches.size) + searchMatches.size) % searchMatches.size
+    searchMatchIndex = wrapped
+    val targetId = searchMatches[wrapped].id
+    viewModel.jumpToMessage(targetId) { foundId ->
+      val idx = state.messages.distinctBy { it.id }.indexOfFirst { it.id == foundId }
+      if (idx >= 0) {
+        scope.launch {
+          listState.animateScrollToItem(idx)
+          highlightedMessageId = foundId
+        }
+      }
+    }
+  }
+
+  DisposableEffect(chat?.protectContent, context) {
+    val window = (context as? Activity)?.window
+    if (chat?.protectContent == true) {
+      window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
+    onDispose {
+      if (chat?.protectContent == true) {
+        window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+      }
+    }
+  }
+
+  val density = LocalDensity.current
+  val haptic = LocalHapticFeedback.current
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val focusManager = LocalFocusManager.current
+
+  fun exitSelectionMode() {
+    isSelectionMode = false
+    selectedMessageIds = emptySet()
+  }
+
+  fun isSelectableMessage(msg: MessageDto): Boolean =
+    msg.id > 0L && !msg.isDeleted && msg.messageType != "system" && msg.messageType != "deleted"
+
+  fun isDeletableMessage(msg: MessageDto): Boolean =
+    msg.isMine ||
+      (chat?.myPermissions?.get("can_delete_messages") == true) ||
+      chat?.myRole == "owner"
+
+  fun enterSelectionMode(msg: MessageDto) {
+    if (state.isPreview) return
+    if (!isSelectableMessage(msg)) return
+    focusManager.clearFocus()
+    keyboardController?.hide()
+    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+    isSelectionMode = true
+    selectedMessageIds = setOf(msg.id)
+  }
+
+  fun toggleSelectMessage(msg: MessageDto) {
+    if (!isSelectableMessage(msg)) return
+    val next =
+      if (msg.id in selectedMessageIds) selectedMessageIds - msg.id
+      else selectedMessageIds + msg.id
+    if (next.isEmpty()) {
+      exitSelectionMode()
+    } else {
+      selectedMessageIds = next
+    }
+  }
+
+  BackHandler(enabled = isSelectionMode) { exitSelectionMode() }
+
+  LaunchedEffect(highlightedMessageId) {
+    if (highlightedMessageId != null) {
+      delay(2100L)
+      highlightedMessageId = null
+    }
+  }
+
+  LaunchedEffect(state.highlightedMessageId) {
+    val vmTarget = state.highlightedMessageId
+    if (vmTarget != null) {
+      highlightedMessageId = vmTarget
+    }
+  }
+
+  LaunchedEffect(chatId, initialJumpMessageId) {
+    if (initialJumpMessageId != null && initialJumpMessageId > 0L) {
+      delay(220L)
+      viewModel.jumpToMessage(initialJumpMessageId) { foundId ->
+        val idx = state.messages.distinctBy { it.id }.indexOfFirst { it.id == foundId }
+        if (idx >= 0) {
+          scope.launch {
+            listState.animateScrollToItem(idx)
+            highlightedMessageId = foundId
+          }
+        }
+      }
+    }
+  }
+
+  val selectedMessagesList =
+    remember(state.messages, selectedMessageIds) {
+      if (selectedMessageIds.isEmpty()) emptyList()
+      else state.messages.filter { it.id in selectedMessageIds }.distinctBy { it.id }
+    }
+  val deletableSelectedIds =
+    remember(selectedMessagesList, chat?.myRole, chat?.myPermissions) {
+      selectedMessagesList.filter { isDeletableMessage(it) }.map { it.id }
+    }
+  val canCopySelected =
+    chat?.protectContent != true &&
+      selectedMessagesList.any { !it.body.isNullOrBlank() || !it.media?.url.isNullOrBlank() }
+
+  fun performBack(fromSwipe: Boolean = false) {
+    if (isExiting) return
+    isExiting = true
+    focusManager.clearFocus()
+    keyboardController?.hide()
+    if (fromSwipe && onSwipeBackExit != null) {
+      onSwipeBackExit()
+    } else {
+      onBack()
+    }
+  }
+
+  fun openMessageMenu(msg: MessageDto) {
+    if (state.isPreview) return
+    if (msg.deliveryStatus == "failed") {
+      focusManager.clearFocus()
+      keyboardController?.hide()
+      haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+      failedMessageActionTarget = msg
+      return
+    }
+    if (msg.id < 0L || msg.isDeleted || msg.messageType == "system") return
+    focusManager.clearFocus()
+    keyboardController?.hide()
+    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+    selectedMessageForMenu = msg
+  }
+
+  LaunchedEffect(state.draftText) {
+    if (state.draftText != draftFieldValue.text) {
+      draftFieldValue = TextFieldValue(state.draftText, TextRange(state.draftText.length))
+    }
+  }
+
+  fun applyMarkdownFormat(prefix: String, suffix: String, placeholder: String) {
+    val currentText = draftFieldValue.text
+    val sel = draftFieldValue.selection
+    val start = sel.min.coerceIn(0, currentText.length)
+    val end = sel.max.coerceIn(start, currentText.length)
+    val selected = currentText.substring(start, end)
+    val inner = selected.ifEmpty { placeholder }
+    val inserted = "$prefix$inner$suffix"
+    val newText = currentText.substring(0, start) + inserted + currentText.substring(end)
+    if (newText.length <= 4096) {
+      val newSelStart = start + prefix.length
+      val newSelEnd = newSelStart + inner.length
+      draftFieldValue =
+        TextFieldValue(
+          text = newText,
+          selection =
+            if (selected.isEmpty()) TextRange(newSelStart, newSelEnd)
+            else TextRange(start + inserted.length),
+        )
+      viewModel.onDraftChanged(newText)
+    }
+  }
+
+  LaunchedEffect(mainState.bannerMessage) {
+    val msg = mainState.bannerMessage
+    if (!msg.isNullOrBlank()) {
+      Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+      mainViewModel.clearBanner()
+    }
+  }
+
+  DisposableEffect(chatId) {
+    mainViewModel.setActiveChatId(chatId)
+    onDispose { mainViewModel.setActiveChatId(null) }
+  }
+
+  val meIdForBadge = mainState.currentUser?.id
+  val myChatSenderBadge = meIdForBadge?.let { state.senderBadges[it] }
+  LaunchedEffect(myChatSenderBadge) {
+    if (myChatSenderBadge != null) {
+      mainViewModel.reportMeBadge(myChatSenderBadge)
+    }
+  }
+
+  val shouldLoadOlder by remember {
+    derivedStateOf {
+      val layoutInfo = listState.layoutInfo
+      val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+      state.hasMoreOlder &&
+        !state.isLoadingOlder &&
+        state.loadOlderError == null &&
+        lastVisible >= (state.messages.size - 4).coerceAtLeast(0) &&
+        state.messages.isNotEmpty()
+    }
+  }
+  LaunchedEffect(shouldLoadOlder) {
+    if (shouldLoadOlder) viewModel.loadOlderMessages()
+  }
+
+  val isNearBottom by remember {
+    derivedStateOf { listState.firstVisibleItemIndex <= 2 }
+  }
+  val showScrollToBottom by remember {
+    derivedStateOf { !isNearBottom }
+  }
+  var pendingNewCount by remember(chatId) { mutableIntStateOf(0) }
+  var hasDoneInitialScroll by remember(chatId) { mutableStateOf(false) }
+  var lastSeenNewestId by remember(chatId) { mutableStateOf<Long?>(null) }
+  var lastSeenTopIds by remember(chatId) { mutableStateOf<Set<Long>>(emptySet()) }
+
+  LaunchedEffect(isNearBottom) {
+    if (isNearBottom) pendingNewCount = 0
+  }
+
+  val newestMessageId = state.messages.firstOrNull()?.id
+  val newestMessageIsMine = state.messages.firstOrNull()?.isMine == true
+  LaunchedEffect(chatId, state.isLoadingInitial, state.messages.size, newestMessageId, showSearchBar) {
+    if (showSearchBar || state.searchResults != null) return@LaunchedEffect
+    val currentMessages = state.messages
+    if (currentMessages.isEmpty()) return@LaunchedEffect
+
+    if (!hasDoneInitialScroll && !state.isLoadingInitial) {
+      listState.scrollToItem(0)
+      lastSeenNewestId = newestMessageId
+      lastSeenTopIds = currentMessages.take(40).map { it.id }.toSet()
+      hasDoneInitialScroll = true
+      pendingNewCount = 0
+      return@LaunchedEffect
+    }
+
+    val headId = currentMessages.firstOrNull()?.id ?: return@LaunchedEffect
+    if (headId != lastSeenNewestId) {
+      val previousTopIds = lastSeenTopIds
+      val newItems =
+        if (lastSeenNewestId == null) emptyList()
+        else currentMessages.takeWhile { it.id != lastSeenNewestId && it.id !in previousTopIds }
+      val hasNewerIncoming =
+        newItems.any { !it.isMine && it.id > 0L }
+      val isSendOrConfirmed =
+        newestMessageIsMine || newItems.any { it.isMine }
+
+      lastSeenNewestId = headId
+      lastSeenTopIds = currentMessages.take(40).map { it.id }.toSet()
+
+      if (isSendOrConfirmed) {
+        pendingNewCount = 0
+        listState.animateScrollToItem(0)
+      } else if (hasNewerIncoming) {
+        if (isNearBottom) {
+          pendingNewCount = 0
+          listState.animateScrollToItem(0)
+        } else {
+          pendingNewCount += newItems.count { !it.isMine && it.id > 0L }
+        }
+      }
+    }
+  }
+
+  val imeBottomPx = WindowInsets.ime.getBottom(density)
+  val navBarBottomPx = WindowInsets.navigationBars.getBottom(density)
+  val imeOnlyPx = (imeBottomPx - navBarBottomPx).coerceAtLeast(0)
+  val imeOnlyDp = with(density) { imeOnlyPx.toDp() }
+  LaunchedEffect(imeOnlyDp) {
+    if (imeOnlyDp > 100.dp) {
+      lastKnownKeyboardHeightDp = imeOnlyDp
+    }
+  }
+
+  val peerMaxReadId = mainState.readReceipts[chatId] ?: chat?.maxPeerReadId
+  val peerMaxDeliveredId = mainState.deliveryReceipts[chatId] ?: chat?.maxPeerDeliveredId
+  val typingNames =
+    (mainState.typingByChat[chatId] ?: chat?.typingUsers.orEmpty()).map { it.fullName }
+  val liveMention = mainState.unreadMentionsByChat[chatId]
+  val unreadMentionIds =
+    remember(liveMention, chat?.unreadMentionMessageIds) {
+      liveMention?.messageIds ?: chat?.unreadMentionMessageIds.orEmpty()
+    }
+  val unreadMentionsCount =
+    if (chat?.type == "group" && !state.isPreview) {
+      liveMention?.count ?: chat.unreadMentionsCount ?: unreadMentionIds.size
+    } else {
+      0
+    }
+
+  val title = chat?.let { Formatters.chatDisplayTitle(it) } ?: "گفت‌وگو"
+  val liveChatBadge = mainState.chatBadges[chatId]
+  val isVerifiedBlue =
+    isSupportBot ||
+      isSaved ||
+      (liveChatBadge?.isVerifiedBlue ?: (chat?.effectiveIsVerifiedBlue() == true))
+  val yellowRaw =
+    !isSaved &&
+      (liveChatBadge?.isPremiumYellow
+        ?: (chat?.isPremiumYellow == true || chat?.peer?.isPremiumYellow == true))
+  val yellowExpiry =
+    liveChatBadge?.yellowBadgeExpiresAt ?: chat?.peer?.yellowBadgeExpiresAt ?: chat?.yellowBadgeExpiresAt
+  val isPremiumYellow =
+    remember(yellowRaw, yellowExpiry) {
+      Formatters.isYellowBadgeActive(yellowRaw, yellowExpiry)
+    }
+  val peerHasVip =
+    isVerifiedBlue || isPremiumYellow || (chat?.peer?.hasVipOrOfficialBadge() == true)
+  val peerStatusEmoji =
+    if (peerHasVip && !isSaved) (liveChatBadge?.statusEmoji ?: chat?.peer?.statusEmoji)?.takeIf { it.isNotBlank() } else null
+
+  val meUser = mainState.currentUser
+  val meBadge = mainState.meBadges
+  val meHasVip =
+    (meUser?.isVerifiedBlue == true) ||
+      (meBadge?.isVerifiedBlue == true) ||
+      Formatters.isYellowBadgeActive(
+        (meUser?.isPremiumYellow == true) || (meBadge?.isPremiumYellow == true),
+        meBadge?.yellowBadgeExpiresAt ?: meUser?.yellowBadgeExpiresAt,
+      ) ||
+      (meUser?.hasVipOrOfficialBadge() == true)
+
+  val subtitle =
+    when {
+      isSupportBot -> "ربات رسمی اطلاعیه‌های امنیتی و مدیریت • ${Formatters.ltrIsolate("@support")}"
+      typingNames.isNotEmpty() -> "${typingNames.first()} در حال نوشتن..."
+      isSaved -> "فضای ذخیره شخصی شما • تأییدشده"
+      chat?.type == "private" -> {
+        val peer = chat.peer
+        val liveOnline = peer?.id?.let { mainState.onlineUsers[it] }
+        val isOnline = liveOnline?.isOnline ?: (peer?.isOnline == true)
+        val hidden = liveOnline?.lastSeenHidden ?: (peer?.lastSeenHidden == true)
+        val lastSeen = liveOnline?.lastSeenAt ?: peer?.lastSeenAt
+        when {
+          isOnline -> "آنلاین"
+          hidden -> "آخرین بازدید اخیراً"
+          !lastSeen.isNullOrBlank() -> "آخرین بازدید: ${Formatters.formatShortDateTime(lastSeen)}"
+          else -> "آفلاین"
+        }
+      }
+      chat?.type == "group" -> {
+        val online = mainState.groupOnlineCounts[chatId] ?: chat.onlineCount ?: 0
+        buildString {
+          append("${Formatters.formatInt(chat.memberCount)} عضو")
+          if (online > 0) {
+            append("، ${Formatters.formatInt(online)} آنلاین")
+          }
+        }
+      }
+      chat?.type == "channel" -> "${Formatters.formatInt(chat.memberCount)} مشترک"
+      else -> ""
+    }
+
+  val canSendMessage =
+    when {
+      state.isPreview -> false
+      isSupportBot -> false
+      chat == null -> true
+      chat.isBanned -> false
+      chat.type == "private" && (chat.isBlockedByMe || chat.hasBlockedMe) -> false
+      chat.type == "channel" -> chat.canPost
+      chat.type == "group" -> {
+        val isAdminOrOwner = chat.myRole == "owner" || chat.myRole == "admin"
+        isAdminOrOwner || (chat.memberPermissions?.canSendMessages != false)
+      }
+      else -> true
+    }
+
+  var isSwipingBack by remember { mutableStateOf(false) }
+  var swipeBackDragPx by remember { mutableFloatStateOf(0f) }
+  val swipeBackSettleAnim = remember { Animatable(0f) }
+  val effectiveSwipeBackPx = if (isSwipingBack) swipeBackDragPx else swipeBackSettleAnim.value
+
+  BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    val maxWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+    val commitThresholdPx = min(with(density) { 108.dp.toPx() }, maxWidthPx * 0.28f)
+    val swipeProgress = (effectiveSwipeBackPx / commitThresholdPx).coerceIn(0f, 1f)
+    val swipeScreenFraction = (effectiveSwipeBackPx / maxWidthPx).coerceIn(0f, 1f)
+
+    Box(
+      modifier =
+        Modifier.fillMaxSize().pointerInput(chatId, maxWidthPx) {
+          val touchSlop = viewConfiguration.touchSlop
+          awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            var dxAccum = 0f
+            var dyAccum = 0f
+            var locked = false
+            while (true) {
+              val event = awaitPointerEvent()
+              val change = event.changes.firstOrNull { it.id == down.id } ?: break
+              if (!change.pressed || change.changedToUpIgnoreConsumed()) break
+              if (change.isConsumed) break
+              val delta = change.positionChange()
+              dxAccum += delta.x
+              dyAccum += delta.y
+              if (abs(dyAccum) > touchSlop && abs(dyAccum) > abs(dxAccum)) {
+                break
+              }
+              if (dxAccum < -touchSlop && abs(dxAccum) > abs(dyAccum)) {
+                break
+              }
+              if (dxAccum > touchSlop && abs(dxAccum) > abs(dyAccum)) {
+                locked = true
+                change.consume()
+                break
+              }
+            }
+            if (locked) {
+              val velocityTracker = VelocityTracker()
+              var hapticFired = false
+              var currentPx = (dxAccum - touchSlop).coerceAtLeast(0f)
+              isSwipingBack = true
+              swipeBackDragPx = currentPx
+              try {
+                while (true) {
+                  val event = awaitPointerEvent()
+                  val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                  if (!change.pressed || change.changedToUpIgnoreConsumed()) {
+                    val velocityX = velocityTracker.calculateVelocity().x
+                    val shouldPop =
+                      currentPx >= commitThresholdPx || (velocityX > 850f && currentPx > 32f)
+                    val startVal = currentPx
+                    isSwipingBack = false
+                    scope.launch {
+                      swipeBackSettleAnim.snapTo(startVal)
+                      if (shouldPop) {
+                        focusManager.clearFocus()
+                        keyboardController?.hide()
+                        swipeBackSettleAnim.animateTo(
+                          maxWidthPx,
+                          tween(durationMillis = 130, easing = FastOutSlowInEasing),
+                        )
+                        performBack(fromSwipe = true)
+                      } else {
+                        swipeBackSettleAnim.animateTo(
+                          0f,
+                          spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow,
+                          ),
+                        )
+                      }
+                    }
+                    break
+                  }
+                  velocityTracker.addPosition(change.uptimeMillis, change.position)
+                  val deltaX = change.positionChange().x
+                  change.consume()
+                  currentPx = (currentPx + deltaX).coerceIn(0f, maxWidthPx)
+                  swipeBackDragPx = currentPx
+                  if (currentPx >= commitThresholdPx && !hapticFired) {
+                    hapticFired = true
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                  } else if (currentPx < commitThresholdPx * 0.85f) {
+                    hapticFired = false
+                  }
+                }
+              } catch (e: CancellationException) {
+                val startVal = currentPx
+                isSwipingBack = false
+                scope.launch {
+                  swipeBackSettleAnim.snapTo(startVal)
+                  swipeBackSettleAnim.animateTo(0f, spring(stiffness = Spring.StiffnessMedium))
+                }
+                throw e
+              }
+            }
+          }
+        }
+    ) {
+      if (effectiveSwipeBackPx > 0.5f) {
+        Box(
+          modifier =
+            Modifier.fillMaxSize()
+              .background(Color.Black.copy(alpha = 0.28f * (1f - swipeScreenFraction)))
+        ) {
+          val edgeOffsetPx = (effectiveSwipeBackPx * 0.32f).coerceAtMost(with(density) { 46.dp.toPx() })
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier =
+              Modifier.align(AbsoluteAlignment.CenterLeft)
+                .offset { IntOffset(edgeOffsetPx.roundToInt(), 0) }
+                .padding(horizontal = 10.dp)
+                .graphicsLayer {
+                  val s = 0.65f + 0.35f * swipeProgress
+                  scaleX = s
+                  scaleY = s
+                  alpha = (swipeProgress * 1.15f).coerceIn(0f, 1f)
+                },
+          ) {
+            Box(modifier = Modifier.size(46.dp), contentAlignment = Alignment.Center) {
+              val ringColor = extColors.accent
+              Canvas(modifier = Modifier.fillMaxSize()) {
+                drawCircle(
+                  color =
+                    if (swipeProgress >= 1f) ringColor else Color.Black.copy(alpha = 0.55f)
+                )
+                drawArc(
+                  color = if (swipeProgress >= 1f) Color.White else ringColor,
+                  startAngle = -90f,
+                  sweepAngle = 360f * swipeProgress,
+                  useCenter = false,
+                  style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round),
+                )
+              }
+              Icon(
+                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                contentDescription = "بازگشت به منوی اصلی",
+                tint = Color.White,
+                modifier = Modifier.size(22.dp),
+              )
+            }
+            if (swipeProgress > 0.55f) {
+              Surface(
+                color = Color.Black.copy(alpha = 0.65f),
+                shape = RoundedCornerShape(50),
+              ) {
+                Text(
+                  text = if (swipeProgress >= 1f) "رها کنید" else "بازگشت",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = Color.White,
+                  fontWeight = FontWeight.Medium,
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+              }
+            }
+          }
+        }
+      }
+
+      Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        modifier =
+          Modifier.fillMaxSize().graphicsLayer {
+            translationX = effectiveSwipeBackPx
+          },
+        topBar = {
+      Surface(color = extColors.topBarBackground, tonalElevation = 0.dp) {
+        Column(modifier = Modifier.statusBarsPadding()) {
+          AnimatedContent(
+            targetState = isSelectionMode,
+            transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+            label = "chatTopBarMode",
+          ) { selectionActive ->
+            if (selectionActive) {
+              Row(
+                modifier =
+                  Modifier.fillMaxWidth()
+                    .height(58.dp)
+                    .background(extColors.topBarBackground)
+                    .padding(horizontal = 4.dp)
+                    .testTag("selection_action_bar"),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                IconButton(
+                  onClick = { exitSelectionMode() },
+                  modifier = Modifier.testTag("selection_close_button"),
+                ) {
+                  Icon(
+                    Icons.Default.Close,
+                    contentDescription = "خروج از حالت انتخاب",
+                    tint = extColors.textPrimary,
+                  )
+                }
+                Text(
+                  text = "${Formatters.formatInt(selectedMessageIds.size)} پیام انتخاب شد",
+                  style = MaterialTheme.typography.titleMedium,
+                  fontWeight = FontWeight.SemiBold,
+                  color = extColors.textPrimary,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
+                )
+                if (canCopySelected) {
+                  IconButton(
+                    onClick = {
+                      val combined =
+                        selectedMessagesList
+                          .sortedBy { it.id }
+                          .mapNotNull {
+                            it.body?.takeIf { b -> b.isNotBlank() }
+                              ?: it.media?.url?.takeIf { u -> u.isNotBlank() }
+                          }
+                          .joinToString("\n")
+                      if (combined.isNotEmpty()) {
+                        clipboard.setText(AnnotatedString(combined))
+                        Toast.makeText(context, "متن پیام‌ها کپی شد.", Toast.LENGTH_SHORT).show()
+                      }
+                      exitSelectionMode()
+                    },
+                    modifier = Modifier.testTag("selection_copy_button"),
+                  ) {
+                    Icon(
+                      Icons.Default.ContentCopy,
+                      contentDescription = "کپی پیام‌های انتخاب‌شده",
+                      tint = extColors.textSecondary,
+                    )
+                  }
+                }
+                if (chat?.protectContent != true) {
+                  IconButton(
+                    onClick = {
+                      forwardMessageIds = selectedMessageIds.sorted()
+                    },
+                    modifier = Modifier.testTag("selection_forward_button"),
+                  ) {
+                    Icon(
+                      Icons.Default.Forward,
+                      contentDescription = "فوروارد پیام‌های انتخاب‌شده",
+                      tint = extColors.textSecondary,
+                    )
+                  }
+                }
+                val canDeleteAny = deletableSelectedIds.isNotEmpty()
+                IconButton(
+                  onClick = { showBulkDeleteConfirm = true },
+                  enabled = canDeleteAny,
+                  modifier = Modifier.testTag("selection_delete_button"),
+                ) {
+                  Icon(
+                    Icons.Default.DeleteOutline,
+                    contentDescription = "حذف پیام‌های انتخاب‌شده",
+                    tint = if (canDeleteAny) BannedRed else extColors.textDim.copy(alpha = 0.45f),
+                  )
+                }
+              }
+            } else {
+              Row(
+                modifier = Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                IconButton(
+                  onClick = { performBack(fromSwipe = false) },
+                  modifier = Modifier.testTag("chat_back_button"),
+                ) {
+                  Icon(
+                    Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "بازگشت",
+                    tint = extColors.textPrimary,
+                  )
+                }
+
+                if (showSearchBar) {
+                  CardinalSoftTextField(
+                    value = searchQuery,
+                    onValueChange = {
+                      searchQuery = it
+                      viewModel.searchMessages(it)
+                    },
+                    placeholder = "جست‌وجو در پیام‌ها...",
+                    leadingIcon = Icons.Default.Search,
+                    modifier = Modifier.weight(1f).testTag("chat_search_input"),
+                  )
+                  IconButton(
+                    onClick = {
+                      showSearchBar = false
+                      searchQuery = ""
+                      viewModel.clearSearch()
+                    }
+                  ) {
+                    Icon(
+                      Icons.Default.Close,
+                      contentDescription = "بستن جست‌وجو",
+                      tint = extColors.textSecondary,
+                    )
+                  }
+                } else {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier =
+                      Modifier.weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable {
+                          if (state.isPreview && chat != null) {
+                            showPreviewInfoSheet = true
+                          } else if (chat != null && chat.type != "saved") {
+                            onOpenChatInfo(chatId, chat.type)
+                          }
+                        }
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                  ) {
+                    CardinalAvatar(
+                      title = title,
+                      avatarUrl = chat?.avatarUrl?.ifBlank { null } ?: chat?.peer?.avatarUrl?.ifBlank { null },
+                      avatarColor = chat?.avatarColor?.ifBlank { null } ?: chat?.peer?.avatarColor?.ifBlank { null },
+                      avatarIsHeavy =
+                        chat?.avatarIsHeavy == true || chat?.peer?.avatarIsHeavy == true,
+                      isSavedMessages = isSaved,
+                      isSupportBot = isSupportBot,
+                      ringStyle = resolveAvatarRingStyle(
+                        isVerifiedBlue = isVerifiedBlue,
+                        isPremiumYellow = isPremiumYellow,
+                        isSavedMessages = isSaved,
+                        isSupportBot = isSupportBot,
+                      ),
+                      size = 40.dp,
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                      Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                      ) {
+                        Text(
+                          text = title,
+                          style = MaterialTheme.typography.titleLarge,
+                          color = extColors.textPrimary,
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                          modifier = Modifier.weight(1f, fill = false),
+                        )
+                        VerifiedBadgesRow(
+                          isVerifiedBlue = isVerifiedBlue,
+                          isPremiumYellow = isPremiumYellow,
+                          badgeSize = 15.dp,
+                        )
+                        if (peerStatusEmoji != null) {
+                          Text(text = peerStatusEmoji, fontSize = 14.sp)
+                        }
+                        if (effectiveAutoDelete > 0 && !state.isPreview) {
+                          Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = extColors.accentSoft,
+                          ) {
+                            Text(
+                              text = "⏳ ${Formatters.formatAutoDeleteShort(effectiveAutoDelete)}",
+                              fontSize = 9.5.sp,
+                              color = extColors.accentText,
+                              fontWeight = FontWeight.SemiBold,
+                              modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                            )
+                          }
+                        }
+                      }
+                      if (isSupportBot) {
+                        Row(
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                          OfficialBotBadge()
+                          Text(
+                            text = "اطلاعیه‌های امنیتی و مدیریت",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                            color = extColors.accentText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                          )
+                        }
+                      } else if (typingNames.isNotEmpty()) {
+                        Row(
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                          CardinalTypingDots(color = extColors.accentText)
+                          Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extColors.accentText,
+                            maxLines = 1,
+                          )
+                        }
+                      } else if (subtitle.isNotBlank()) {
+                        Text(
+                          text = subtitle,
+                          style = MaterialTheme.typography.bodySmall,
+                          color =
+                            if (subtitle == "آنلاین" || isSaved) extColors.accentText
+                            else extColors.textSecondary,
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                      }
+                    }
+                  }
+
+                  if (!state.isPreview) {
+                    IconButton(
+                      onClick = {
+                        showFormattingBar = false
+                        showSearchBar = true
+                      },
+                      modifier = Modifier.testTag("chat_search_button"),
+                    ) {
+                      Icon(
+                        Icons.Default.Search,
+                        contentDescription = "جست‌وجو در گفتگو",
+                        tint = extColors.textSecondary,
+                      )
+                    }
+                    Box {
+                      IconButton(
+                        onClick = { showTopMenu = true },
+                        modifier = Modifier.testTag("chat_more_button"),
+                      ) {
+                        Icon(
+                          Icons.Default.MoreVert,
+                          contentDescription = "منوی گفتگو",
+                          tint = extColors.textSecondary,
+                        )
+                      }
+                      DropdownMenu(
+                        expanded = showTopMenu,
+                        onDismissRequest = { showTopMenu = false },
+                        containerColor = extColors.topBarBackground,
+                      ) {
+                        if (chat != null && !isSaved) {
+                          DropdownMenuItem(
+                            text = { Text("پروفایل و رسانه‌ها") },
+                            leadingIcon = { Icon(Icons.Default.Info, contentDescription = null) },
+                            onClick = {
+                              showTopMenu = false
+                              onOpenChatInfo(chatId, chat.type)
+                            },
+                          )
+                        }
+                      if (!isSupportBot) {
+                        DropdownMenuItem(
+                          text = { Text("تم رنگی چت") },
+                          leadingIcon = { Icon(Icons.Outlined.Palette, contentDescription = null) },
+                          onClick = {
+                            showTopMenu = false
+                            showThemeSheet = true
+                          },
+                        )
+                        DropdownMenuItem(
+                          text = {
+                            Text(
+                              if (effectiveAutoDelete > 0)
+                                "حذف خودکار (${Formatters.formatAutoDeleteShort(effectiveAutoDelete)})"
+                              else "تایمر حذف خودکار"
+                            )
+                          },
+                          leadingIcon = { Icon(Icons.Outlined.AutoDelete, contentDescription = null) },
+                          onClick = {
+                            showTopMenu = false
+                            showAutoDeleteDialog = true
+                          },
+                        )
+                        DropdownMenuItem(
+                          text = { Text("پیام‌های زمان‌بندی‌شده") },
+                          leadingIcon = { Icon(Icons.Outlined.ScheduleSend, contentDescription = null) },
+                          onClick = {
+                            showTopMenu = false
+                            viewModel.loadScheduledMessages()
+                            showScheduledSheet = true
+                          },
+                        )
+                      }
+                      DropdownMenuItem(
+                        text = { Text(if (chat?.isMuted == true) "باصدا کردن" else "بی‌صدا کردن") },
+                        leadingIcon = {
+                          Icon(
+                            if (chat?.isMuted == true) Icons.Default.VolumeUp
+                            else Icons.Default.VolumeOff,
+                            contentDescription = null,
+                          )
+                        },
+                        onClick = {
+                          showTopMenu = false
+                          viewModel.toggleMute()
+                        },
+                      )
+                      if (!isSupportBot) {
+                        DropdownMenuItem(
+                          text = { Text("پاک کردن تاریخچه") },
+                          leadingIcon = {
+                            Icon(Icons.Default.CleaningServices, contentDescription = null)
+                          },
+                          onClick = {
+                            showTopMenu = false
+                            showClearHistoryDialog = true
+                          },
+                        )
+                      }
+                      if (chat?.type == "private" && !isSupportBot && chat.peer != null) {
+                        DropdownMenuItem(
+                          text = {
+                            Text(if (chat.isBlockedByMe) "رفع مسدودیت کاربر" else "مسدود کردن کاربر")
+                          },
+                          leadingIcon = { Icon(Icons.Default.Block, contentDescription = null) },
+                          onClick = {
+                            showTopMenu = false
+                            viewModel.blockOrUnblockPeer(chat.peer.id, chat.isBlockedByMe)
+                          },
+                        )
+                      }
+                      if (chat != null && !isSaved && !isSupportBot) {
+                        DropdownMenuItem(
+                          text = { Text("گزارش تخلف") },
+                          leadingIcon = { Icon(Icons.Default.Flag, contentDescription = null) },
+                          onClick = {
+                            showTopMenu = false
+                            val targetType = if (chat.type == "channel") "channel" else "chat"
+                            reportTarget = targetType to chatId
+                          },
+                        )
+                      }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+
+          val pinned =
+            if (mainState.activeChatHasPinnedSnapshot) mainState.activeChatPinnedMessage
+            else chat?.pinnedMessage
+          if (pinned != null) {
+            Row(
+              modifier =
+                Modifier.fillMaxWidth()
+                  .height(46.dp)
+                  .background(extColors.topBarBackground)
+                  .clickable {
+                    if (state.searchResults != null) {
+                      searchQuery = ""
+                      showSearchBar = false
+                      viewModel.clearSearch()
+                    }
+                    viewModel.jumpToMessage(pinned.id) { foundId ->
+                      val activeList = state.messages.distinctBy { it.id }
+                      val targetIdx = activeList.indexOfFirst { it.id == foundId }
+                      if (targetIdx >= 0) {
+                        scope.launch {
+                          listState.animateScrollToItem(targetIdx)
+                          highlightedMessageId = foundId
+                        }
+                      }
+                    }
+                  }
+                  .padding(start = 14.dp, end = 6.dp)
+                  .testTag("pinned_message_bar"),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Box(
+                modifier =
+                  Modifier.width(2.5.dp)
+                    .height(28.dp)
+                    .background(extColors.accent, RoundedCornerShape(2.dp))
+              )
+              Spacer(modifier = Modifier.width(10.dp))
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text =
+                    if (!pinned.senderName.isNullOrBlank()) "پیام سنجاق‌شده • ${pinned.senderName}"
+                    else "پیام سنجاق‌شده",
+                  style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
+                  fontWeight = FontWeight.SemiBold,
+                  color = extColors.accentText,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text = pinned.previewText ?: "",
+                  style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                  color = extColors.textSecondary,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+              val canPin =
+                chat?.type == "private" ||
+                  chat?.type == "saved" ||
+                  chat?.myRole == "owner" ||
+                  chat?.myPermissions?.get("can_pin_messages") == true
+              if (canPin) {
+                IconButton(
+                  onClick = { viewModel.unpinMessage(unpinForBoth = false) },
+                  modifier = Modifier.testTag("pinned_bar_unpin_button"),
+                ) {
+                  Icon(
+                    Icons.Default.Close,
+                    contentDescription = "برداشتن سنجاق",
+                    tint = extColors.textSecondary,
+                    modifier = Modifier.size(18.dp),
+                  )
+                }
+              }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+          }
+
+          if (chat?.isBanned == true) {
+            Surface(color = BannedRed.copy(alpha = 0.14f), modifier = Modifier.fillMaxWidth()) {
+              Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Icon(Icons.Default.GppBad, contentDescription = null, tint = BannedRed)
+                Column {
+                  Text(
+                    text = "این گروه/کانال توسط مدیریت کاردینال مسدود شده است",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = BannedRed,
+                    fontWeight = FontWeight.Bold,
+                  )
+                  if (!chat.banReason.isNullOrBlank()) {
+                    Text(
+                      text = "دلیل: ${chat.banReason}",
+                      style = MaterialTheme.typography.bodySmall,
+                      color = BannedRed,
+                    )
+                  }
+                }
+              }
+            }
+          }
+
+          if (chat?.type == "private" && (chat.isBlockedByMe || chat.hasBlockedMe)) {
+            Surface(
+              color = MaterialTheme.colorScheme.errorContainer,
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text =
+                    if (chat.isBlockedByMe) "شما این کاربر را مسدود کرده‌اید."
+                    else "ارسال پیام به این کاربر امکان‌پذیر نیست.",
+                  style = MaterialTheme.typography.bodySmall,
+                  modifier = Modifier.weight(1f),
+                )
+                if (chat.isBlockedByMe && chat.peer != null) {
+                  TextButton(
+                    onClick = { viewModel.blockOrUnblockPeer(chat.peer.id, true) }
+                  ) {
+                    Text("رفع مسدودیت")
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    bottomBar = {
+      Column(
+        modifier =
+          Modifier.fillMaxWidth()
+            .background(extColors.topBarBackground)
+            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+      ) {
+        val feedback = state.errorMessage ?: state.infoMessage
+        if (!feedback.isNullOrBlank()) {
+          Surface(
+            color =
+              if (state.errorMessage != null) MaterialTheme.colorScheme.errorContainer
+              else extColors.accentSoft,
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = feedback,
+                style = MaterialTheme.typography.bodySmall,
+                color = extColors.textPrimary,
+                modifier = Modifier.weight(1f),
+              )
+              IconButton(onClick = { viewModel.clearFeedback() }) {
+                Icon(Icons.Default.Close, contentDescription = "بستن")
+              }
+            }
+          }
+        }
+
+        if (state.isPreview) {
+          HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+          Box(
+            modifier =
+              Modifier.fillMaxWidth()
+                .background(extColors.topBarBackground)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+          ) {
+            val isChannelPreview = chat?.type == "channel"
+            Button(
+              onClick = {
+                viewModel.joinFromPreview {
+                  mainViewModel.refreshChatsSilently()
+                }
+              },
+              enabled = !state.isJoiningPreview,
+              shape = RoundedCornerShape(14.dp),
+              colors =
+                ButtonDefaults.buttonColors(
+                  containerColor = extColors.accent,
+                  contentColor = Color.White,
+                ),
+              modifier = Modifier.fillMaxWidth().height(52.dp).testTag("preview_join_button"),
+            ) {
+              if (state.isJoiningPreview) {
+                CircularProgressIndicator(
+                  strokeWidth = 2.dp,
+                  color = Color.White,
+                  modifier = Modifier.size(20.dp),
+                )
+              } else {
+                Text(
+                  text = if (isChannelPreview) "عضویت در کانال" else "عضویت در گروه",
+                  style = MaterialTheme.typography.titleMedium,
+                  fontWeight = FontWeight.Bold,
+                )
+              }
+            }
+          }
+        } else if (showSearchBar) {
+          HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .background(extColors.topBarBackground)
+              .padding(horizontal = 8.dp, vertical = 6.dp)
+              .testTag("chat_search_nav_bar"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+            ) {
+              if (state.isSearching) {
+                CircularProgressIndicator(
+                  strokeWidth = 2.dp,
+                  color = extColors.accent,
+                  modifier = Modifier.size(16.dp),
+                )
+              }
+              Text(
+                text = when {
+                  state.isSearching -> "در حال جست‌وجو..."
+                  searchQuery.isBlank() -> "عبارت جست‌وجو را وارد کنید"
+                  state.searchResults != null && searchMatches.isEmpty() -> "نتیجه‌ای یافت نشد"
+                  searchMatches.isNotEmpty() ->
+                    "نتیجه ${Formatters.formatInt(searchMatchIndex + 1)} از ${Formatters.formatInt(searchMatches.size)}"
+                  else -> "جست‌وجو در گفتگو"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (state.searchResults != null && searchMatches.isEmpty()) extColors.textSecondary else extColors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              IconButton(
+                onClick = { jumpToSearchMatch(searchMatchIndex + 1) },
+                enabled = searchMatches.size > 1,
+                modifier = Modifier.testTag("chat_search_prev_match"),
+              ) {
+                Icon(
+                  imageVector = Icons.Default.KeyboardArrowUp,
+                  contentDescription = "نتیجه قبلی",
+                  tint = if (searchMatches.size > 1) extColors.accentText else extColors.textDim,
+                )
+              }
+              IconButton(
+                onClick = { jumpToSearchMatch(searchMatchIndex - 1) },
+                enabled = searchMatches.size > 1,
+                modifier = Modifier.testTag("chat_search_next_match"),
+              ) {
+                Icon(
+                  imageVector = Icons.Default.KeyboardArrowDown,
+                  contentDescription = "نتیجه بعدی",
+                  tint = if (searchMatches.size > 1) extColors.accentText else extColors.textDim,
+                )
+              }
+            }
+          }
+        } else if (canSendMessage) {
+          AnimatedVisibility(visible = state.replyTo != null || state.editingMessage != null) {
+            Column(modifier = Modifier.fillMaxWidth().background(extColors.topBarBackground)) {
+              HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+              Row(
+                modifier = Modifier.fillMaxWidth().height(46.dp).padding(start = 12.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Box(
+                  modifier =
+                    Modifier.width(2.5.dp)
+                      .height(28.dp)
+                      .background(extColors.accent, RoundedCornerShape(2.dp))
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text =
+                      if (state.editingMessage != null) "در حال ویرایش پیام"
+                      else "پاسخ به ${state.replyTo?.sender?.fullName ?: "پیام"}",
+                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
+                    fontWeight = FontWeight.SemiBold,
+                    color = extColors.accentText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  Text(
+                    text = GlassButtonParser.formatPreview(
+                      state.editingMessage?.body ?: state.replyTo?.body ?: "پیام رسانه‌ای"
+                    ),
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                    color = extColors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+                IconButton(onClick = { viewModel.cancelEditingOrReply() }) {
+                  Icon(
+                    Icons.Default.Close,
+                    contentDescription = "لغو",
+                    tint = extColors.textSecondary,
+                    modifier = Modifier.size(18.dp),
+                  )
+                }
+              }
+            }
+          }
+
+          AnimatedVisibility(visible = showFormattingBar) {
+            Column(modifier = Modifier.fillMaxWidth().background(extColors.topBarBackground)) {
+              HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+              Row(
+                modifier =
+                  Modifier.fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                AssistChip(
+                  onClick = { applyMarkdownFormat("||", "||", "متن مخفی") },
+                  label = { Text("اسپویلر") },
+                  leadingIcon = {
+                    Icon(
+                      Icons.Default.VisibilityOff,
+                      contentDescription = null,
+                      modifier = Modifier.size(16.dp),
+                    )
+                  },
+                  modifier = Modifier.testTag("format_spoiler_chip"),
+                )
+                AssistChip(
+                  onClick = { applyMarkdownFormat("**", "**", "متن پررنگ") },
+                  label = { Text("پررنگ") },
+                  leadingIcon = {
+                    Icon(
+                      Icons.Default.FormatBold,
+                      contentDescription = null,
+                      modifier = Modifier.size(16.dp),
+                    )
+                  },
+                )
+                AssistChip(
+                  onClick = { applyMarkdownFormat("__", "__", "متن مورب") },
+                  label = { Text("مورب") },
+                  leadingIcon = {
+                    Icon(
+                      Icons.Default.FormatItalic,
+                      contentDescription = null,
+                      modifier = Modifier.size(16.dp),
+                    )
+                  },
+                )
+                AssistChip(
+                  onClick = { applyMarkdownFormat("~~", "~~", "خط‌خورده") },
+                  label = { Text("خط‌خورده") },
+                  leadingIcon = {
+                    Icon(
+                      Icons.Default.FormatStrikethrough,
+                      contentDescription = null,
+                      modifier = Modifier.size(16.dp),
+                    )
+                  },
+                )
+                AssistChip(
+                  onClick = { applyMarkdownFormat("`", "`", "code") },
+                  label = { Text("کد") },
+                  leadingIcon = {
+                    Icon(
+                      Icons.Default.Code,
+                      contentDescription = null,
+                      modifier = Modifier.size(16.dp),
+                    )
+                  },
+                )
+                AssistChip(
+                  onClick = { applyMarkdownFormat("```\n", "\n```", "code") },
+                  label = { Text("بلوک کد") },
+                )
+                if (chat?.allowGlassMessages == true) {
+                  AssistChip(
+                    onClick = { applyMarkdownFormat("[", "](https://example.com)", "دکمه شیشه‌ای") },
+                    label = { Text("دکمه شیشه‌ای") },
+                    leadingIcon = {
+                      Icon(
+                        Icons.Default.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                      )
+                    },
+                  )
+                }
+                if (chat != null && chat.canViewInviteLink && !chat.inviteCode.isNullOrBlank()) {
+                  AssistChip(
+                    onClick = {
+                      val inviteUrl = "${CardinalConstants.INVITE_URL_PREFIX}${chat.inviteCode}"
+                      val updated =
+                        if (draftFieldValue.text.isBlank()) inviteUrl
+                        else "${draftFieldValue.text}\n$inviteUrl"
+                      if (updated.length <= 4096) {
+                        draftFieldValue = TextFieldValue(updated, TextRange(updated.length))
+                        viewModel.onDraftChanged(updated)
+                      }
+                    },
+                    label = { Text("لینک دعوت") },
+                    leadingIcon = {
+                      Icon(
+                        Icons.Default.Link,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                      )
+                    },
+                  )
+                }
+              }
+            }
+          }
+
+          if (state.isSilentSend && state.editingMessage == null) {
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Surface(
+                color = extColors.accentSoft,
+                shape = RoundedCornerShape(999.dp),
+                onClick = { viewModel.toggleSilentSend() },
+                modifier = Modifier.testTag("silent_send_active_pill"),
+              ) {
+                Row(
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                  Text(text = "🔕", fontSize = 11.sp)
+                  Text(
+                    text = "ارسال بی‌صدا فعال",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = extColors.accentText,
+                    fontWeight = FontWeight.Medium,
+                  )
+                  Icon(
+                    Icons.Default.Close,
+                    contentDescription = "لغو ارسال بی‌صدا",
+                    tint = extColors.accentText,
+                    modifier = Modifier.size(13.dp),
+                  )
+                }
+              }
+            }
+          }
+
+          HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+          Row(
+            modifier =
+              Modifier.fillMaxWidth()
+                .background(extColors.topBarBackground)
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            // 1. Start (Right in RTL): Emoji / Keyboard toggle
+            IconButton(
+              onClick = {
+                if (isEmojiOpen) {
+                  isEmojiOpen = false
+                  composerFocusRequester.requestFocus()
+                  keyboardController?.show()
+                } else {
+                  isEmojiOpen = true
+                  keyboardController?.hide()
+                }
+              },
+              modifier = Modifier.size(48.dp).testTag("chat_emoji_toggle"),
+            ) {
+              Icon(
+                imageVector =
+                  if (isEmojiOpen) Icons.Outlined.Keyboard
+                  else Icons.Outlined.SentimentSatisfiedAlt,
+                contentDescription = if (isEmojiOpen) "کیبورد" else "ایموجی",
+                tint = if (isEmojiOpen) extColors.accentText else extColors.textSecondary,
+                modifier = Modifier.size(24.dp),
+              )
+            }
+
+            // 2. Center: Clean rounded message input (no inner clutter icons)
+            Surface(
+              shape = RoundedCornerShape(24.dp),
+              color =
+                if (extColors.isDark) Color(0xFF14171D)
+                else extColors.groupedBackground,
+              modifier = Modifier.weight(1f),
+            ) {
+              Box(
+                modifier =
+                  Modifier.fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                contentAlignment = Alignment.CenterStart,
+              ) {
+                if (draftFieldValue.text.isEmpty()) {
+                  Text(
+                    text = "پیام...",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = extColors.textDim,
+                  )
+                }
+                BasicTextField(
+                  value = draftFieldValue,
+                  onValueChange = { newVal ->
+                    if (newVal.text.length <= 4096) {
+                      draftFieldValue = newVal
+                      viewModel.onDraftChanged(newVal.text)
+                    }
+                  },
+                  maxLines = 5,
+                  textStyle =
+                    MaterialTheme.typography.bodyLarge.copy(color = extColors.textPrimary),
+                  cursorBrush = SolidColor(extColors.accent),
+                  modifier =
+                    Modifier.fillMaxWidth()
+                      .focusRequester(composerFocusRequester)
+                      .onFocusChanged { focusState ->
+                        if (focusState.isFocused) {
+                          isEmojiOpen = false
+                        }
+                      }
+                      .testTag("chat_message_input"),
+                )
+              }
+            }
+
+            // 3. End-Inner: Attach button
+            if (state.editingMessage == null) {
+              IconButton(
+                onClick = {
+                  isEmojiOpen = false
+                  showAttachSheet = true
+                },
+                modifier = Modifier.size(48.dp).testTag("chat_attach_button"),
+              ) {
+                Icon(
+                  Icons.Default.AttachFile,
+                  contentDescription = "ارسال پیوست، نظرسنجی، اسپویلر یا مخاطب",
+                  tint = extColors.textSecondary,
+                )
+              }
+            }
+
+            // 4. End-Outer: Circular accent Send button (tap sends, long-press opens send options)
+            val waitSec = state.slowModeWaitSeconds
+            val canTapSend = draftFieldValue.text.isNotBlank() && waitSec == 0
+            val sendBgColor by
+              animateColorAsState(
+                targetValue =
+                  when {
+                    canTapSend -> activeThemeSpec.sendFab
+                    waitSec > 0 -> activeThemeSpec.sendFab.copy(alpha = 0.72f)
+                    extColors.isDark -> Color(0xFF282E3A)
+                    else -> Color(0xFFDCE3EC)
+                  },
+                animationSpec = tween(durationMillis = 160),
+                label = "sendBtnBg",
+              )
+            val sendIconTint by
+              animateColorAsState(
+                targetValue =
+                  if (canTapSend) Color.White
+                  else if (extColors.isDark) Color(0xFFAEB6C4)
+                  else Color(0xFF5A6577),
+                animationSpec = tween(durationMillis = 160),
+                label = "sendBtnTint",
+              )
+            Box(contentAlignment = Alignment.Center) {
+              Box(
+                modifier =
+                  Modifier.size(48.dp)
+                    .clip(CircleShape)
+                    .combinedClickable(
+                      enabled = canTapSend || (state.editingMessage == null && draftFieldValue.text.isNotBlank()),
+                      onClick = {
+                        if (!canTapSend) return@combinedClickable
+                        showFormattingBar = false
+                        val shouldClearImmediately = state.editingMessage != null || waitSec == 0
+                        if (shouldClearImmediately && draftFieldValue.text.isNotBlank()) {
+                          draftFieldValue = TextFieldValue("")
+                        }
+                        viewModel.sendTextOrEdit()
+                        if (state.editingMessage == null && state.searchResults == null) {
+                          scope.launch { listState.animateScrollToItem(0) }
+                        }
+                      },
+                      onLongClick = {
+                        if (state.editingMessage == null) {
+                          haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                          showSendOptionsMenu = true
+                        }
+                      },
+                    )
+                    .testTag("chat_send_button"),
+                contentAlignment = Alignment.Center,
+              ) {
+                Box(
+                  modifier =
+                    Modifier.size(44.dp)
+                      .clip(CircleShape)
+                      .background(sendBgColor),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  if (waitSec > 0) {
+                    Text(
+                      text = Formatters.formatInt(waitSec),
+                      color = Color.White,
+                      style = MaterialTheme.typography.labelMedium,
+                      fontWeight = FontWeight.Bold,
+                    )
+                  } else {
+                    Icon(
+                      imageVector =
+                        if (state.editingMessage != null) Icons.Default.Check
+                        else Icons.AutoMirrored.Filled.Send,
+                      contentDescription = "ارسال",
+                      tint = sendIconTint,
+                      modifier = Modifier.size(20.dp),
+                    )
+                  }
+                }
+              }
+              DropdownMenu(
+                expanded = showSendOptionsMenu,
+                onDismissRequest = { showSendOptionsMenu = false },
+              ) {
+                DropdownMenuItem(
+                  text = {
+                    Text(
+                      if (state.isSilentSend) "خاموش کردن ارسال بی‌صدا"
+                      else "ارسال بی‌صدا 🔕"
+                    )
+                  },
+                  leadingIcon = {
+                    Icon(
+                      if (state.isSilentSend) Icons.Outlined.NotificationsActive
+                      else Icons.Outlined.NotificationsOff,
+                      contentDescription = null,
+                    )
+                  },
+                  onClick = {
+                    showSendOptionsMenu = false
+                    viewModel.toggleSilentSend()
+                  },
+                )
+                if (draftFieldValue.text.isNotBlank()) {
+                  DropdownMenuItem(
+                    text = { Text("ارسال زمان‌بندی‌شده ⏰") },
+                    leadingIcon = {
+                      Icon(Icons.Outlined.Schedule, contentDescription = null)
+                    },
+                    onClick = {
+                      showSendOptionsMenu = false
+                      isEmojiOpen = false
+                      showSchedulePicker = true
+                    },
+                  )
+                }
+              }
+            }
+          }
+
+          if (isEmojiOpen) {
+            val effectiveEmojiHeight = (lastKnownKeyboardHeightDp - imeOnlyDp).coerceAtLeast(0.dp)
+            if (effectiveEmojiHeight > 0.dp) {
+              CardinalEmojiPanel(
+                recentEmojis = recentEmojis,
+                height = effectiveEmojiHeight,
+                onEmojiSelected = { emoji ->
+                  val updated = insertEmojiAtCursor(draftFieldValue, emoji)
+                  if (updated.text.length <= 4096) {
+                    draftFieldValue = updated
+                    viewModel.onDraftChanged(updated.text)
+                  }
+                  mainViewModel.recordRecentEmoji(emoji)
+                },
+                onBackspace = {
+                  val updated = deleteGraphemeAtCursor(draftFieldValue)
+                  draftFieldValue = updated
+                  viewModel.onDraftChanged(updated.text)
+                },
+              )
+            }
+          }
+        } else if (isSupportBot) {
+          Column(modifier = Modifier.fillMaxWidth().background(extColors.topBarBackground)) {
+            HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+            Surface(
+              color = Color(0x1F0EA5E9),
+              border = BorderStroke(0.75.dp, Color(0x5538BDF8)),
+              shape = RoundedCornerShape(12.dp),
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Text(
+                  text = "🛡️ ربات رسمی پشتیبانی کاردینال (${Formatters.ltrIsolate("@support")}) — فقط برای دریافت اعلان‌های امنیتی و اخطارهای رسمی مدیریت (فقط خواندنی).",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = if (extColors.isDark) Color(0xFFBAE6FD) else Color(0xFF0369A1),
+                  modifier = Modifier.weight(1f),
+                )
+              }
+            }
+          }
+        } else if (chat?.isBanned != true) {
+          Column(modifier = Modifier.fillMaxWidth().background(extColors.topBarBackground)) {
+            HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+            Box(
+              modifier = Modifier.fillMaxWidth().padding(14.dp),
+              contentAlignment = Alignment.Center,
+            ) {
+              Text(
+                text =
+                  if (chat?.type == "channel") "فقط مدیران کانال مجاز به انتشار پست هستند."
+                  else "ارسال پیام برای اعضای عادی غیرفعال است.",
+                style = MaterialTheme.typography.bodySmall,
+                color = extColors.textSecondary,
+              )
+            }
+          }
+        }
+      }
+    },
+  ) { innerPadding ->
+    BoxWithConstraints(
+      modifier =
+        Modifier.fillMaxSize()
+          .padding(innerPadding)
+    ) {
+      val bubbleMaxWidth =
+        if (chat?.type == "channel") maxWidth * 0.88f
+        else maxWidth * 0.78f
+
+      ChatWallpaperBackground(
+        wallpaperKey = wallpaperKey,
+        isDark = extColors.isDark,
+        modifier = Modifier.fillMaxSize(),
+      )
+
+      val displayedMessages =
+        remember(state.messages) {
+          state.messages.distinctBy { it.id }
+        }
+
+      LaunchedEffect(isNearBottom, displayedMessages, unreadMentionIds) {
+        if (isNearBottom && !state.isPreview && chat?.type == "group" && unreadMentionIds.isNotEmpty()) {
+          val visibleIds = listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? Long }.toSet()
+          val matchedIds = unreadMentionIds.filter { it in visibleIds }
+          val newestVisibleMentionId = matchedIds.maxOrNull()
+          if (newestVisibleMentionId != null) {
+            mainViewModel.markMentionRead(chatId, newestVisibleMentionId)
+          }
+        }
+      }
+
+      if (state.isLoadingInitial && displayedMessages.isEmpty()) {
+        CircularProgressIndicator(
+          color = extColors.accent,
+          modifier = Modifier.align(Alignment.Center),
+        )
+      } else if (displayedMessages.isEmpty()) {
+        Surface(
+          color = extColors.datePillBg,
+          shape = RoundedCornerShape(16.dp),
+          modifier = Modifier.align(Alignment.Center).padding(24.dp),
+        ) {
+          Text(
+            text = "هنوز پیامی ارسال نشده است. گفتگو را آغاز کنید!",
+            style = MaterialTheme.typography.bodyMedium,
+            color = Color.White,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+          )
+        }
+      } else {
+        val isReversed = true
+        val groupingMeta =
+          remember(displayedMessages, isReversed, chat?.type) {
+            val count = displayedMessages.size
+            val dayKeys = Array(count) { i -> Formatters.formatDayKey(displayedMessages[i].createdAt) }
+            val dayHeaders = Array(count) { "" }
+            val firstInGroup = BooleanArray(count) { true }
+            val lastInGroup = BooleanArray(count) { true }
+            for (i in 0 until count) {
+              val curr = displayedMessages[i]
+              val currKey = dayKeys[i]
+              val aboveIdx = if (isReversed) i + 1 else i - 1
+              val belowIdx = if (isReversed) i - 1 else i + 1
+              val aboveMsg = if (aboveIdx in 0 until count) displayedMessages[aboveIdx] else null
+              val belowMsg = if (belowIdx in 0 until count) displayedMessages[belowIdx] else null
+              val aboveDay = if (aboveIdx in 0 until count) dayKeys[aboveIdx] else null
+              val belowDay = if (belowIdx in 0 until count) dayKeys[belowIdx] else null
+              if (currKey.isNotEmpty() && currKey != aboveDay) {
+                dayHeaders[i] = Formatters.formatDayHeader(curr.createdAt)
+              }
+              val currSenderKey = if (curr.isMine && chat?.type != "channel") -999999L else (curr.senderId ?: curr.sender?.id ?: -1L)
+              val aboveSenderKey =
+                aboveMsg?.let { if (it.isMine && chat?.type != "channel") -999999L else (it.senderId ?: it.sender?.id ?: -1L) }
+              val belowSenderKey =
+                belowMsg?.let { if (it.isMine && chat?.type != "channel") -999999L else (it.senderId ?: it.sender?.id ?: -1L) }
+              firstInGroup[i] =
+                curr.messageType == "system" ||
+                  aboveMsg == null ||
+                  aboveMsg.messageType == "system" ||
+                  currKey != aboveDay ||
+                  currSenderKey != aboveSenderKey
+              lastInGroup[i] =
+                curr.messageType == "system" ||
+                  belowMsg == null ||
+                  belowMsg.messageType == "system" ||
+                  currKey != belowDay ||
+                  currSenderKey != belowSenderKey
+            }
+            Triple(dayHeaders, firstInGroup, lastInGroup)
+          }
+        val dayHeadersByIndex = groupingMeta.first
+        val firstInGroupByIndex = groupingMeta.second
+        val lastInGroupByIndex = groupingMeta.third
+
+        LazyColumn(
+          state = listState,
+          reverseLayout = isReversed,
+          contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+          verticalArrangement = Arrangement.spacedBy(0.dp),
+          modifier = Modifier.fillMaxSize().imeNestedScroll().testTag("chat_messages_list"),
+        ) {
+          itemsIndexed(
+            items = displayedMessages,
+            key = { _, msg -> msg.id },
+            contentType = { _, msg -> msg.messageType },
+          ) { index, msg ->
+            val dayLabel = dayHeadersByIndex.getOrElse(index) { "" }
+            val isFirstInGroup = firstInGroupByIndex.getOrElse(index) { true }
+            val isLastInGroup = lastInGroupByIndex.getOrElse(index) { true }
+            val liveReactions = mainState.activeChatReactions[msg.id] ?: msg.reactions.orEmpty()
+
+            Column(
+              modifier =
+                Modifier.fillMaxWidth()
+                  .padding(top = if (dayLabel.isNotEmpty()) 0.dp else if (isFirstInGroup) 10.dp else 3.dp)
+            ) {
+              if (dayLabel.isNotEmpty()) {
+                Box(
+                  modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Surface(
+                    color = extColors.datePillBg,
+                    shape = RoundedCornerShape(999.dp),
+                  ) {
+                    Text(
+                      text = dayLabel,
+                      style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+                      fontWeight = FontWeight.Medium,
+                      color = Color.White,
+                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                  }
+                }
+              }
+              val msgSenderId = msg.senderId ?: msg.sender?.id
+              val liveSenderBadge =
+                msgSenderId?.let { id ->
+                  mainState.activeChatSenderBadges[id] ?: state.senderBadges[id]
+                }
+              val liveViews = mainState.activeChatViews[msg.id] ?: msg.viewsCount
+              val livePoll = mainState.activeChatPolls[msg.id] ?: msg.poll
+              val canClosePoll =
+                msg.isMine ||
+                  chat?.myRole == "owner" ||
+                  chat?.myRole == "admin"
+              MessageBubbleItem(
+                message = msg.copy(viewsCount = liveViews, poll = livePoll),
+                reactions = liveReactions,
+                chatType = chat?.type ?: "private",
+                themeKey = activeThemeKey,
+                messageFontSizeSp = messageFontSize,
+                signMessages = chat?.signMessages == true,
+                allowGlassMessages = chat?.allowGlassMessages == true,
+                canReply = canSendMessage && !isSupportBot && msg.id > 0L,
+                canClosePoll = canClosePoll,
+                isFirstInGroup = isFirstInGroup,
+                isLastInGroup = isLastInGroup,
+                maxBubbleWidth = bubbleMaxWidth,
+                liveSenderBadge = liveSenderBadge,
+                currentUser = mainState.currentUser,
+                currentUserIsVerifiedBlue =
+                  (mainState.currentUser?.isVerifiedBlue == true) ||
+                    (mainState.meBadges?.isVerifiedBlue == true),
+                currentUserIsPremiumYellow =
+                  Formatters.isYellowBadgeActive(
+                    (mainState.currentUser?.isPremiumYellow == true) ||
+                      (mainState.meBadges?.isPremiumYellow == true),
+                    mainState.meBadges?.yellowBadgeExpiresAt
+                      ?: mainState.currentUser?.yellowBadgeExpiresAt,
+                  ),
+                peerMaxReadId = peerMaxReadId,
+                peerMaxDeliveredId = peerMaxDeliveredId,
+                isSelectionMode = isSelectionMode,
+                isSelected = msg.id in selectedMessageIds,
+                isHighlighted = highlightedMessageId == msg.id,
+                highlightUsername =
+                  if (chat?.type == "group") mainState.currentUser?.username else null,
+                onMenuClick = { openMessageMenu(msg) },
+                onEnterSelection = { enterSelectionMode(msg) },
+                onToggleSelect = { toggleSelectMessage(msg) },
+                onSwipeReply = {
+                  if (!state.isPreview && msg.id > 0L && !isSupportBot) viewModel.setReplyTo(msg)
+                },
+                onReplyQuoteClick = { replyId ->
+                  viewModel.jumpToMessage(replyId) { foundId ->
+                    val idx = displayedMessages.indexOfFirst { it.id == foundId }
+                    if (idx >= 0) {
+                      scope.launch {
+                        listState.animateScrollToItem(idx)
+                        highlightedMessageId = foundId
+                      }
+                    }
+                  }
+                },
+                onReactionToggle = { emoji ->
+                  if (!state.isPreview && msg.id > 0L) viewModel.toggleReaction(msg.id, emoji)
+                },
+                onUsernameClick = { uname -> mainViewModel.resolveUsername(uname) },
+                onHashtagClick = { tag ->
+                  if (!state.isPreview) {
+                    showFormattingBar = false
+                    showSearchBar = true
+                    searchQuery = tag
+                    viewModel.searchMessages(tag)
+                  }
+                },
+                onInviteCodeClick = { code -> mainViewModel.joinByInvite(code, onOpenChat) },
+                onUrlClick = { url ->
+                  val safeUrl = Formatters.resolveMediaUrl(url) ?: url
+                  runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))) }
+                },
+                onContactClick = { contactUserId ->
+                  if (!state.isPreview) {
+                    mainViewModel.startPrivateChat(peerUserId = contactUserId, onOpened = onOpenChat)
+                  }
+                },
+                onSenderClick = { senderId ->
+                  if (!state.isPreview && senderId > 0L) {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                    mainViewModel.startPrivateChat(peerUserId = senderId, onOpened = onOpenChat)
+                  }
+                },
+                onSeenByClick = {
+                  if (!state.isPreview && chat?.type == "group" && msg.id > 0L) {
+                    viewModel.loadReaders(msg.id)
+                    showSeenBySheet = true
+                  }
+                },
+                onVotePoll = { idxs -> if (!state.isPreview) viewModel.votePoll(msg.id, idxs) },
+                onViewPollVoters = {
+                  if (!state.isPreview) {
+                    viewModel.loadPollVoters(msg.id)
+                    showPollVotersDialog = true
+                  }
+                },
+                onClosePoll = { if (!state.isPreview) viewModel.closePoll(msg.id) },
+              )
+            }
+          }
+          if (state.isLoadingOlder) {
+            item(key = "loading_older", contentType = "loading") {
+              Box(
+                modifier = Modifier.fillMaxWidth().padding(8.dp),
+                contentAlignment = Alignment.Center,
+              ) {
+                CircularProgressIndicator(color = extColors.accent, modifier = Modifier.size(22.dp))
+              }
+            }
+          } else if (state.loadOlderError != null) {
+            item(key = "retry_older", contentType = "retry") {
+              Box(
+                modifier = Modifier.fillMaxWidth().padding(8.dp),
+                contentAlignment = Alignment.Center,
+              ) {
+                AssistChip(
+                  onClick = { viewModel.loadOlderMessages() },
+                  label = { Text("تلاش مجدد برای پیام‌های قدیمی‌تر") },
+                  leadingIcon = {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                  },
+                )
+              }
+            }
+          }
+        }
+      }
+
+      // Floating Mention Jump & Scroll-to-Bottom Buttons (bottom-left in RTL)
+      Column(
+        modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        androidx.compose.animation.AnimatedVisibility(
+          visible = unreadMentionsCount > 0 && state.searchResults == null && !state.isPreview,
+          enter = fadeIn(),
+          exit = fadeOut(),
+        ) {
+          Box(modifier = Modifier.size(56.dp), contentAlignment = Alignment.BottomCenter) {
+            Surface(
+              onClick = {
+                val targetId = unreadMentionIds.firstOrNull()
+                if (targetId != null) {
+                  viewModel.jumpToMessage(targetId) { foundId ->
+                    val idx = displayedMessages.indexOfFirst { it.id == foundId }
+                    if (idx >= 0) {
+                      scope.launch {
+                        listState.animateScrollToItem(idx)
+                        highlightedMessageId = foundId
+                      }
+                    }
+                  }
+                  mainViewModel.markMentionRead(chatId, targetId)
+                }
+              },
+              shape = CircleShape,
+              color = extColors.topBarBackground,
+              border = BorderStroke(0.5.dp, extColors.divider),
+              shadowElevation = 3.dp,
+              modifier = Modifier.size(48.dp).testTag("jump_to_mention_fab"),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = Icons.Default.AlternateEmail,
+                  contentDescription = "پرش به منشن یا پاسخ بعدی",
+                  tint = extColors.accentText,
+                  modifier = Modifier.size(22.dp),
+                )
+              }
+            }
+            Surface(
+              color = extColors.accent,
+              shape = RoundedCornerShape(999.dp),
+              shadowElevation = 2.dp,
+              modifier = Modifier.align(Alignment.TopCenter),
+            ) {
+              Text(
+                text = Formatters.formatInt(unreadMentionsCount.coerceAtMost(99)),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+              )
+            }
+          }
+        }
+
+        androidx.compose.animation.AnimatedVisibility(
+          visible = (showScrollToBottom || pendingNewCount > 0) && state.searchResults == null,
+          enter = fadeIn(),
+          exit = fadeOut(),
+        ) {
+          Box(modifier = Modifier.size(56.dp), contentAlignment = Alignment.BottomCenter) {
+            Surface(
+              onClick = {
+                pendingNewCount = 0
+                scope.launch { listState.animateScrollToItem(0) }
+              },
+              shape = CircleShape,
+              color = extColors.topBarBackground,
+              border = BorderStroke(0.5.dp, extColors.divider),
+              shadowElevation = 3.dp,
+              modifier = Modifier.size(48.dp).testTag("scroll_to_bottom_button"),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  Icons.Default.KeyboardArrowDown,
+                  contentDescription = "رفتن به آخرین پیام",
+                  tint = extColors.textSecondary,
+                )
+              }
+            }
+            if (pendingNewCount > 0) {
+              Surface(
+                color = extColors.accent,
+                shape = RoundedCornerShape(999.dp),
+                shadowElevation = 2.dp,
+                modifier = Modifier.align(Alignment.TopCenter),
+              ) {
+                Text(
+                  text = Formatters.formatInt(pendingNewCount.coerceAtMost(999)),
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.Bold,
+                  color = Color.White,
+                  maxLines = 1,
+                  modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+    }
+  }
+
+  if (showPreviewInfoSheet && state.isPreview && chat != null) {
+    val previewSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+      onDismissRequest = { showPreviewInfoSheet = false },
+      sheetState = previewSheetState,
+      containerColor = extColors.topBarBackground,
+    ) {
+      Column(
+        modifier =
+          Modifier.fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .padding(horizontal = 24.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        CardinalAvatar(
+          title = title,
+          avatarUrl = chat.avatarUrl?.ifBlank { null },
+          avatarColor = chat.avatarColor?.ifBlank { null },
+          avatarIsHeavy = chat.avatarIsHeavy,
+          ringStyle =
+            resolveAvatarRingStyle(
+              isVerifiedBlue = isVerifiedBlue,
+              isPremiumYellow = isPremiumYellow,
+            ),
+          size = 84.dp,
+        )
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Text(
+            text = title,
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold,
+            color = extColors.textPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+          )
+          VerifiedBadgesRow(
+            isVerifiedBlue = isVerifiedBlue,
+            isPremiumYellow = isPremiumYellow,
+            badgeSize = 18.dp,
+          )
+        }
+        val publicUsername = chat.channelUsername?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }
+        if (publicUsername != null) {
+          Text(
+            text = Formatters.ltrIsolate("@$publicUsername"),
+            style = MaterialTheme.typography.bodyMedium,
+            color = extColors.accentText,
+          )
+        }
+        Text(
+          text =
+            if (chat.type == "channel") "${Formatters.formatInt(chat.memberCount)} مشترک"
+            else "${Formatters.formatInt(chat.memberCount)} عضو",
+          style = MaterialTheme.typography.bodySmall,
+          color = extColors.textSecondary,
+        )
+        val desc = chat.description?.trim()
+        if (!desc.isNullOrBlank()) {
+          Surface(
+            color = extColors.groupedBackground,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(0.5.dp, extColors.divider),
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+          ) {
+            Text(
+              text = desc,
+              style = MaterialTheme.typography.bodyMedium,
+              color = extColors.textPrimary,
+              modifier = Modifier.padding(14.dp),
+            )
+          }
+        }
+        Spacer(Modifier.height(6.dp))
+        Button(
+          onClick = {
+            showPreviewInfoSheet = false
+            viewModel.joinFromPreview {
+              mainViewModel.refreshChatsSilently()
+            }
+          },
+          enabled = !state.isJoiningPreview,
+          shape = RoundedCornerShape(14.dp),
+          colors =
+            ButtonDefaults.buttonColors(
+              containerColor = extColors.accent,
+              contentColor = Color.White,
+            ),
+          modifier = Modifier.fillMaxWidth().height(52.dp).testTag("preview_sheet_join_button"),
+        ) {
+          Text(
+            text = if (chat.type == "channel") "عضویت در کانال" else "عضویت در گروه",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+          )
+        }
+        Spacer(Modifier.height(8.dp))
+      }
+    }
+  }
+
+  if (showAttachSheet) {
+    val attachSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+      onDismissRequest = { showAttachSheet = false },
+      sheetState = attachSheetState,
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState())
+          .navigationBarsPadding()
+          .padding(bottom = 16.dp),
+      ) {
+        Text(
+          text = "ارسال پیوست و پیام ویژه",
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.Bold,
+          modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+        )
+        ListItem(
+          headlineContent = { Text("ارسال لینک تصویر / ویدیو / فایل") },
+          supportingContent = { Text("سیاست لینک‌محور کاردینال (بدون آپلود مستقیم)") },
+          leadingContent = { SettingsIconBadge(Icons.Default.Link, CardinalSky) },
+          modifier =
+            Modifier.clickable {
+              showAttachSheet = false
+              showLinkMediaDialog = true
+            },
+        )
+        if (chat?.type == "group" || chat?.type == "channel") {
+          ListItem(
+            headlineContent = { Text("ساخت نظرسنجی / آزمون") },
+            supportingContent = { Text("ایجاد نظرسنجی ناشناس، چندگزینه‌ای یا Quiz") },
+            leadingContent = { SettingsIconBadge(Icons.Outlined.Poll, PremiumYellow) },
+            modifier =
+              Modifier.clickable {
+                showAttachSheet = false
+                showCreatePollDialog = true
+              }
+              .testTag("attach_create_poll"),
+          )
+        }
+        ListItem(
+          headlineContent = { Text("ارسال زمان‌بندی‌شده ⏰") },
+          supportingContent = {
+            Text(
+              if (draftFieldValue.text.isNotBlank()) "انتخاب زمان ارسال برای متن فعلی"
+              else "ابتدا متن پیام را بنویسید، سپس زمان را تعیین کنید"
+            )
+          },
+          leadingContent = { SettingsIconBadge(Icons.Outlined.Schedule, Color(0xFF8B5CF6)) },
+          modifier =
+            Modifier.clickable(enabled = draftFieldValue.text.isNotBlank()) {
+              showAttachSheet = false
+              showSchedulePicker = true
+            }
+            .testTag("attach_schedule_send"),
+        )
+        ListItem(
+          headlineContent = { Text("ارسال بی‌صدا 🔕") },
+          supportingContent = { Text("ارسال پیام بدون ایجاد نوتیفیکیشن صوتی") },
+          leadingContent = { SettingsIconBadge(Icons.Outlined.NotificationsOff, Color(0xFF64748B)) },
+          trailingContent = {
+            Switch(
+              checked = state.isSilentSend,
+              onCheckedChange = { viewModel.toggleSilentSend() },
+              modifier = Modifier.testTag("attach_silent_switch"),
+            )
+          },
+          modifier =
+            Modifier.clickable { viewModel.toggleSilentSend() }
+              .testTag("attach_silent_toggle"),
+        )
+        ListItem(
+          headlineContent = { Text("قالب‌بندی متن (Bold / Italic / Code)") },
+          supportingContent = { Text("نمایش نوار ابزار قالب‌بندی و اسپویلر بالای کادر پیام") },
+          leadingContent = { SettingsIconBadge(Icons.Default.TextFormat, Color(0xFF0EA5E9)) },
+          trailingContent = {
+            Switch(
+              checked = showFormattingBar,
+              onCheckedChange = {
+                showFormattingBar = it
+                showAttachSheet = false
+              },
+            )
+          },
+          modifier =
+            Modifier.clickable {
+              showFormattingBar = !showFormattingBar
+              showAttachSheet = false
+            }
+            .testTag("attach_formatting_toggle"),
+        )
+        ListItem(
+          headlineContent = { Text("ارسال پیام اسپویلر (متن مخفی)") },
+          supportingContent = { Text("متن شما در پوشش تار مخفی می‌شود و با لمس نمایش می‌یابد") },
+          leadingContent = { SettingsIconBadge(Icons.Default.VisibilityOff, CardinalCrimson) },
+          modifier =
+            Modifier.clickable {
+              showAttachSheet = false
+              showSpoilerDialog = true
+            },
+        )
+        ListItem(
+          headlineContent = { Text("اشتراک‌گذاری مخاطب") },
+          supportingContent = { Text("ارسال کارت مخاطب از دفترچه شما") },
+          leadingContent = { SettingsIconBadge(Icons.Default.ContactPhone, OnlineEmerald) },
+          modifier =
+            Modifier.clickable {
+              showAttachSheet = false
+              viewModel.loadContactsForShare()
+              showContactPickerDialog = true
+            },
+        )
+      }
+    }
+  }
+
+  if (showSpoilerDialog) {
+    SendSpoilerMessageDialog(
+      onDismiss = { showSpoilerDialog = false },
+      onSend = { bodyText ->
+        showSpoilerDialog = false
+        viewModel.sendQuickMessage(bodyText)
+      },
+    )
+  }
+
+  if (showLinkMediaDialog) {
+    SendLinkMediaDialog(
+      onDismiss = { showLinkMediaDialog = false },
+      onSend = { url, type, caption ->
+        showLinkMediaDialog = false
+        viewModel.sendMediaLink(url, type, caption)
+      },
+    )
+  }
+
+  if (showContactPickerDialog) {
+    CardinalAlertDialog(
+      onDismissRequest = { showContactPickerDialog = false },
+      title = { Text("انتخاب مخاطب برای اشتراک‌گذاری") },
+      text = {
+        if (state.contacts.isEmpty()) {
+          Text("مخاطبی در دفترچه شما ثبت نشده است.")
+        } else {
+          LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
+            items(state.contacts, key = { it.id }) { contact ->
+              ListItem(
+                headlineContent = { Text(contact.customName ?: contact.fullName) },
+                supportingContent = {
+                  val baseMeta = listOfNotNull(contact.phone, contact.username?.let { "@$it" }).joinToString(" • ")
+                  Text(
+                    text =
+                      if (contact.canShareContact) baseMeta
+                      else "${baseMeta.ifBlank { "شماره پنهان" }} • محدودیت حریم خصوصی",
+                    color =
+                      if (contact.canShareContact) MaterialTheme.colorScheme.onSurfaceVariant
+                      else MaterialTheme.colorScheme.error,
+                  )
+                },
+                trailingContent =
+                  if (!contact.canShareContact) {
+                    {
+                      Icon(
+                        Icons.Default.Lock,
+                        contentDescription = "محدودیت اشتراک شماره",
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(18.dp),
+                      )
+                    }
+                  } else null,
+                modifier =
+                  Modifier.clickable {
+                    showContactPickerDialog = false
+                    viewModel.sendContactMessage(contact.id)
+                  },
+              )
+            }
+          }
+        }
+      },
+      confirmButton = {
+        TextButton(onClick = { showContactPickerDialog = false }) { Text("بستن") }
+      },
+    )
+  }
+
+  val menuMsg = selectedMessageForMenu
+  if (menuMsg != null && !menuMsg.isDeleted && menuMsg.messageType != "system") {
+    val canEdit =
+      menuMsg.messageType != "contact" &&
+        menuMsg.messageType != "deleted" &&
+        if (chat?.type == "channel") {
+          menuMsg.isMine ||
+            (chat.myPermissions?.get("can_edit_messages") == true) ||
+            chat.myRole == "owner"
+        } else {
+          // v3.0.1 strict rule: in PV, saved messages, and groups only the original sender can edit.
+          menuMsg.isMine
+        }
+    val canDelete =
+      menuMsg.isMine ||
+        (chat?.myPermissions?.get("can_delete_messages") == true) ||
+        chat?.myRole == "owner"
+    val canPin =
+      chat?.type == "private" ||
+        chat?.type == "saved" ||
+        chat?.myRole == "owner" ||
+        (chat?.myPermissions?.get("can_pin_messages") == true)
+    val isPinnedMsg = chat?.pinnedMessage?.id == menuMsg.id
+    val reactionsAllowed = chat?.reactionsMode != "none"
+    val allowedEmojis =
+      if (chat?.reactionsMode == "some" && !chat.allowedReactions.isNullOrEmpty()) {
+        chat.allowedReactions
+      } else {
+        CardinalConstants.AVAILABLE_REACTIONS
+      }
+    val msgReactions = mainState.activeChatReactions[menuMsg.id] ?: menuMsg.reactions.orEmpty()
+    val myReactedSet = msgReactions.filter { it.reactedByMe }.map { it.emoji }.toSet()
+    val copyPayload =
+      menuMsg.body?.takeIf { it.isNotBlank() } ?: menuMsg.media?.url?.takeIf { it.isNotBlank() }
+    val canCopy = chat?.protectContent != true && !copyPayload.isNullOrBlank()
+    val canForward = chat?.protectContent != true
+
+    val revealAnim = remember(menuMsg.id) { Animatable(0f) }
+    LaunchedEffect(menuMsg.id) {
+      revealAnim.animateTo(1f, tween(durationMillis = 155, easing = FastOutSlowInEasing))
+    }
+    val revealProgress = revealAnim.value
+
+    Dialog(
+      onDismissRequest = { selectedMessageForMenu = null },
+      properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+      Box(
+        modifier =
+          Modifier.fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.45f * revealProgress))
+            .clickable(
+              interactionSource = remember { MutableInteractionSource() },
+              indication = null,
+            ) {
+              selectedMessageForMenu = null
+            }
+            .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.ime))
+            .padding(horizontal = 20.dp, vertical = 16.dp),
+        contentAlignment = Alignment.Center,
+      ) {
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          modifier =
+            Modifier.widthIn(max = 336.dp)
+              .fillMaxWidth()
+              .verticalScroll(rememberScrollState())
+              .graphicsLayer {
+                val scale = 0.94f + 0.06f * revealProgress
+                scaleX = scale
+                scaleY = scale
+                alpha = revealProgress
+              }
+              .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+              ) {},
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          if (reactionsAllowed && allowedEmojis.isNotEmpty()) {
+            Surface(
+              shape = RoundedCornerShape(999.dp),
+              color = extColors.topBarBackground,
+              border = BorderStroke(0.5.dp, extColors.divider),
+              shadowElevation = 8.dp,
+              modifier = Modifier.testTag("message_menu_reactions"),
+            ) {
+              Row(
+                modifier =
+                  Modifier.horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                allowedEmojis.forEach { emoji ->
+                  val isMineReaction = emoji in myReactedSet
+                  Surface(
+                    shape = CircleShape,
+                    color = if (isMineReaction) extColors.accentSoft else Color.Transparent,
+                    modifier =
+                      Modifier.size(48.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                          selectedMessageForMenu = null
+                          viewModel.toggleReaction(menuMsg.id, emoji)
+                        },
+                  ) {
+                    Box(contentAlignment = Alignment.Center) {
+                      Text(text = emoji, fontSize = 21.sp)
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = extColors.topBarBackground,
+            border = BorderStroke(0.5.dp, extColors.divider),
+            shadowElevation = 6.dp,
+            modifier = Modifier.widthIn(min = 210.dp, max = 300.dp),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(9.dp),
+            ) {
+              Box(
+                modifier =
+                  Modifier.width(2.5.dp)
+                    .height(34.dp)
+                    .background(extColors.accent, RoundedCornerShape(2.dp))
+              )
+              Column(modifier = Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                  text = menuMsg.sender?.fullName ?: if (menuMsg.isMine) "شما" else title,
+                  style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp),
+                  fontWeight = FontWeight.SemiBold,
+                  color = extColors.accentText,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text =
+                    menuMsg.body?.takeIf { it.isNotBlank() }
+                      ?: when (menuMsg.messageType) {
+                        "image_link" -> "لینک تصویر"
+                        "video_link" -> "لینک ویدیو"
+                        "file_link" -> "فایل پیوست"
+                        "contact" -> "کارت مخاطب: ${menuMsg.contact?.fullName ?: ""}"
+                        else -> "پیام"
+                      },
+                  style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                  color = extColors.textPrimary,
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
+          }
+
+          Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = extColors.topBarBackground,
+            border = BorderStroke(0.5.dp, extColors.divider),
+            shadowElevation = 10.dp,
+            modifier = Modifier.width(218.dp).testTag("message_context_menu"),
+          ) {
+            Column {
+              var hasPrev = false
+              if (canSendMessage && !isSupportBot) {
+                hasPrev = true
+                MessageMenuActionRow(
+                  icon = Icons.AutoMirrored.Filled.Reply,
+                  title = "پاسخ",
+                  tint = extColors.textPrimary,
+                  onClick = {
+                    selectedMessageForMenu = null
+                    viewModel.setReplyTo(menuMsg)
+                  },
+                )
+              }
+              if (canCopy && copyPayload != null) {
+                if (hasPrev) HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+                hasPrev = true
+                MessageMenuActionRow(
+                  icon = Icons.Default.ContentCopy,
+                  title = if (menuMsg.body.isNullOrBlank()) "کپی لینک" else "کپی",
+                  tint = extColors.textPrimary,
+                  onClick = {
+                    clipboard.setText(AnnotatedString(copyPayload))
+                    Toast.makeText(context, "در حافظه کپی شد.", Toast.LENGTH_SHORT).show()
+                    selectedMessageForMenu = null
+                  },
+                )
+              }
+              if (menuMsg.id > 0L) {
+                if (hasPrev) HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+                hasPrev = true
+                MessageMenuActionRow(
+                  icon = if (menuMsg.isStarred) Icons.Filled.Star else Icons.Outlined.StarOutline,
+                  title = if (menuMsg.isStarred) "حذف از نشان‌شده‌ها" else "نشان‌گذاری (VIP)",
+                  tint = if (menuMsg.isStarred) PremiumYellow else extColors.textPrimary,
+                  onClick = {
+                    selectedMessageForMenu = null
+                    viewModel.toggleStarMessage(menuMsg, meHasVip)
+                  },
+                )
+              }
+              if (chat?.type == "group" && menuMsg.isMine && menuMsg.id > 0L) {
+                if (hasPrev) HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+                hasPrev = true
+                MessageMenuActionRow(
+                  icon = Icons.Outlined.DoneAll,
+                  title = "دیده‌شده توسط...",
+                  tint = extColors.textPrimary,
+                  onClick = {
+                    selectedMessageForMenu = null
+                    viewModel.loadReaders(menuMsg.id)
+                    showSeenBySheet = true
+                  },
+                )
+              }
+              if (canForward) {
+                if (hasPrev) HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+                hasPrev = true
+                MessageMenuActionRow(
+                  icon = Icons.Default.Forward,
+                  title = "فوروارد",
+                  tint = extColors.textPrimary,
+                  onClick = {
+                    selectedMessageForMenu = null
+                    forwardMessageIds = listOf(menuMsg.id)
+                  },
+                )
+              }
+              if (canEdit) {
+                if (hasPrev) HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+                hasPrev = true
+                MessageMenuActionRow(
+                  icon = Icons.Default.Edit,
+                  title = "ویرایش",
+                  tint = extColors.textPrimary,
+                  onClick = {
+                    selectedMessageForMenu = null
+                    viewModel.startEditing(menuMsg)
+                  },
+                )
+              }
+              if (canPin) {
+                if (hasPrev) HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+                hasPrev = true
+                MessageMenuActionRow(
+                  icon = Icons.Default.PushPin,
+                  title = if (isPinnedMsg) "برداشتن سنجاق" else "سنجاق",
+                  tint = extColors.textPrimary,
+                  onClick = {
+                    selectedMessageForMenu = null
+                    if (isPinnedMsg) {
+                      viewModel.unpinMessage(unpinForBoth = false)
+                    } else if (chat?.type == "private") {
+                      pinDialogTarget = menuMsg
+                    } else {
+                      viewModel.pinMessage(menuMsg.id, pinForBoth = false)
+                    }
+                  },
+                )
+              }
+              if (isSelectableMessage(menuMsg)) {
+                if (hasPrev) HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+                hasPrev = true
+                MessageMenuActionRow(
+                  icon = Icons.Default.CheckCircleOutline,
+                  title = "انتخاب",
+                  tint = extColors.textPrimary,
+                  onClick = {
+                    selectedMessageForMenu = null
+                    enterSelectionMode(menuMsg)
+                  },
+                )
+              }
+              if (hasPrev) HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+              MessageMenuActionRow(
+                icon = Icons.Default.Flag,
+                title = "گزارش",
+                tint = extColors.textPrimary,
+                onClick = {
+                  selectedMessageForMenu = null
+                  reportTarget = "message" to menuMsg.id
+                },
+              )
+              if (canDelete) {
+                HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+                MessageMenuActionRow(
+                  icon = Icons.Default.DeleteOutline,
+                  title = "حذف",
+                  tint = BannedRed,
+                  isDestructive = true,
+                  onClick = {
+                    selectedMessageForMenu = null
+                    viewModel.deleteMessage(menuMsg.id)
+                  },
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  val pinMsg = pinDialogTarget
+  if (pinMsg != null) {
+    var pinForBoth by remember(pinMsg.id) { mutableStateOf(false) }
+    val peerName = chat?.peer?.fullName?.ifBlank { "طرف مقابل" } ?: "طرف مقابل"
+    CardinalAlertDialog(
+      onDismissRequest = { pinDialogTarget = null },
+      title = { Text("سنجاق کردن پیام") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Text(
+            text = "آیا می‌خواهید این پیام در بالای گفت‌وگو سنجاق شود؟",
+            style = MaterialTheme.typography.bodyMedium,
+          )
+          Row(
+            modifier =
+              Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { pinForBoth = !pinForBoth }
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Checkbox(
+              checked = pinForBoth,
+              onCheckedChange = { pinForBoth = it },
+              modifier = Modifier.testTag("pin_for_both_checkbox"),
+            )
+            Text(
+              text = "برای ${Formatters.bidiIsolate(peerName)} نیز سنجاق شود",
+              style = MaterialTheme.typography.bodyMedium,
+            )
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            val targetId = pinMsg.id
+            val forBoth = pinForBoth
+            pinDialogTarget = null
+            viewModel.pinMessage(targetId, pinForBoth = forBoth)
+          },
+          modifier = Modifier.testTag("pin_confirm_button"),
+        ) {
+          Text("سنجاق")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { pinDialogTarget = null }) { Text("انصراف") }
+      },
+    )
+  }
+
+  if (showBulkDeleteConfirm) {
+    val deleteCount = deletableSelectedIds.size
+    val skippedEstimate = (selectedMessageIds.size - deleteCount).coerceAtLeast(0)
+    CardinalAlertDialog(
+      onDismissRequest = { showBulkDeleteConfirm = false },
+      title = { Text("حذف پیام‌ها") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Text(
+            "آیا از حذف همیشگی ${Formatters.formatInt(deleteCount)} پیام انتخاب‌شده مطمئن هستید؟"
+          )
+          if (skippedEstimate > 0) {
+            Text(
+              text =
+                "${Formatters.formatInt(skippedEstimate)} پیام دیگر به دلیل نداشتن مجوز حذف نخواهند شد.",
+              style = MaterialTheme.typography.bodySmall,
+              color = extColors.textSecondary,
+            )
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            showBulkDeleteConfirm = false
+            val idsToDelete = deletableSelectedIds
+            viewModel.bulkDeleteMessages(idsToDelete) { _, skippedCount ->
+              exitSelectionMode()
+              mainViewModel.refreshChatsSilently()
+              if (skippedCount > 0) {
+                Toast.makeText(
+                  context,
+                  "برخی از پیام‌های انتخاب‌شده قابل حذف نبودند.",
+                  Toast.LENGTH_SHORT,
+                ).show()
+              }
+            }
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+          modifier = Modifier.testTag("bulk_delete_confirm_button"),
+        ) {
+          Text("حذف")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showBulkDeleteConfirm = false }) { Text("انصراف") }
+      },
+    )
+  }
+
+  val fwdIds = forwardMessageIds
+  if (!fwdIds.isNullOrEmpty()) {
+    CardinalAlertDialog(
+      onDismissRequest = { forwardMessageIds = null },
+      title = {
+        Text(
+          if (fwdIds.size == 1) "هدایت پیام به..."
+          else "هدایت ${Formatters.formatInt(fwdIds.size)} پیام به..."
+        )
+      },
+      text = {
+        val forwardableChats = remember(mainState.chats) {
+          mainState.chats.filter { !it.isSupportBotChat() }
+        }
+        LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
+          items(forwardableChats, key = { it.id }) { targetChat ->
+            ListItem(
+              headlineContent = { Text(Formatters.chatDisplayTitle(targetChat)) },
+              modifier =
+                Modifier.clickable {
+                  forwardMessageIds = null
+                  if (isSelectionMode) exitSelectionMode()
+                  viewModel.forwardMessages(fwdIds, targetChat.id)
+                },
+            )
+          }
+        }
+      },
+      confirmButton = {
+        TextButton(onClick = { forwardMessageIds = null }) { Text("لغو") }
+      },
+    )
+  }
+
+  if (showClearHistoryDialog) {
+    var forBoth by remember { mutableStateOf(false) }
+    CardinalAlertDialog(
+      onDismissRequest = { showClearHistoryDialog = false },
+      title = { Text("پاک کردن تاریخچه پیام‌ها") },
+      text = {
+        Column {
+          Text("آیا از پاک کردن تاریخچه این گفت‌وگو مطمئن هستید؟")
+          if (chat?.type == "private") {
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              Checkbox(checked = forBoth, onCheckedChange = { forBoth = it })
+              Text("پاکسازی دوطرفه (برای طرف مقابل نیز پاک شود)")
+            }
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            showClearHistoryDialog = false
+            viewModel.clearHistory(forBoth)
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+        ) {
+          Text("پاک کردن")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showClearHistoryDialog = false }) { Text("انصراف") }
+      },
+    )
+  }
+
+  val rTarget = reportTarget
+  if (rTarget != null) {
+    var reason by remember { mutableStateOf("") }
+    var details by remember { mutableStateOf("") }
+    CardinalAlertDialog(
+      onDismissRequest = { reportTarget = null },
+      title = { Text("گزارش تخلف") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          CardinalTextField(
+            value = reason,
+            onValueChange = { reason = it },
+            label = { Text("علت گزارش") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          CardinalTextField(
+            value = details,
+            onValueChange = { details = it },
+            label = { Text("توضیحات تکمیلی (اختیاری)") },
+            singleLine = false,
+            maxLines = 3,
+            modifier = Modifier.fillMaxWidth(),
+          )
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            if (reason.isNotBlank()) {
+              reportTarget = null
+              viewModel.submitReport(rTarget.first, rTarget.second, reason, details)
+            }
+          }
+        ) {
+          Text("ارسال گزارش")
+        }
+      },
+      dismissButton = { TextButton(onClick = { reportTarget = null }) { Text("لغو") } },
+    )
+  }
+
+  if (showThemeSheet) {
+    ChatThemePickerSheet(
+      currentTheme = activeThemeKey,
+      onSelectTheme = { key ->
+        viewModel.setChatTheme(key)
+        showThemeSheet = false
+      },
+      onDismiss = { showThemeSheet = false },
+    )
+  }
+
+  if (showAutoDeleteDialog) {
+    AutoDeleteDialog(
+      currentSeconds = effectiveAutoDelete,
+      onSelectSeconds = { secs -> viewModel.setAutoDelete(secs) },
+      onDismiss = { showAutoDeleteDialog = false },
+    )
+  }
+
+  if (showScheduledSheet) {
+    ScheduledMessagesSheet(
+      items = state.scheduledMessages,
+      isLoading = state.isLoadingScheduled,
+      onSendNow = { id -> viewModel.sendScheduledNow(id) },
+      onDelete = { id -> viewModel.deleteScheduledMessage(id) },
+      onDismiss = { showScheduledSheet = false },
+    )
+  }
+
+  if (showSchedulePicker) {
+    ScheduleTimePickerDialog(
+      onConfirmIso = { iso ->
+        draftFieldValue = TextFieldValue("")
+        viewModel.sendTextOrEdit(scheduledAtIso = iso)
+      },
+      onDismiss = { showSchedulePicker = false },
+    )
+  }
+
+  if (showCreatePollDialog) {
+    CreatePollDialog(
+      onCreate = { req -> viewModel.createPoll(req) },
+      onDismiss = { showCreatePollDialog = false },
+    )
+  }
+
+  if (showSeenBySheet) {
+    SeenBySheet(
+      readers = state.readers,
+      isLoading = state.isLoadingReaders,
+      onReaderClick = { uid ->
+        showSeenBySheet = false
+        mainViewModel.startPrivateChat(peerUserId = uid, onOpened = onOpenChat)
+      },
+      onDismiss = { showSeenBySheet = false },
+    )
+  }
+
+  val failedMsg = failedMessageActionTarget
+  if (failedMsg != null) {
+    CardinalAlertDialog(
+      onDismissRequest = { failedMessageActionTarget = null },
+      title = { Text("پیام ارسال نشد") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            text = failedMsg.body?.take(180)?.ifBlank { "پیام" } ?: "پیام",
+            style = MaterialTheme.typography.bodyMedium,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+          )
+          Text(
+            text = "ارتباط با سرور برقرار نشد یا ارسال با خطا مواجه شد.",
+            style = MaterialTheme.typography.bodySmall,
+            color = extColors.textSecondary,
+          )
+          OutlinedButton(
+            onClick = {
+              failedMessageActionTarget = null
+              viewModel.deleteFailedMessage(failedMsg.id)
+            },
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, BannedRed.copy(alpha = 0.65f)),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = BannedRed),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("failed_msg_delete_btn"),
+          ) {
+            Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("حذف پیام ناموفق")
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            failedMessageActionTarget = null
+            viewModel.retryFailedMessage(failedMsg.id)
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = extColors.accent),
+          modifier = Modifier.testTag("failed_msg_retry_btn"),
+        ) {
+          Text("تلاش مجدد برای ارسال", color = Color.White)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { failedMessageActionTarget = null }) { Text("بستن") }
+      },
+    )
+  }
+
+  if (showPollVotersDialog) {
+    CardinalAlertDialog(
+      onDismissRequest = { showPollVotersDialog = false },
+      title = { Text("رأی‌دهندگان نظرسنجی") },
+      text = {
+        val pv = state.pollVoters
+        if (state.isLoadingPollVoters) {
+          Box(modifier = Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(modifier = Modifier.size(28.dp))
+          }
+        } else if (pv == null || pv.options.all { it.voters.isEmpty() }) {
+          Text("هنوز رأی عمومی ثبت نشده است.")
+        } else {
+          LazyColumn(
+            modifier = Modifier.heightIn(max = 360.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            items(pv.options, key = { it.index }) { opt ->
+              Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                  text = "${opt.text} (${Formatters.formatInt(opt.voters.size)})",
+                  style = MaterialTheme.typography.titleSmall,
+                  color = extColors.accentText,
+                )
+                opt.voters.forEach { voter ->
+                  Row(
+                    modifier = Modifier.fillMaxWidth()
+                      .clip(RoundedCornerShape(8.dp))
+                      .clickable {
+                        showPollVotersDialog = false
+                        mainViewModel.startPrivateChat(peerUserId = voter.id, onOpened = onOpenChat)
+                      }
+                      .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    CardinalAvatar(
+                      title = voter.fullName,
+                      avatarUrl = voter.avatarUrl,
+                      avatarColor = voter.avatarColor,
+                      size = 30.dp,
+                      ringStyle = resolveAvatarRingStyle(
+                        isVerifiedBlue = voter.isVerifiedBlue,
+                        isPremiumYellow = voter.isPremiumYellow,
+                      ),
+                    )
+                    Text(voter.fullName, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f, fill = false))
+                    VerifiedBadgesRow(voter.isVerifiedBlue, voter.isPremiumYellow, badgeSize = 13.dp)
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      confirmButton = {
+        TextButton(onClick = { showPollVotersDialog = false }) { Text("بستن") }
+      },
+    )
+  }
+}
+
+private val GOLD_BADGE_BORDER_BRUSH =
+  Brush.linearGradient(listOf(PremiumGoldStart, PremiumGoldEnd))
+private val DUAL_BADGE_BORDER_BRUSH =
+  Brush.linearGradient(listOf(Color(0xFF2AABEE), Color(0xFFF59E0B)))
+private val BLUE_BADGE_BORDER_SOLID = VerifiedBlue
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun MessageBubbleItem(
+  message: MessageDto,
+  reactions: List<ReactionDto>,
+  chatType: String,
+  themeKey: String = "default",
+  messageFontSizeSp: Float = 15f,
+  signMessages: Boolean,
+  allowGlassMessages: Boolean,
+  canReply: Boolean,
+  canClosePoll: Boolean = false,
+  isFirstInGroup: Boolean = true,
+  isLastInGroup: Boolean = true,
+  maxBubbleWidth: androidx.compose.ui.unit.Dp = 300.dp,
+  liveSenderBadge: BadgeStatusDto? = null,
+  currentUser: UserDto? = null,
+  currentUserIsVerifiedBlue: Boolean = false,
+  currentUserIsPremiumYellow: Boolean = false,
+  peerMaxReadId: Long?,
+  peerMaxDeliveredId: Long?,
+  isSelectionMode: Boolean = false,
+  isSelected: Boolean = false,
+  isHighlighted: Boolean = false,
+  highlightUsername: String? = null,
+  onMenuClick: () -> Unit,
+  onEnterSelection: () -> Unit,
+  onToggleSelect: () -> Unit,
+  onSwipeReply: () -> Unit,
+  onReplyQuoteClick: (Long) -> Unit,
+  onReactionToggle: (String) -> Unit,
+  onUsernameClick: (String) -> Unit,
+  onHashtagClick: (String) -> Unit = {},
+  onInviteCodeClick: (String) -> Unit,
+  onUrlClick: (String) -> Unit,
+  onContactClick: (Long) -> Unit,
+  onSenderClick: (Long) -> Unit = {},
+  onSeenByClick: () -> Unit = {},
+  onVotePoll: (List<Int>) -> Unit = {},
+  onViewPollVoters: () -> Unit = {},
+  onClosePoll: () -> Unit = {},
+) {
+  val extColors = LocalCardinalColors.current
+
+  if (message.messageType == "system") {
+    Box(
+      modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp),
+      contentAlignment = Alignment.Center,
+    ) {
+      Surface(
+        color =
+          if (extColors.isDark) Color(0xFF1F2633).copy(alpha = 0.72f)
+          else Color(0xFF3A5F7D).copy(alpha = 0.42f),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
+        shape = RoundedCornerShape(999.dp),
+      ) {
+        Text(
+          text = message.body.orEmpty(),
+          style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
+          color = Color.White,
+          modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp),
+        )
+      }
+    }
+    return
+  }
+
+  val isMine = message.isMine && chatType != "channel"
+  val isSelectable =
+    message.id > 0L && !message.isDeleted && message.messageType != "deleted"
+  val allowSwipeReply =
+    canReply && !isSelectionMode && !message.isDeleted && message.messageType != "deleted"
+  val rowHighlightBg by
+    animateColorAsState(
+      targetValue =
+        when {
+          isSelected -> extColors.accent.copy(alpha = 0.14f)
+          isHighlighted -> extColors.accent.copy(alpha = 0.22f)
+          else -> Color.Transparent
+        },
+      animationSpec = tween(220),
+      label = "msgRowHighlight",
+    )
+  val density = LocalDensity.current
+  val haptic = LocalHapticFeedback.current
+  val triggerPx = remember(density) { with(density) { 54.dp.toPx() } }
+  val maxDragPx = remember(density) { with(density) { 82.dp.toPx() } }
+  var isDraggingReply by remember { mutableStateOf(false) }
+  var targetOffsetPx by remember { mutableFloatStateOf(0f) }
+  val animatedOffsetPx by
+    animateFloatAsState(
+      targetValue = targetOffsetPx,
+      animationSpec =
+        if (isDraggingReply) snap()
+        else
+          spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium,
+          ),
+      label = "swipeReplyOffset",
+    )
+  val replyProgress = (-animatedOffsetPx / triggerPx).coerceIn(0f, 1f)
+
+  // In RTL: Start is RIGHT (outgoing), End is LEFT (incoming).
+  // Corners 16dp with 4dp tail on the last consecutive message from same sender.
+  val bubbleShape =
+    remember(isMine, isLastInGroup) {
+      if (isMine) {
+        RoundedCornerShape(
+          topStart = 16.dp,
+          topEnd = 16.dp,
+          bottomEnd = 16.dp,
+          bottomStart = if (isLastInGroup) 4.dp else 16.dp,
+        )
+      } else {
+        RoundedCornerShape(
+          topStart = 16.dp,
+          topEnd = 16.dp,
+          bottomEnd = if (isLastInGroup) 4.dp else 16.dp,
+          bottomStart = 16.dp,
+        )
+      }
+    }
+  val innerBubbleShape =
+    remember(isMine, isLastInGroup) {
+      if (isMine) {
+        RoundedCornerShape(
+          topStart = 14.5.dp,
+          topEnd = 14.5.dp,
+          bottomEnd = 14.5.dp,
+          bottomStart = if (isLastInGroup) 3.dp else 14.5.dp,
+        )
+      } else {
+        RoundedCornerShape(
+          topStart = 14.5.dp,
+          topEnd = 14.5.dp,
+          bottomEnd = if (isLastInGroup) 3.dp else 14.5.dp,
+          bottomStart = 14.5.dp,
+        )
+      }
+    }
+  val outgoingBrush =
+    remember(themeKey, extColors.isDark) {
+      CardinalChatThemes.outgoingBrush(themeKey, extColors.isDark)
+    }
+  val senderIsVerifiedBlue =
+    liveSenderBadge?.isVerifiedBlue
+      ?: if (isMine) currentUserIsVerifiedBlue else (message.sender?.isVerifiedBlue == true)
+  val senderIsPremiumYellow =
+    liveSenderBadge?.isPremiumYellow
+      ?: if (isMine) currentUserIsPremiumYellow else (message.sender?.isPremiumYellow == true)
+  val senderHasVip =
+    senderIsVerifiedBlue || senderIsPremiumYellow || (message.sender?.hasVipOrOfficialBadge() == true)
+  val senderStatusEmoji =
+    if (senderHasVip) (liveSenderBadge?.statusEmoji ?: message.sender?.statusEmoji)?.takeIf { it.isNotBlank() } else null
+  val isGroupBubbleWithDualBadge =
+    chatType == "group" && senderIsVerifiedBlue && senderIsPremiumYellow
+  val isGroupBubbleWithGoldBadge =
+    chatType == "group" && senderIsPremiumYellow && !senderIsVerifiedBlue
+  val isGroupBubbleWithBlueBadge =
+    chatType == "group" && senderIsVerifiedBlue && !senderIsPremiumYellow
+  val textColor =
+    if (isMine) CardinalChatThemes.outgoingTextColor(themeKey, extColors.isDark)
+    else extColors.incomingText
+  val metaColor =
+    if (isMine) CardinalChatThemes.outgoingMetaColor(themeKey, extColors.isDark)
+    else extColors.textDim
+  val linkColor = if (isMine) {
+    if (extColors.isDark) Color(0xFFBAE6FD) else extColors.accentText
+  } else extColors.accentText
+  val isJumboEmoji =
+    remember(message.body, message.messageType, message.replyTo, message.media, message.poll, message.forwardedFrom) {
+      message.messageType == "text" &&
+        !message.isDeleted &&
+        message.replyTo == null &&
+        message.media == null &&
+        message.poll == null &&
+        message.forwardedFrom == null &&
+        Formatters.isJumboEmoji(message.body)
+    }
+  val showGroupAvatarSlot = !isMine && chatType == "group" && message.sender != null
+  val showOutgoingGroupAvatarSlot = isMine && chatType == "group" && currentUser != null
+  val effectiveMaxWidth =
+    if (showGroupAvatarSlot || showOutgoingGroupAvatarSlot) (maxBubbleWidth - 36.dp).coerceAtLeast(180.dp)
+    else maxBubbleWidth
+
+  Box(
+    modifier =
+      Modifier.fillMaxWidth()
+        .background(rowHighlightBg)
+        .let { base ->
+          if (isSelectionMode && isSelectable) {
+            base.clickable(onClick = onToggleSelect)
+          } else {
+            base
+          }
+        }
+        .let { base ->
+        if (!allowSwipeReply) base
+        else
+          base.pointerInput(message.id, allowSwipeReply) {
+            val touchSlop = viewConfiguration.touchSlop
+            awaitEachGesture {
+              val down = awaitFirstDown(requireUnconsumed = false)
+              var dxAccum = 0f
+              var dyAccum = 0f
+              var locked = false
+              while (true) {
+                val event = awaitPointerEvent()
+                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                if (!change.pressed || change.changedToUpIgnoreConsumed()) break
+                val delta = change.positionChange()
+                dxAccum += delta.x
+                dyAccum += delta.y
+                if (abs(dyAccum) > touchSlop && abs(dyAccum) > abs(dxAccum)) {
+                  break
+                }
+                if (dxAccum > touchSlop && abs(dxAccum) > abs(dyAccum)) {
+                  break
+                }
+                if (dxAccum < -touchSlop && abs(dxAccum) > abs(dyAccum)) {
+                  locked = true
+                  change.consume()
+                  break
+                }
+              }
+              if (locked) {
+                var hapticFired = false
+                isDraggingReply = true
+                targetOffsetPx = (dxAccum + touchSlop).coerceIn(-maxDragPx, 0f)
+                try {
+                  while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed || change.changedToUpIgnoreConsumed()) {
+                      val shouldTrigger = targetOffsetPx <= -triggerPx
+                      isDraggingReply = false
+                      targetOffsetPx = 0f
+                      if (shouldTrigger) {
+                        onSwipeReply()
+                      }
+                      break
+                    }
+                    val deltaX = change.positionChange().x
+                    change.consume()
+                    val resistance = if (targetOffsetPx <= -triggerPx) 0.35f else 0.9f
+                    targetOffsetPx =
+                      (targetOffsetPx + deltaX * resistance).coerceIn(-maxDragPx, 0f)
+                    if (targetOffsetPx <= -triggerPx && !hapticFired) {
+                      hapticFired = true
+                      haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    } else if (targetOffsetPx > -triggerPx * 0.85f) {
+                      hapticFired = false
+                    }
+                  }
+                } catch (e: CancellationException) {
+                  isDraggingReply = false
+                  targetOffsetPx = 0f
+                  throw e
+                }
+              }
+            }
+          }
+      }
+  ) {
+    if (animatedOffsetPx < -2f) {
+      val badgeScale =
+        if (replyProgress >= 1f) 1.14f else 0.45f + 0.55f * replyProgress
+      val accentColor = extColors.accent
+      val surfaceColor = extColors.topBarBackground
+      Box(
+        modifier =
+          Modifier.align(AbsoluteAlignment.CenterRight)
+            .padding(horizontal = 8.dp)
+            .size(36.dp)
+            .graphicsLayer {
+              scaleX = badgeScale
+              scaleY = badgeScale
+              alpha = (replyProgress * 1.1f).coerceIn(0f, 1f)
+            },
+        contentAlignment = Alignment.Center,
+      ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+          drawCircle(
+            color =
+              if (replyProgress >= 1f) accentColor else surfaceColor.copy(alpha = 0.92f)
+          )
+          drawArc(
+            color = if (replyProgress >= 1f) Color.White else accentColor,
+            startAngle = -90f,
+            sweepAngle = 360f * replyProgress,
+            useCenter = false,
+            style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round),
+          )
+        }
+        Icon(
+          imageVector = Icons.AutoMirrored.Filled.Reply,
+          contentDescription = "پاسخ به پیام",
+          tint = if (replyProgress >= 1f) Color.White else accentColor,
+          modifier = Modifier.size(18.dp),
+        )
+      }
+    }
+
+  Row(
+    modifier = Modifier.fillMaxWidth().graphicsLayer { translationX = animatedOffsetPx },
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    if (isSelectionMode && isSelectable) {
+      Box(
+        modifier = Modifier.padding(start = 2.dp, end = 6.dp).size(24.dp),
+        contentAlignment = Alignment.Center,
+      ) {
+        Box(
+          modifier =
+            Modifier.size(22.dp)
+              .clip(CircleShape)
+              .background(if (isSelected) extColors.accent else Color.Transparent)
+              .border(
+                width = if (isSelected) 0.dp else 1.8.dp,
+                color =
+                  if (isSelected) extColors.accent
+                  else extColors.textSecondary.copy(alpha = 0.7f),
+                shape = CircleShape,
+              ),
+          contentAlignment = Alignment.Center,
+        ) {
+          if (isSelected) {
+            Icon(
+              imageVector = Icons.Default.Check,
+              contentDescription = "انتخاب‌شده",
+              tint = Color.White,
+              modifier = Modifier.size(14.dp),
+            )
+          }
+        }
+      }
+    }
+
+  Row(
+    modifier = Modifier.weight(1f),
+    horizontalArrangement = if (isMine) Arrangement.Start else Arrangement.End,
+    verticalAlignment = Alignment.Bottom,
+  ) {
+    if (showOutgoingGroupAvatarSlot && currentUser != null) {
+      if (isLastInGroup) {
+        Box(
+          modifier = Modifier.width(34.dp),
+          contentAlignment = Alignment.BottomStart,
+        ) {
+          CardinalAvatar(
+            title = currentUser.fullName.ifBlank { "من" },
+            avatarUrl = currentUser.avatarUrl,
+            avatarColor = currentUser.avatarColor,
+            avatarIsHeavy = currentUser.avatarIsHeavy,
+            isSupportBot = currentUser.isSupportBot,
+            ringStyle = resolveAvatarRingStyle(
+              isVerifiedBlue = senderIsVerifiedBlue,
+              isPremiumYellow = senderIsPremiumYellow,
+              isSupportBot = currentUser.isSupportBot,
+            ),
+            size = 30.dp,
+            modifier = Modifier.testTag("group_outgoing_avatar"),
+          )
+        }
+      } else {
+        Spacer(modifier = Modifier.width(34.dp))
+      }
+    }
+
+    Column(
+      horizontalAlignment = if (isMine) Alignment.Start else Alignment.End,
+      modifier = Modifier.widthIn(min = 96.dp, max = effectiveMaxWidth),
+    ) {
+      val bubbleElevation = if (!isMine && !extColors.isDark && !isJumboEmoji) 1.dp else 0.dp
+      Surface(
+        shape = bubbleShape,
+        color = Color.Transparent,
+        shadowElevation = bubbleElevation,
+      ) {
+        Box(
+          modifier =
+            Modifier.widthIn(min = if (isJumboEmoji) 56.dp else 96.dp, max = effectiveMaxWidth)
+              .clip(bubbleShape)
+              .let { mod ->
+                if (isJumboEmoji) return@let mod
+                val withBg =
+                  if (isMine) mod.background(outgoingBrush)
+                  else mod.background(extColors.incomingBubble)
+                when {
+                  isGroupBubbleWithDualBadge ->
+                    withBg.border(1.25.dp, DUAL_BADGE_BORDER_BRUSH, bubbleShape)
+                  isGroupBubbleWithGoldBadge ->
+                    withBg.border(1.25.dp, GOLD_BADGE_BORDER_BRUSH, bubbleShape)
+                  isGroupBubbleWithBlueBadge ->
+                    withBg.border(1.25.dp, BLUE_BADGE_BORDER_SOLID, bubbleShape)
+                  else -> withBg
+                }
+              }
+              .combinedClickable(
+                onClick = { if (isSelectionMode) onToggleSelect() else onMenuClick() },
+                onLongClick = { if (isSelectionMode) onToggleSelect() else onEnterSelection() },
+              )
+              .padding(
+                horizontal = if (isJumboEmoji) 4.dp else 11.dp,
+                vertical = if (isJumboEmoji) 2.dp else 7.dp,
+              )
+        ) {
+          Column(modifier = Modifier.width(IntrinsicSize.Max)) {
+            if (showGroupAvatarSlot && isFirstInGroup && message.sender != null && !isJumboEmoji) {
+              val senderColor =
+                remember(message.sender.id, extColors.isDark) {
+                  val palette =
+                    if (extColors.isDark) SenderNamePaletteDark else SenderNamePaletteLight
+                  val idx = abs(message.sender.id.hashCode()) % palette.size
+                  palette[idx]
+                }
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier =
+                  Modifier.padding(bottom = 2.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable { onSenderClick(message.sender.id) },
+              ) {
+                Text(
+                  text = message.sender.fullName,
+                  style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp),
+                  fontWeight = FontWeight.SemiBold,
+                  color = senderColor,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                VerifiedBadgesRow(
+                  isVerifiedBlue = senderIsVerifiedBlue,
+                  isPremiumYellow = senderIsPremiumYellow,
+                  badgeSize = 14.dp,
+                )
+                if (senderStatusEmoji != null) {
+                  Text(text = senderStatusEmoji, fontSize = 12.5.sp)
+                }
+              }
+            }
+
+            if (message.forwardedFrom != null) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+              modifier = Modifier.padding(bottom = 4.dp),
+            ) {
+              Icon(
+                Icons.Default.Forward,
+                contentDescription = null,
+                tint = linkColor,
+                modifier = Modifier.size(13.dp),
+              )
+              Text(
+                text = "هدایت‌شده از ${message.forwardedFrom.name ?: "کاربر"}",
+                style = MaterialTheme.typography.labelSmall,
+                color = linkColor,
+              )
+            }
+          }
+
+          if (message.replyTo != null) {
+            Surface(
+              color =
+                if (isMine) extColors.outgoingReplyBg
+                else extColors.incomingReplyBg,
+              shape = RoundedCornerShape(7.dp),
+              modifier =
+                Modifier.fillMaxWidth()
+                  .padding(bottom = 4.dp)
+                  .clip(RoundedCornerShape(7.dp))
+                  .clickable { onReplyQuoteClick(message.replyTo.id) },
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Box(
+                  modifier =
+                    Modifier.width(2.5.dp)
+                      .height(26.dp)
+                      .background(
+                        if (isMine) extColors.outgoingReplyBar else extColors.incomingReplyBar,
+                        RoundedCornerShape(2.dp),
+                      )
+                )
+                Spacer(modifier = Modifier.width(7.dp))
+                Column {
+                  Text(
+                    text = message.replyTo.senderName ?: "پیام",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
+                    color = if (isMine) extColors.outgoingReplyBar else extColors.accentText,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  Text(
+                    text = GlassButtonParser.formatPreview(message.replyTo.body ?: "رسانه"),
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
+                    color = textColor.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+              }
+            }
+          }
+
+          if (message.isDeleted || message.messageType == "deleted") {
+            Text(
+              text = "این پیام حذف شده است.",
+              style = MaterialTheme.typography.bodySmall,
+              color = metaColor,
+            )
+          } else {
+            if (message.messageType == "contact" && message.contact != null) {
+              val c = message.contact
+              Surface(
+                color =
+                  if (isMine) extColors.outgoingReplyBg
+                  else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+              ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                  ) {
+                    CardinalAvatar(
+                      title = c.fullName,
+                      avatarUrl = null,
+                      avatarColor = c.avatarColor,
+                      size = 42.dp,
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                      Text(
+                        text = c.fullName,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = textColor,
+                      )
+                      if (!c.phone.isNullOrBlank()) {
+                        Text(
+                          text = Formatters.formatPhone(c.phone),
+                          style = MaterialTheme.typography.bodySmall,
+                          color = metaColor,
+                        )
+                      }
+                      if (!c.username.isNullOrBlank()) {
+                        Text(
+                          text = Formatters.formatHandle(c.username),
+                          style = MaterialTheme.typography.labelMedium,
+                          color = linkColor,
+                          fontWeight = FontWeight.Medium,
+                          modifier =
+                            Modifier.minimumInteractiveComponentSize()
+                              .clip(RoundedCornerShape(6.dp))
+                              .clickable { onUsernameClick(c.username) }
+                              .padding(vertical = 2.dp),
+                        )
+                      }
+                    }
+                  }
+                  FilledTonalButton(
+                    onClick = { onContactClick(c.userId) },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                  ) {
+                    Icon(
+                      Icons.Default.ChatBubbleOutline,
+                      contentDescription = null,
+                      modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("شروع گفت‌وگو")
+                  }
+                }
+              }
+            }
+
+            if (message.media != null) {
+              LinkMediaCard(
+                media = message.media,
+                textColor = textColor,
+                metaColor = metaColor,
+                isInOutgoingBubble = isMine,
+                modifier =
+                  Modifier.padding(bottom = if (!message.body.isNullOrBlank()) 6.dp else 2.dp),
+              )
+            }
+
+            if (message.poll != null) {
+              PollBubbleCard(
+                poll = message.poll,
+                textColor = textColor,
+                metaColor = metaColor,
+                accentColor = if (isMine) Color(0xFFBAE6FD) else extColors.accent,
+                canClose = canClosePoll,
+                onVote = onVotePoll,
+                onViewVoters = onViewPollVoters,
+                onClosePoll = onClosePoll,
+                modifier = Modifier.widthIn(min = 210.dp, max = effectiveMaxWidth).padding(bottom = 4.dp),
+              )
+            } else if (!message.body.isNullOrBlank() && message.messageType != "contact") {
+              val parsedGlass =
+                remember(message.body, allowGlassMessages) {
+                  if (allowGlassMessages) GlassButtonParser.parse(message.body)
+                  else null
+                }
+              val bodyTextToRender = parsedGlass?.cleanText ?: message.body
+              if (isJumboEmoji && parsedGlass?.buttons.isNullOrEmpty()) {
+                Text(
+                  text = bodyTextToRender.trim(),
+                  fontSize = 44.sp,
+                  lineHeight = 52.sp,
+                )
+              } else if (bodyTextToRender.isNotBlank()) {
+                RichMessageText(
+                  text = bodyTextToRender,
+                  textColor = textColor,
+                  linkColor = linkColor,
+                  fontSize = messageFontSizeSp.sp,
+                  highlightUsername = highlightUsername,
+                  onUsernameClick = onUsernameClick,
+                  onHashtagClick = onHashtagClick,
+                  onInviteCodeClick = onInviteCodeClick,
+                  onUrlClick = onUrlClick,
+                  onPlainTextClick = { if (isSelectionMode) onToggleSelect() else onMenuClick() },
+                  onLongPress = { if (isSelectionMode) onToggleSelect() else onEnterSelection() },
+                )
+              }
+
+              val inviteCodes = remember(message.body) { extractInviteCodesFromBody(message.body) }
+              inviteCodes.forEach { code ->
+                Spacer(modifier = Modifier.height(6.dp))
+                Surface(
+                  color =
+                    if (isMine) extColors.outgoingReplyBg
+                    else MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
+                  shape = RoundedCornerShape(12.dp),
+                  border = BorderStroke(0.75.dp, linkColor.copy(alpha = 0.3f)),
+                  modifier = Modifier.fillMaxWidth(),
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    SettingsIconBadge(Icons.Default.GroupAdd, MaterialTheme.colorScheme.primary, size = 34.dp)
+                    Column(modifier = Modifier.weight(1f)) {
+                      Text(
+                        text = "دعوت به گروه/کانال خصوصی",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = textColor,
+                      )
+                      Text(
+                        text = "کد دعوت: $code",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = metaColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                    }
+                    FilledTonalButton(
+                      onClick = { onInviteCodeClick(code) },
+                      shape = RoundedCornerShape(10.dp),
+                      contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                      modifier = Modifier.heightIn(min = 38.dp),
+                    ) {
+                      Text("عضویت")
+                    }
+                  }
+                }
+              }
+
+              if (allowGlassMessages) {
+                val glassButtons = parsedGlass?.buttons.orEmpty()
+                glassButtons.forEach { btn ->
+                  Spacer(modifier = Modifier.height(6.dp))
+                  Surface(
+                    onClick = { onUrlClick(btn.url) },
+                    color =
+                      if (isMine) extColors.outgoingReplyBg
+                      else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(0.75.dp, linkColor.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                  ) {
+                    Row(
+                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.Center,
+                    ) {
+                      Text(
+                        text = btn.label,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = linkColor,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                      Spacer(modifier = Modifier.width(6.dp))
+                      Icon(
+                        imageVector = Icons.Default.OpenInNew,
+                        contentDescription = null,
+                        tint = linkColor,
+                        modifier = Modifier.size(15.dp),
+                      )
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          Spacer(modifier = Modifier.height(3.dp))
+
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier.align(Alignment.End),
+          ) {
+            if (chatType == "channel" && signMessages && message.sender != null) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+              ) {
+                Text(
+                  text = message.sender.fullName,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = metaColor,
+                  fontWeight = FontWeight.Medium,
+                )
+                VerifiedBadgesRow(
+                  isVerifiedBlue = senderIsVerifiedBlue,
+                  isPremiumYellow = senderIsPremiumYellow,
+                  badgeSize = 12.dp,
+                )
+              }
+            }
+            if (chatType == "channel") {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+              ) {
+                Icon(
+                  Icons.Default.Visibility,
+                  contentDescription = "تعداد بازدید",
+                  tint = metaColor,
+                  modifier = Modifier.size(13.dp),
+                )
+                Text(
+                  text = Formatters.formatInt(message.viewsCount),
+                  style = MaterialTheme.typography.labelSmall,
+                  color = metaColor,
+                )
+              }
+            }
+            if (message.isEdited) {
+              Text(
+                text = "ویرایش‌شده",
+                style = MaterialTheme.typography.labelSmall,
+                color = metaColor,
+              )
+            }
+            if (message.isStarred) {
+              Text(text = "★", fontSize = 11.sp, color = PremiumYellow)
+            }
+            if (message.isSilent) {
+              Text(text = "🔕", fontSize = 10.sp)
+            }
+            if (!message.expiresAt.isNullOrBlank()) {
+              Text(text = "⏳", fontSize = 10.sp)
+            }
+            if (isJumboEmoji) {
+              Surface(
+                color = extColors.datePillBg,
+                shape = RoundedCornerShape(999.dp),
+              ) {
+                Row(
+                  modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                  Text(
+                    text = Formatters.formatMessageTime(message.createdAt),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                  )
+                  if (message.isMine && chatType != "channel" && chatType != "saved") {
+                    val status =
+                      when {
+                        message.deliveryStatus == "failed" -> "failed"
+                        message.id < 0L -> "sending"
+                        peerMaxReadId != null && message.id <= peerMaxReadId -> "read"
+                        peerMaxDeliveredId != null && message.id <= peerMaxDeliveredId -> "delivered"
+                        else -> message.deliveryStatus ?: "sent"
+                      }
+                    Box(
+                      modifier =
+                        if (status == "failed")
+                          Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onMenuClick)
+                        else Modifier
+                    ) {
+                      DeliveryTicks(
+                        status = status,
+                        inOutgoingBubble = true,
+                        isDarkTheme = true,
+                        isSelected = isSelected,
+                        tintDefault = Color.White.copy(alpha = 0.85f),
+                      )
+                    }
+                  }
+                }
+              }
+            } else {
+              Text(
+                text = Formatters.formatMessageTime(message.createdAt),
+                style = MaterialTheme.typography.labelSmall,
+                color = metaColor,
+              )
+              if (message.isMine && chatType != "channel" && chatType != "saved") {
+                val status =
+                  when {
+                    message.deliveryStatus == "failed" -> "failed"
+                    message.id < 0L -> "sending"
+                    peerMaxReadId != null && message.id <= peerMaxReadId -> "read"
+                    peerMaxDeliveredId != null && message.id <= peerMaxDeliveredId -> "delivered"
+                    else -> message.deliveryStatus ?: "sent"
+                  }
+                Box(
+                  modifier =
+                    when {
+                      status == "failed" ->
+                        Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onMenuClick)
+                      chatType == "group" && message.id > 0L ->
+                        Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onSeenByClick)
+                      else -> Modifier
+                    }
+                ) {
+                  DeliveryTicks(
+                    status = status,
+                    inOutgoingBubble = true,
+                    isDarkTheme = extColors.isDark,
+                    isSelected = isSelected,
+                    tintDefault = metaColor,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+      }
+
+      if (reactions.isNotEmpty()) {
+        Row(
+          modifier = Modifier.padding(top = 3.dp).horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          reactions.forEach { reaction ->
+            Box(
+              modifier =
+                Modifier.minimumInteractiveComponentSize()
+                  .clip(RoundedCornerShape(999.dp))
+                  .clickable { onReactionToggle(reaction.emoji) },
+              contentAlignment = Alignment.Center,
+            ) {
+              Surface(
+                shape = RoundedCornerShape(999.dp),
+                color =
+                  if (reaction.reactedByMe) extColors.accentSoft
+                  else if (extColors.isDark) Color(0xFF1F2530)
+                  else Color.White.copy(alpha = 0.92f),
+                border =
+                  if (reaction.reactedByMe) BorderStroke(0.8.dp, extColors.accent.copy(alpha = 0.6f))
+                  else BorderStroke(0.5.dp, extColors.divider),
+                modifier = Modifier.height(24.dp),
+              ) {
+                Row(
+                  modifier = Modifier.padding(horizontal = 8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                  Text(text = reaction.emoji, fontSize = 12.5.sp)
+                  Text(
+                    text = Formatters.formatInt(reaction.count),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (reaction.reactedByMe) extColors.accentText else extColors.textPrimary,
+                    fontWeight = FontWeight.Medium,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (showGroupAvatarSlot && message.sender != null) {
+      if (isLastInGroup) {
+        Box(
+          modifier = Modifier.width(36.dp),
+          contentAlignment = Alignment.BottomEnd,
+        ) {
+          CardinalAvatar(
+            title = message.sender.fullName,
+            avatarUrl = message.sender.avatarUrl,
+            avatarColor = message.sender.avatarColor,
+            avatarIsHeavy = message.sender.avatarIsHeavy,
+            ringStyle = resolveAvatarRingStyle(
+              isVerifiedBlue = senderIsVerifiedBlue,
+              isPremiumYellow = senderIsPremiumYellow,
+            ),
+            size = 32.dp,
+            modifier = Modifier.testTag("group_sender_avatar_${message.sender.id}"),
+            onClick = { onSenderClick(message.sender.id) },
+          )
+        }
+      } else {
+        Spacer(modifier = Modifier.width(36.dp))
+      }
+    }
+  }
+  }
+  }
+}
+
+@Composable
+private fun MessageMenuActionRow(
+  icon: androidx.compose.ui.graphics.vector.ImageVector,
+  title: String,
+  tint: Color,
+  isDestructive: Boolean = false,
+  onClick: () -> Unit,
+) {
+  Row(
+    modifier =
+      Modifier.fillMaxWidth()
+        .heightIn(min = 48.dp)
+        .clickable(onClick = onClick)
+        .padding(horizontal = 16.dp, vertical = 10.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(14.dp),
+  ) {
+    Icon(
+      imageVector = icon,
+      contentDescription = null,
+      tint = tint,
+      modifier = Modifier.size(20.dp),
+    )
+    Text(
+      text = title,
+      style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.5.sp),
+      color = if (isDestructive) BannedRed else tint,
+      fontWeight = FontWeight.Normal,
+    )
+  }
+}
+
+@Composable
+private fun SendSpoilerMessageDialog(
+  onDismiss: () -> Unit,
+  onSend: (String) -> Unit,
+) {
+  var visiblePrefix by remember { mutableStateOf("") }
+  var secretText by remember { mutableStateOf("") }
+
+  CardinalAlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text("ارسال پیام اسپویلر (متن مخفی)") },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        CardinalTextField(
+          value = visiblePrefix,
+          onValueChange = { if (it.length <= 500) visiblePrefix = it },
+          label = { Text("متن عادی قبل از اسپویلر (اختیاری)") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth(),
+        )
+        CardinalTextField(
+          value = secretText,
+          onValueChange = {
+            val cleaned = it.replace("\n", " ").replace("|", "")
+            if (cleaned.length <= 400) secretText = cleaned
+          },
+          label = { Text("متن مخفی (حداکثر ۴۰۰ کاراکتر)") },
+          singleLine = false,
+          maxLines = 4,
+          modifier = Modifier.fillMaxWidth().testTag("spoiler_secret_input"),
+        )
+        Text(
+          text = "متن مخفی با پوشش تار ارسال می‌شود و با لمس کاربر نمایش داده خواهد شد.",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+    },
+    confirmButton = {
+      Button(
+        enabled = secretText.isNotBlank(),
+        onClick = {
+          val prefix = visiblePrefix.trim()
+          val secret = secretText.trim()
+          val payload = if (prefix.isNotEmpty()) "$prefix ||$secret||" else "||$secret||"
+          onSend(payload)
+        },
+        modifier = Modifier.testTag("spoiler_send_confirm"),
+      ) {
+        Text("ارسال اسپویلر")
+      }
+    },
+    dismissButton = { TextButton(onClick = onDismiss) { Text("لغو") } },
+  )
+}
+
+@Composable
+private fun SendLinkMediaDialog(
+  onDismiss: () -> Unit,
+  onSend: (String, String, String) -> Unit,
+) {
+  var url by remember { mutableStateOf("") }
+  var caption by remember { mutableStateOf("") }
+  var selectedType by remember { mutableStateOf("auto") }
+
+  CardinalAlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text("ارسال لینک رسانه (تصویر / ویدیو / فایل)") },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        CardinalTextField(
+          value = url,
+          onValueChange = { url = it },
+          label = { Text("لینک مستقیم (https://...)") },
+          singleLine = true,
+          isLtr = true,
+          modifier = Modifier.fillMaxWidth(),
+        )
+        Row(
+          modifier = Modifier.horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          listOf(
+              "auto" to "تشخیص خودکار",
+              "image_link" to "تصویر",
+              "video_link" to "ویدیو",
+              "file_link" to "فایل",
+            )
+            .forEach { (typeKey, label) ->
+              FilterChip(
+                selected = selectedType == typeKey,
+                onClick = { selectedType = typeKey },
+                label = { Text(label) },
+              )
+            }
+        }
+        CardinalTextField(
+          value = caption,
+          onValueChange = { if (it.length <= 1024) caption = it },
+          label = { Text("کپشن اختیاری (پشتیبانی از ||اسپویلر||)") },
+          singleLine = false,
+          maxLines = 3,
+          modifier = Modifier.fillMaxWidth(),
+        )
+        AssistChip(
+          onClick = {
+            val next = if (caption.isBlank()) "||متن مخفی||" else "$caption ||متن مخفی||"
+            if (next.length <= 1024) caption = next
+          },
+          label = { Text("افزودن متن اسپویلر ||...||") },
+          leadingIcon = {
+            Icon(
+              Icons.Default.VisibilityOff,
+              contentDescription = null,
+              modifier = Modifier.size(16.dp),
+            )
+          },
+        )
+      }
+    },
+    confirmButton = {
+      Button(onClick = { if (url.isNotBlank()) onSend(url, selectedType, caption) }) {
+        Text("ارسال")
+      }
+    },
+    dismissButton = { TextButton(onClick = onDismiss) { Text("لغو") } },
+  )
+}
