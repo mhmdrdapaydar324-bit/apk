@@ -4,16 +4,16 @@ import androidx.compose.material3.Typography
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.example.R
 
+// Static vazirmatn.ttf only contains Regular glyphs. Mapping ONLY FontWeight.Normal
+// lets Skia synthesize bold cleanly instead of suppressing fake-bold/italic.
 val VazirmatnFontFamily =
   FontFamily(
-    Font(R.font.vazirmatn, FontWeight.Normal),
-    Font(R.font.vazirmatn, FontWeight.Medium),
-    Font(R.font.vazirmatn, FontWeight.SemiBold),
-    Font(R.font.vazirmatn, FontWeight.Bold),
+    Font(R.font.vazirmatn, weight = FontWeight.Normal, style = FontStyle.Normal),
   )
 
 val CardinalTypography =

@@ -156,9 +156,11 @@ fun ProfileAndSettingsScreen(
               meIsVerifiedBlue || meIsPremiumYellow || me.hasVipOrOfficialBadge()
             val meStatusEmoji =
               if (meHasVip) (meLiveBadge?.statusEmoji ?: me.statusEmoji)?.takeIf { it.isNotBlank() } else null
+            var zoomedOwnAvatarUrl by remember { mutableStateOf<String?>(null) }
+            val ownAvatarUrl = me.avatarUrl?.takeIf { it.isNotBlank() }
             CardinalAvatar(
               title = me.fullName,
-              avatarUrl = me.avatarUrl,
+              avatarUrl = ownAvatarUrl,
               avatarColor = me.avatarColor,
               avatarIsHeavy = me.avatarIsHeavy,
               isOnline = true,
@@ -168,7 +170,15 @@ fun ProfileAndSettingsScreen(
                 isPremiumYellow = meIsPremiumYellow,
               ),
               size = 86.dp,
+              onClick = ownAvatarUrl?.let { url -> { zoomedOwnAvatarUrl = url } },
             )
+            if (zoomedOwnAvatarUrl != null) {
+              AvatarLightboxDialog(
+                imageUrl = zoomedOwnAvatarUrl.orEmpty(),
+                title = me.fullName,
+                onDismiss = { zoomedOwnAvatarUrl = null },
+              )
+            }
             Spacer(modifier = Modifier.height(12.dp))
             Row(
               verticalAlignment = Alignment.CenterVertically,

@@ -11,6 +11,7 @@ import com.example.data.remote.ApiResult
 import com.example.data.repository.CardinalRepository
 import com.example.sync.CardinalSyncEngine
 import com.example.sync.CardinalSyncService
+import com.example.util.AdTargetParser
 import com.example.util.CardinalNotificationHelper
 import com.example.util.Formatters
 import com.example.util.hasVipOrOfficialBadge
@@ -50,6 +51,19 @@ data class UserProfilePreviewState(
   val existingChatId: Long? = null,
   val existingChatHasMessages: Boolean = false,
 )
+
+@Immutable
+data class InviteModalState(
+  val isLoading: Boolean = false,
+  val loadingCode: String? = null,
+  val preview: PublicChatPreviewResponseDto? = null,
+  val fallbackJoinCode: String? = null,
+  val errorMessage: String? = null,
+  val errorCode: String? = null,
+) {
+  val isVisible: Boolean
+    get() = isLoading || preview != null || fallbackJoinCode != null || errorMessage != null
+}
 
 @Immutable
 data class MainUiState(
@@ -104,6 +118,39 @@ class MainViewModel(
 ) : ViewModel() {
   private val _uiState = MutableStateFlow(MainUiState())
   val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+  private val _inviteModalState = MutableStateFlow(InviteModalState())
+  val inviteModalState: StateFlow<InviteModalState> = _inviteModalState.asStateFlow()
+
+  val activeAdsFlow: StateFlow<List<AdDto>> =
+    _uiState
+      .map { it.activeAds }
+      .distinctUntilChanged()
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val chatsFlow: StateFlow<List<ChatDto>> =
+    _uiState
+      .map { it.chats }
+      .distinctUntilChanged()
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val userProfilePreviewFlow: StateFlow<UserProfilePreviewState?> =
+    _uiState
+      .map { it.userProfilePreview }
+      .distinctUntilChanged()
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+  val chatThemesFlow: StateFlow<Map<Long, String>> =
+    _uiState
+      .map { it.chatThemes }
+      .distinctUntilChanged()
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+  val chatAutoDeleteFlow: StateFlow<Map<Long, Int>> =
+    _uiState
+      .map { it.chatAutoDelete }
+      .distinctUntilChanged()
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
   private var cacheJob: Job? = null
   private var foldersJob: Job? = null
@@ -693,43 +740,76 @@ class MainViewModel(
     _uiState.update { it.copy(userProfilePreview = null) }
   }
 
-  fun openInvitePreview(code: String) {
-    val cleanCode = code.substringAfter("#join=").trim()
+  fun openInvitePreview(code: String, onAlreadyMember: ((Long) -> Unit)? = null) {
+    val cleanCode = AdTargetParser.extractInviteCode(code)
     if (cleanCode.isEmpty()) return
     viewModelScope.launch {
-      _uiState.update { it.copy(isLoadingInvitePreview = true) }
+      _inviteModalState.value = InviteModalState(isLoading = true, loadingCode = cleanCode)
+      _uiState.update { it.copy(isLoadingInvitePreview = true, invitePreview = null) }
       when (val res = repo.previewByInvite(cleanCode)) {
         is ApiResult.Success -> {
-          _uiState.update {
-            it.copy(
-              isLoadingInvitePreview = false,
-              invitePreview = res.data.copy(inviteCode = res.data.inviteCode ?: cleanCode),
-            )
+          val data = res.data.copy(inviteCode = res.data.inviteCode ?: cleanCode)
+          if (data.isMember && data.chat != null && onAlreadyMember != null) {
+            _inviteModalState.value = InviteModalState()
+            _uiState.update { it.copy(isLoadingInvitePreview = false, invitePreview = null) }
+            onAlreadyMember(data.chat.id)
+          } else {
+            _inviteModalState.value = InviteModalState(preview = data)
+            _uiState.update {
+              it.copy(
+                isLoadingInvitePreview = false,
+                invitePreview = data,
+              )
+            }
           }
         }
         is ApiResult.Error -> {
-          _uiState.update { it.copy(isLoadingInvitePreview = false) }
-          showBanner(res.message)
+          _uiState.update { it.copy(isLoadingInvitePreview = false, invitePreview = null) }
+          if (res.isRouteMissing) {
+            _inviteModalState.value = InviteModalState(fallbackJoinCode = cleanCode)
+          } else {
+            _inviteModalState.value =
+              InviteModalState(
+                errorMessage = res.message.ifBlank { "لینک دعوت نامعتبر است یا منقضی شده." },
+                errorCode = cleanCode,
+              )
+          }
         }
       }
     }
   }
 
   fun dismissInvitePreview() {
-    _uiState.update { it.copy(invitePreview = null) }
+    dismissInviteModal()
+  }
+
+  fun dismissInviteModal() {
+    _inviteModalState.value = InviteModalState()
+    _uiState.update { it.copy(isLoadingInvitePreview = false, invitePreview = null) }
+  }
+
+  fun confirmFallbackJoin(code: String, onJoined: (Long) -> Unit) {
+    joinFromInvitePreview(code, onJoined)
   }
 
   fun joinFromInvitePreview(code: String, onJoined: (Long) -> Unit) {
-    val cleanCode = code.substringAfter("#join=").trim()
+    val cleanCode = AdTargetParser.extractInviteCode(code)
     if (cleanCode.isEmpty()) return
     viewModelScope.launch {
+      _inviteModalState.value = InviteModalState(isLoading = true, loadingCode = cleanCode)
       when (val res = repo.joinByInvite(cleanCode)) {
         is ApiResult.Success -> {
-          dismissInvitePreview()
+          dismissInviteModal()
           repo.refreshChats()
           onJoined(res.data.chat.id)
         }
-        is ApiResult.Error -> showBanner(res.message)
+        is ApiResult.Error -> {
+          _inviteModalState.value =
+            InviteModalState(
+              errorMessage = res.message.ifBlank { "امکان عضویت با این لینک دعوت وجود ندارد." },
+              errorCode = cleanCode,
+            )
+        }
       }
     }
   }

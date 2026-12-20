@@ -1,6 +1,7 @@
 package com.example.data.remote
 
 import android.os.Build
+import com.example.BuildConfig
 import com.example.data.model.ApiEnvelope
 import com.example.data.model.CardinalConstants
 import com.squareup.moshi.JsonAdapter
@@ -28,7 +29,10 @@ sealed interface ApiResult<out T> {
     val message: String,
     val fieldErrors: Map<String, String> = emptyMap(),
     val waitSeconds: Int? = null,
-  ) : ApiResult<Nothing>
+  ) : ApiResult<Nothing> {
+    val isRouteMissing: Boolean
+      get() = httpCode == 404 || httpCode == 405
+  }
 }
 
 class TokenProvider {
@@ -193,7 +197,7 @@ object NetworkModule {
           .newBuilder()
           .header("Accept", "application/json")
           .header("Content-Type", "application/json; charset=UTF-8")
-          .header("User-Agent", "CardinalAndroid/3.5.0 (Android)")
+          .header("User-Agent", "CardinalAndroid/3.5.1 (Android)")
           .header("X-Platform", "android")
           .header("X-Device-Name", deviceName)
           .header("Cache-Control", "no-cache, no-store")
@@ -208,7 +212,11 @@ object NetworkModule {
     }
 
     val logging =
-      HttpLoggingInterceptor().apply { level = HttpLoggingInterceptor.Level.BASIC }
+      HttpLoggingInterceptor().apply {
+        level =
+          if (BuildConfig.DEBUG) HttpLoggingInterceptor.Level.BASIC
+          else HttpLoggingInterceptor.Level.NONE
+      }
 
     val client =
       OkHttpClient.Builder()

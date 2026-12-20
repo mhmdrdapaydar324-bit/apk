@@ -434,6 +434,8 @@ data class AdDto(
   @Json(name = "target_url") val targetUrl: String = "",
   @Json(name = "target_kind") val targetKind: String? = null,       // "mention" | "invite" | "external"
   @Json(name = "target_handle") val targetHandle: String? = null,
+  @Json(name = "target_username") val targetUsername: String? = null,
+  @Json(name = "target_post_id") val targetPostId: Long? = null,
   @Json(name = "target_invite_code") val targetInviteCode: String? = null,
   @Json(name = "max_views") val maxViews: Int? = null,
   @Json(name = "views_count") val viewsCount: Int = 0,
@@ -561,6 +563,8 @@ data class MessagesResponseDto(
   @Json(name = "newest_id") val newestId: Long? = null,
   @Json(name = "max_peer_read_id") val maxPeerReadId: Long? = null,
   @Json(name = "max_peer_delivered_id") val maxPeerDeliveredId: Long? = null,
+  @Json(name = "my_last_read_message_id") val myLastReadMessageId: Long? = null,
+  @Json(name = "my_unread_count") val myUnreadCount: Int? = null,
   @Json(name = "sync_time") val syncTime: String? = null,
 )
 

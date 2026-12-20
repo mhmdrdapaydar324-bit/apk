@@ -48,7 +48,9 @@ import com.example.ui.components.*
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.ChatInfoViewModel
 import com.example.ui.viewmodel.MainViewModel
+import com.example.util.AdTargetParser
 import com.example.util.Formatters
+import com.example.util.ParsedTarget
 import com.example.util.effectiveIsVerifiedBlue
 import com.example.util.hasVipOrOfficialBadge
 import com.example.util.isSavedChat
@@ -97,6 +99,7 @@ fun ChatInfoScreen(
   var showThemeSheet by remember { mutableStateOf(false) }
   var showAutoDeleteDialog by remember { mutableStateOf(false) }
   var showLeaveConfirmDialog by remember { mutableStateOf(false) }
+  var zoomedAvatarUrl by remember { mutableStateOf<String?>(null) }
   var adminTargetMember by remember { mutableStateOf<UserDto?>(null) }
   var transferOwnerCandidate by remember { mutableStateOf<UserDto?>(null) }
   var banCandidate by remember { mutableStateOf<UserDto?>(null) }
@@ -264,9 +267,11 @@ fun ChatInfoScreen(
                 .padding(horizontal = 16.dp, vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
           ) {
+            val heroAvatarUrl =
+              currentChat.avatarUrl?.ifBlank { null } ?: peerProfile?.avatarUrl?.ifBlank { null }
             CardinalAvatar(
               title = displayTitle,
-              avatarUrl = currentChat.avatarUrl?.ifBlank { null } ?: peerProfile?.avatarUrl?.ifBlank { null },
+              avatarUrl = heroAvatarUrl,
               avatarColor = currentChat.avatarColor?.ifBlank { null } ?: peerProfile?.avatarColor?.ifBlank { null },
               avatarIsHeavy =
                 currentChat.avatarIsHeavy || (peerProfile?.avatarIsHeavy == true),
@@ -281,7 +286,15 @@ fun ChatInfoScreen(
               ),
               onlineBorderColor = extColors.topBarBackground,
               size = 86.dp,
+              onClick = heroAvatarUrl?.let { url -> { zoomedAvatarUrl = url } },
             )
+            if (zoomedAvatarUrl != null) {
+              AvatarLightboxDialog(
+                imageUrl = zoomedAvatarUrl.orEmpty(),
+                title = displayTitle,
+                onDismiss = { zoomedAvatarUrl = null },
+              )
+            }
             Spacer(modifier = Modifier.height(12.dp))
             Row(
               verticalAlignment = Alignment.CenterVertically,
@@ -584,9 +597,14 @@ fun ChatInfoScreen(
                       onUsernameClick = { uname -> mainViewModel.resolveUsername(uname) },
                       onInviteCodeClick = { code -> mainViewModel.openInvitePreview(code) },
                       onUrlClick = { url ->
-                        val safeUrl = Formatters.resolveMediaUrl(url) ?: url
-                        runCatching {
-                          context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)))
+                        when (val target = AdTargetParser.parseRawUrl(url)) {
+                          is ParsedTarget.Invite -> mainViewModel.openInvitePreview(target.code)
+                          is ParsedTarget.Mention -> mainViewModel.resolveUsername(target.handle, target.postId)
+                          is ParsedTarget.External -> {
+                            runCatching {
+                              context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target.url)))
+                            }
+                          }
                         }
                       },
                     )

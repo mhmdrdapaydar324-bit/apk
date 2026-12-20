@@ -91,6 +91,7 @@ class ChatViewModel(
   private var lastTypingSentAt = 0L
   private var lastMarkedReadId = 0L
   private var unreadSnapshotCaptured = false
+  private var initialServerSyncCompleted = false
   private val pendingIdCounter = AtomicLong(-1L)
   private val pendingMessagesFlow = MutableStateFlow<List<MessageDto>>(emptyList())
   private val sendMutex = Mutex()
@@ -265,14 +266,25 @@ class ChatViewModel(
     }
   }
 
-  private fun captureUnreadSnapshotOnce(chat: ChatDto?, loadedMessages: List<MessageDto>) {
-    if (unreadSnapshotCaptured || chat == null) return
-    val unreadCount = chat.unreadCount
+  private fun captureUnreadSnapshotOnce(
+    chat: ChatDto?,
+    loadedMessages: List<MessageDto>,
+    authoritativeUnreadCount: Int? = null,
+    authoritativeLastReadId: Long? = null,
+    forceFinalize: Boolean = false,
+  ) {
+    if (unreadSnapshotCaptured) return
+    if (chat == null && authoritativeUnreadCount == null && authoritativeLastReadId == null) return
+
+    val unreadCount = authoritativeUnreadCount ?: chat?.unreadCount ?: 0
     if (unreadCount <= 0) {
-      unreadSnapshotCaptured = true
+      if (forceFinalize) {
+        unreadSnapshotCaptured = true
+      }
       return
     }
-    val explicitCursor = chat.lastReadMessageId?.takeIf { it > 0L }
+    val explicitCursor =
+      (authoritativeLastReadId ?: chat?.lastReadMessageId)?.takeIf { it > 0L }
     val derivedCursor =
       if (explicitCursor != null) {
         explicitCursor
@@ -333,8 +345,8 @@ class ChatViewModel(
             val currentSt = _uiState.value
             if (currentSt.isPreview || currentSt.isDetachedWindow) return@collect
 
-            if (!unreadSnapshotCaptured && msgs.isNotEmpty() && currentSt.chat != null) {
-              captureUnreadSnapshotOnce(currentSt.chat, msgs)
+            if (initialServerSyncCompleted && !unreadSnapshotCaptured && msgs.isNotEmpty() && currentSt.chat != null) {
+              captureUnreadSnapshotOnce(currentSt.chat, msgs, forceFinalize = true)
             }
 
             _uiState.update { st ->
@@ -349,30 +361,35 @@ class ChatViewModel(
             }
 
             val latestId = msgs.firstOrNull { it.id > 0L }?.id
-            if (latestId != null && latestId > lastMarkedReadId && initialJumpMessageId == null) {
+            if (initialServerSyncCompleted && latestId != null && latestId > lastMarkedReadId && initialJumpMessageId == null) {
               lastMarkedReadId = latestId
               repo.markRead(targetChatId, latestId)
             }
           }
         }
 
-        // Step 3: Fetch fresh chat detail & sync delta/around window.
+        // Step 3: Fetch fresh chat detail & sync delta/around window BEFORE marking read.
         val detailRes = repo.getChatDetail(targetChatId)
         val loadedChat = if (detailRes is ApiResult.Success) detailRes.data.chat else cachedChat
         if (loadedChat != null) {
           _uiState.update { it.copy(chat = loadedChat) }
-          if (!unreadSnapshotCaptured && _uiState.value.messages.isNotEmpty()) {
-            captureUnreadSnapshotOnce(loadedChat, _uiState.value.messages)
-          }
         }
 
         if (initialJumpMessageId != null && initialJumpMessageId > 0L) {
+          initialServerSyncCompleted = true
           jumpToMessage(initialJumpMessageId)
         } else {
           val unreadCount = loadedChat?.unreadCount ?: 0
           val cursor = loadedChat?.lastReadMessageId
           if (unreadCount > 40 && cursor != null && cursor > 0L) {
-            captureUnreadSnapshotOnce(loadedChat, _uiState.value.messages)
+            captureUnreadSnapshotOnce(
+              chat = loadedChat,
+              loadedMessages = _uiState.value.messages,
+              authoritativeUnreadCount = unreadCount,
+              authoritativeLastReadId = cursor,
+              forceFinalize = true,
+            )
+            initialServerSyncCompleted = true
             jumpToMessage(cursor + 1L)
           } else {
             val msgRes =
@@ -386,11 +403,32 @@ class ChatViewModel(
               if (!msgRes.data.isDelta) {
                 _uiState.update { it.copy(hasMoreOlder = msgRes.data.hasMore) }
               }
-              if (!unreadSnapshotCaptured && loadedChat != null) {
-                captureUnreadSnapshotOnce(loadedChat, msgRes.data.messages)
+              val combinedMsgs =
+                if (msgRes.data.messages.isNotEmpty()) msgRes.data.messages else _uiState.value.messages
+              val authUnread = msgRes.data.myUnreadCount ?: loadedChat?.unreadCount
+              val authLastRead = msgRes.data.myLastReadMessageId ?: loadedChat?.lastReadMessageId
+              captureUnreadSnapshotOnce(
+                chat = loadedChat,
+                loadedMessages = combinedMsgs,
+                authoritativeUnreadCount = authUnread,
+                authoritativeLastReadId = authLastRead,
+                forceFinalize = true,
+              )
+            } else {
+              captureUnreadSnapshotOnce(
+                chat = loadedChat,
+                loadedMessages = _uiState.value.messages,
+                forceFinalize = true,
+              )
+              if (msgRes is ApiResult.Error && _uiState.value.messages.isEmpty()) {
+                _uiState.update { it.copy(errorMessage = msgRes.message) }
               }
-            } else if (msgRes is ApiResult.Error && _uiState.value.messages.isEmpty()) {
-              _uiState.update { it.copy(errorMessage = msgRes.message) }
+            }
+            initialServerSyncCompleted = true
+            val latestId = _uiState.value.messages.firstOrNull { it.id > 0L }?.id
+            if (latestId != null && latestId > lastMarkedReadId) {
+              lastMarkedReadId = latestId
+              repo.markRead(targetChatId, latestId)
             }
           }
         }

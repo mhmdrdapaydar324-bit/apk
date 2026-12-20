@@ -47,6 +47,15 @@ interface MessageCacheDao {
   )
   suspend fun getMessageCount(ownerUserId: Long, chatId: Long): Int
 
+  @Query(
+    "SELECT * FROM cached_messages WHERE ownerUserId = :ownerUserId AND chatId = :chatId AND messageId IN (:messageIds)"
+  )
+  suspend fun getMessagesByIds(
+    ownerUserId: Long,
+    chatId: Long,
+    messageIds: List<Long>,
+  ): List<CachedMessageEntity>
+
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun upsertMessages(messages: List<CachedMessageEntity>)
 

@@ -17,6 +17,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -51,6 +52,7 @@ import com.example.data.model.PublicChatPreviewResponseDto
 import com.example.data.model.ResolveResponseDto
 import com.example.data.repository.CardinalRepository
 import com.example.sync.CardinalSyncService
+import com.example.ui.components.AvatarLightboxDialog
 import com.example.ui.components.CardinalAlertDialog
 import com.example.ui.components.CardinalAvatar
 import com.example.ui.components.LocalDownloadedHeavyAvatars
@@ -168,45 +170,167 @@ class MainActivity : ComponentActivity() {
           }
 
           // Global User Profile Preview Dialog
-          val profilePreview = mainState.userProfilePreview
-          if (profilePreview != null) {
+          val profilePreview by mainViewModel.userProfilePreviewFlow.collectAsStateWithLifecycle()
+          val currentProfilePreview = profilePreview
+          if (currentProfilePreview != null) {
             UserProfilePreviewDialog(
-              preview = profilePreview,
+              preview = currentProfilePreview,
               onDismiss = { mainViewModel.dismissUserProfilePreview() },
               onSendMessage = {
                 mainViewModel.dismissUserProfilePreview()
-                val existing = profilePreview.existingChatId
-                if (existing != null && existing > 0L && profilePreview.existingChatHasMessages) {
+                val existing = currentProfilePreview.existingChatId
+                if (existing != null && existing > 0L && currentProfilePreview.existingChatHasMessages) {
                   pendingDeepLink.value = "open_chat:$existing"
                 } else {
-                  pendingDeepLink.value = "open_pending_peer:${profilePreview.user.id}"
+                  pendingDeepLink.value = "open_pending_peer:${currentProfilePreview.user.id}"
                 }
               },
             )
           }
 
-          // Global Read-Only Private Invite Preview Dialog (NEVER blind auto-join)
-          val invitePreview = mainState.invitePreview
-          if (invitePreview != null) {
-            InvitePreviewDialog(
-              preview = invitePreview,
-              onDismiss = { mainViewModel.dismissInvitePreview() },
-              onJoin = {
-                val code = invitePreview.inviteCode.orEmpty()
-                if (code.isNotBlank()) {
-                  mainViewModel.joinFromInvitePreview(code) { chatId ->
-                    pendingDeepLink.value = "open_chat:$chatId"
+          // Global Invite Modal State (Loading / Preview / 404-405 Fallback Join / Error)
+          val inviteModal by mainViewModel.inviteModalState.collectAsStateWithLifecycle()
+          when {
+            inviteModal.isLoading -> {
+              CardinalAlertDialog(
+                onDismissRequest = { mainViewModel.dismissInviteModal() },
+                title = { Text("لینک دعوت", fontWeight = FontWeight.Bold) },
+                text = {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                  ) {
+                    CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 2.5.dp)
+                    Text(
+                      text = "در حال دریافت اطلاعات لینک دعوت...",
+                      style = MaterialTheme.typography.bodyMedium,
+                    )
                   }
-                } else if (invitePreview.chat != null) {
-                  mainViewModel.dismissInvitePreview()
-                  pendingDeepLink.value = "open_chat:${invitePreview.chat.id}"
-                }
-              },
-              onOpenExisting = { chatId ->
-                mainViewModel.dismissInvitePreview()
-                pendingDeepLink.value = "open_chat:$chatId"
-              },
-            )
+                },
+                confirmButton = {
+                  TextButton(onClick = { mainViewModel.dismissInviteModal() }) {
+                    Text("انصراف")
+                  }
+                },
+              )
+            }
+            inviteModal.preview != null -> {
+              val invitePreview = inviteModal.preview!!
+              InvitePreviewDialog(
+                preview = invitePreview,
+                onDismiss = { mainViewModel.dismissInviteModal() },
+                onJoin = {
+                  val code = invitePreview.inviteCode.orEmpty()
+                  if (code.isNotBlank()) {
+                    mainViewModel.joinFromInvitePreview(code) { chatId ->
+                      pendingDeepLink.value = "open_chat:$chatId"
+                    }
+                  } else if (invitePreview.chat != null) {
+                    mainViewModel.dismissInviteModal()
+                    pendingDeepLink.value = "open_chat:${invitePreview.chat.id}"
+                  }
+                },
+                onOpenExisting = { chatId ->
+                  mainViewModel.dismissInviteModal()
+                  pendingDeepLink.value = "open_chat:$chatId"
+                },
+              )
+            }
+            inviteModal.fallbackJoinCode != null -> {
+              val code = inviteModal.fallbackJoinCode!!
+              CardinalAlertDialog(
+                onDismissRequest = { mainViewModel.dismissInviteModal() },
+                title = {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Default.GroupAdd,
+                      contentDescription = null,
+                      tint = MaterialTheme.colorScheme.primary,
+                      modifier = Modifier.size(22.dp),
+                    )
+                    Text("عضویت با لینک دعوت", fontWeight = FontWeight.Bold)
+                  }
+                },
+                text = {
+                  Text(
+                    text = "سرور پیش‌نمایش این لینک دعوت را پشتیبانی نمی‌کند. آیا مایل هستید مستقیماً به این گفت‌وگو بپیوندید؟",
+                    style = MaterialTheme.typography.bodyMedium,
+                  )
+                },
+                confirmButton = {
+                  Button(
+                    onClick = {
+                      mainViewModel.confirmFallbackJoin(code) { chatId ->
+                        pendingDeepLink.value = "open_chat:$chatId"
+                      }
+                    },
+                    modifier = Modifier.testTag("invite_fallback_join_btn"),
+                  ) {
+                    Text("عضویت")
+                  }
+                },
+                dismissButton = {
+                  TextButton(onClick = { mainViewModel.dismissInviteModal() }) {
+                    Text("انصراف")
+                  }
+                },
+              )
+            }
+            inviteModal.errorMessage != null -> {
+              val retryCode = inviteModal.errorCode
+              CardinalAlertDialog(
+                onDismissRequest = { mainViewModel.dismissInviteModal() },
+                title = {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Default.ErrorOutline,
+                      contentDescription = null,
+                      tint = MaterialTheme.colorScheme.error,
+                      modifier = Modifier.size(22.dp),
+                    )
+                    Text("خطا در لینک دعوت", fontWeight = FontWeight.Bold)
+                  }
+                },
+                text = {
+                  Text(
+                    text = inviteModal.errorMessage ?: "لینک دعوت نامعتبر است.",
+                    style = MaterialTheme.typography.bodyMedium,
+                  )
+                },
+                confirmButton = {
+                  if (!retryCode.isNullOrBlank()) {
+                    Button(
+                      onClick = {
+                        mainViewModel.openInvitePreview(retryCode) { chatId ->
+                          pendingDeepLink.value = "open_chat:$chatId"
+                        }
+                      },
+                      modifier = Modifier.testTag("invite_error_retry_btn"),
+                    ) {
+                      Text("تلاش مجدد")
+                    }
+                  } else {
+                    TextButton(onClick = { mainViewModel.dismissInviteModal() }) {
+                      Text("بستن")
+                    }
+                  }
+                },
+                dismissButton = {
+                  if (!retryCode.isNullOrBlank()) {
+                    TextButton(onClick = { mainViewModel.dismissInviteModal() }) {
+                      Text("بستن")
+                    }
+                  }
+                },
+              )
+            }
           }
 
           // Global @username Resolve Preview Dialog
@@ -357,7 +481,10 @@ private fun CardinalMainNav(
         }
         else -> {
           when (val target = AdTargetParser.parseRawUrl(deepLink)) {
-            is ParsedTarget.Invite -> mainViewModel.openInvitePreview(target.code)
+            is ParsedTarget.Invite ->
+              mainViewModel.openInvitePreview(target.code) { chatId ->
+                navController.navigate("chat/$chatId") { launchSingleTop = true }
+              }
             is ParsedTarget.Mention -> {
               mainViewModel.resolveUsername(target.handle, target.postId) { chatId, pId, isPreview ->
                 val route =
@@ -586,6 +713,15 @@ private fun UserProfilePreviewDialog(
   val yellowActive = Formatters.isYellowBadgeActive(u.isPremiumYellow, u.yellowBadgeExpiresAt)
   val statusEmoji =
     if (u.hasVipOrOfficialBadge()) u.statusEmoji?.takeIf { it.isNotBlank() } else null
+  var zoomedAvatarUrl by remember { mutableStateOf<String?>(null) }
+
+  if (!zoomedAvatarUrl.isNullOrBlank()) {
+    AvatarLightboxDialog(
+      imageUrl = zoomedAvatarUrl!!,
+      title = u.fullName,
+      onDismiss = { zoomedAvatarUrl = null },
+    )
+  }
 
   CardinalAlertDialog(
     onDismissRequest = onDismiss,
@@ -605,6 +741,12 @@ private fun UserProfilePreviewDialog(
           isSupportBot = isBot,
           ringStyle = resolveAvatarRingStyle(u.isVerifiedBlue || isBot, yellowActive, isSupportBot = isBot),
           size = 76.dp,
+          modifier =
+            if (!u.avatarUrl.isNullOrBlank()) {
+              Modifier.clickable { zoomedAvatarUrl = u.avatarUrl }
+            } else {
+              Modifier
+            },
         )
         Row(
           verticalAlignment = Alignment.CenterVertically,

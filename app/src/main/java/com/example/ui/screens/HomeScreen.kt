@@ -2027,7 +2027,6 @@ private fun SponsoredAdBanner(ad: AdDto, onClick: () -> Unit) {
             remember(resolvedImg, context) {
               ImageRequest.Builder(context)
                 .data(resolvedImg)
-                .allowHardware(false)
                 .crossfade(160)
                 .build()
             }

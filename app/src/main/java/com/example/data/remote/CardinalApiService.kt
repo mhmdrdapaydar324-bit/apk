@@ -175,6 +175,11 @@ interface CardinalApiService {
     @Path("code") code: String
   ): Response<ApiEnvelope<PublicChatPreviewResponseDto>>
 
+  @GET("chats/invite")
+  suspend fun previewByInviteQuery(
+    @Query("code") code: String
+  ): Response<ApiEnvelope<PublicChatPreviewResponseDto>>
+
   @POST("chats/invite/{code}")
   suspend fun joinByInvite(@Path("code") code: String): Response<ApiEnvelope<ChatWrapperDto>>
 

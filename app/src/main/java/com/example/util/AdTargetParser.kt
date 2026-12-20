@@ -9,47 +9,90 @@ sealed interface ParsedTarget {
 }
 
 object AdTargetParser {
+  private val TRAILING_PUNCT_CHARS = charArrayOf('.', ',', ';', ':', '!', '?', ')', ']', '}', '»', '"', '\'', '،', '؛')
+
   private val POST_PERMALINK_REGEX =
-    Regex("""#@([A-Za-z][A-Za-z0-9_]{1,31})/(\d+)""")
+    Regex("""#@([A-Za-z][A-Za-z0-9_]{1,31})/(\d+)""", RegexOption.IGNORE_CASE)
   private val HANDLE_HASH_REGEX =
-    Regex("""#@([A-Za-z][A-Za-z0-9_]{1,31})(?![A-Za-z0-9_])""")
+    Regex("""#@([A-Za-z][A-Za-z0-9_]{1,31})(?![A-Za-z0-9_])""", RegexOption.IGNORE_CASE)
   private val BARE_MENTION_POST_REGEX =
-    Regex("""^@([A-Za-z][A-Za-z0-9_]{1,31})(?:/(\d+))?$""")
-  private val INVITE_HASH_REGEX =
-    Regex("""#join=([A-Za-z0-9_\-]{3,128})""")
+    Regex("""^@([A-Za-z][A-Za-z0-9_]{1,31})(?:/(\d+))?$""", RegexOption.IGNORE_CASE)
+  private val INVITE_PARAM_REGEX =
+    Regex("""(?:[#?&]join=|/chats/invite/)([A-Za-z0-9_-]{4,128})""", RegexOption.IGNORE_CASE)
+  private val INVITE_TME_PLUS_REGEX =
+    Regex("""(?:https?://)?t\.me/\+([A-Za-z0-9_-]{4,128})""", RegexOption.IGNORE_CASE)
+  private val BARE_JOIN_REGEX =
+    Regex("""^join=([A-Za-z0-9_-]{4,128})""", RegexOption.IGNORE_CASE)
+
+  fun trimTrailingPunctuation(raw: String): String =
+    raw.trim().trimEnd(*TRAILING_PUNCT_CHARS)
+
+  fun extractInviteCode(raw: String): String {
+    val trimmed = trimTrailingPunctuation(raw)
+    if (trimmed.isEmpty()) return ""
+    INVITE_PARAM_REGEX.find(trimmed)?.let { return trimTrailingPunctuation(it.groupValues[1]) }
+    INVITE_TME_PLUS_REGEX.find(trimmed)?.let { return trimTrailingPunctuation(it.groupValues[1]) }
+    BARE_JOIN_REGEX.find(trimmed)?.let { return trimTrailingPunctuation(it.groupValues[1]) }
+    return trimmed
+      .substringAfter("#join=", missingDelimiterValue = trimmed)
+      .substringAfter("?join=", missingDelimiterValue = trimmed)
+      .substringBefore('&')
+      .substringBefore('#')
+      .trimEnd(*TRAILING_PUNCT_CHARS)
+      .trim()
+  }
 
   fun parseAd(ad: AdDto): ParsedTarget {
     val kind = ad.targetKind?.trim()?.lowercase()
-    val handle = ad.targetHandle?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }
-    val invite = ad.targetInviteCode?.trim()?.substringAfter("#join=")?.takeIf { it.isNotBlank() }
+    val rawHandle = ad.targetUsername?.takeIf { it.isNotBlank() } ?: ad.targetHandle
+    val handle = rawHandle?.trim()?.removePrefix("@")?.let { trimTrailingPunctuation(it) }?.takeIf { it.isNotBlank() }
+    val inviteRaw = ad.targetInviteCode?.trim()?.takeIf { it.isNotBlank() }
+    val invite = inviteRaw?.let { extractInviteCode(it) }?.takeIf { it.isNotBlank() }
     if (kind == "invite" && invite != null) {
       return ParsedTarget.Invite(invite)
     }
-    if (kind == "mention" && handle != null) {
-      return ParsedTarget.Mention(handle)
+    if ((kind == "mention" || kind == "channel_post" || kind == "username") && handle != null) {
+      return ParsedTarget.Mention(handle, ad.targetPostId?.takeIf { it > 0L })
+    }
+    if (invite != null) {
+      return ParsedTarget.Invite(invite)
+    }
+    if (handle != null) {
+      return ParsedTarget.Mention(handle, ad.targetPostId?.takeIf { it > 0L })
     }
     return parseRawUrl(ad.targetUrl)
   }
 
   fun parseRawUrl(raw: String): ParsedTarget {
-    val trimmed = raw.trim()
+    val trimmed = trimTrailingPunctuation(raw)
     if (trimmed.isEmpty()) return ParsedTarget.External("")
 
-    INVITE_HASH_REGEX.find(trimmed)?.let { m ->
-      return ParsedTarget.Invite(m.groupValues[1])
+    INVITE_PARAM_REGEX.find(trimmed)?.let { m ->
+      val code = trimTrailingPunctuation(m.groupValues[1])
+      if (code.isNotEmpty()) return ParsedTarget.Invite(code)
+    }
+    INVITE_TME_PLUS_REGEX.find(trimmed)?.let { m ->
+      val code = trimTrailingPunctuation(m.groupValues[1])
+      if (code.isNotEmpty()) return ParsedTarget.Invite(code)
+    }
+    BARE_JOIN_REGEX.find(trimmed)?.let { m ->
+      val code = trimTrailingPunctuation(m.groupValues[1])
+      if (code.isNotEmpty()) return ParsedTarget.Invite(code)
     }
     POST_PERMALINK_REGEX.find(trimmed)?.let { m ->
-      return ParsedTarget.Mention(m.groupValues[1], m.groupValues[2].toLongOrNull())
+      return ParsedTarget.Mention(
+        trimTrailingPunctuation(m.groupValues[1]),
+        m.groupValues[2].toLongOrNull()?.takeIf { it > 0L },
+      )
     }
     HANDLE_HASH_REGEX.find(trimmed)?.let { m ->
-      return ParsedTarget.Mention(m.groupValues[1], null)
+      return ParsedTarget.Mention(trimTrailingPunctuation(m.groupValues[1]), null)
     }
     BARE_MENTION_POST_REGEX.matchEntire(trimmed)?.let { m ->
-      return ParsedTarget.Mention(m.groupValues[1], m.groupValues[2].toLongOrNull())
-    }
-    if (trimmed.startsWith("join=", ignoreCase = true)) {
-      val code = trimmed.removePrefix("join=").trim()
-      if (code.isNotEmpty()) return ParsedTarget.Invite(code)
+      return ParsedTarget.Mention(
+        trimTrailingPunctuation(m.groupValues[1]),
+        m.groupValues[2].toLongOrNull()?.takeIf { it > 0L },
+      )
     }
     val safeUrl = Formatters.resolveMediaUrl(trimmed) ?: trimmed
     return ParsedTarget.External(safeUrl)

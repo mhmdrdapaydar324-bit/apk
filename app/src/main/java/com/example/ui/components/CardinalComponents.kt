@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
 import android.util.Log
+import android.util.LruCache
 import android.widget.Toast
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
@@ -15,6 +16,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -59,6 +61,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextGeometricTransform
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -72,10 +75,13 @@ import coil.compose.AsyncImagePainter
 import coil.request.ImageRequest
 import com.example.data.model.MediaDto
 import com.example.ui.theme.*
+import com.example.util.AdTargetParser
 import com.example.util.Formatters
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Displays Blue Official Verification Badge and/or Yellow Premium Checkmark Badge.
@@ -176,14 +182,36 @@ fun PremiumYellowBadge(size: Dp = 16.dp) {
   )
 }
 
+private val dataUriBitmapCache = LruCache<String, ImageBitmap>(32)
+
 fun decodeDataUriImageBitmap(url: String?): ImageBitmap? {
   if (url == null || !url.startsWith("data:image/", ignoreCase = true)) return null
-  return runCatching {
+  dataUriBitmapCache.get(url)?.let { return it }
+  val decoded = runCatching {
     val commaIdx = url.indexOf(',')
     if (commaIdx <= 0) return null
     val bytes = Base64.decode(url.substring(commaIdx + 1), Base64.DEFAULT)
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
   }.getOrNull()
+  if (decoded != null) {
+    dataUriBitmapCache.put(url, decoded)
+  }
+  return decoded
+}
+
+@Composable
+fun rememberDataUriImageBitmap(url: String?): ImageBitmap? {
+  val isDataUri = !url.isNullOrBlank() && url.startsWith("data:image/", ignoreCase = true)
+  val cached = remember(url) { if (isDataUri) dataUriBitmapCache.get(url) else null }
+  val state = produceState<ImageBitmap?>(initialValue = cached, key1 = url) {
+    if (!isDataUri) {
+      value = null
+      return@produceState
+    }
+    if (value != null) return@produceState
+    value = withContext(Dispatchers.Default) { decodeDataUriImageBitmap(url) }
+  }
+  return state.value
 }
 
 enum class AvatarRingStyle { NONE, BLUE, GOLD, DUAL }
@@ -278,7 +306,7 @@ fun CardinalAvatar(
   val downloadedHeavy = LocalDownloadedHeavyAvatars.current
   val onMarkHeavyDownloaded = LocalOnMarkHeavyAvatarDownloaded.current
   val resolvedUrl = remember(avatarUrl) { Formatters.resolveMediaUrl(avatarUrl) }
-  val dataBitmap = remember(resolvedUrl) { decodeDataUriImageBitmap(resolvedUrl) }
+  val dataBitmap = rememberDataUriImageBitmap(resolvedUrl)
   var sessionRequestedHeavyLoad by remember(resolvedUrl) { mutableStateOf(false) }
   val userRequestedHeavyLoad =
     sessionRequestedHeavyLoad || (!resolvedUrl.isNullOrBlank() && resolvedUrl in downloadedHeavy)
@@ -483,7 +511,6 @@ private fun CardinalAvatarInner(
             .data(resolvedUrl)
             .memoryCacheKey("${resolvedUrl}_${targetPx}")
             .size(targetPx, targetPx)
-            .allowHardware(false)
             .crossfade(false)
             .build()
         }
@@ -995,7 +1022,7 @@ fun LinkMediaCard(
     var imgLoading by remember(safeMediaUrl) { mutableStateOf(true) }
     var imgError by remember(safeMediaUrl) { mutableStateOf(false) }
     var retryKey by remember(safeMediaUrl) { mutableIntStateOf(0) }
-    val dataBitmap = remember(safeMediaUrl) { decodeDataUriImageBitmap(safeMediaUrl) }
+    val dataBitmap = rememberDataUriImageBitmap(safeMediaUrl)
 
     Box(
       modifier =
@@ -1021,7 +1048,6 @@ fun LinkMediaCard(
           remember(safeMediaUrl, retryKey, context) {
             ImageRequest.Builder(context)
               .data(safeMediaUrl)
-              .allowHardware(false)
               .crossfade(200)
               .setParameter("retry_key", retryKey)
               .build()
@@ -1268,7 +1294,31 @@ fun LinkMediaCard(
 }
 
 @Composable
-private fun MediaLightboxDialog(
+fun AvatarLightboxDialog(
+  imageUrl: String,
+  title: String,
+  onDismiss: () -> Unit,
+) {
+  val context = LocalContext.current
+  @Suppress("DEPRECATION")
+  val clipboard = LocalClipboardManager.current
+  val safeUrl = remember(imageUrl) { Formatters.resolveMediaUrl(imageUrl) ?: imageUrl }
+  MediaLightboxDialog(
+    url = safeUrl,
+    title = title,
+    onDismiss = onDismiss,
+    onCopyLink = {
+      clipboard.setText(AnnotatedString(safeUrl))
+      Toast.makeText(context, "لینک تصویر کپی شد.", Toast.LENGTH_SHORT).show()
+    },
+    onOpenExternal = {
+      runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))) }
+    },
+  )
+}
+
+@Composable
+fun MediaLightboxDialog(
   url: String,
   title: String,
   onDismiss: () -> Unit,
@@ -1277,15 +1327,17 @@ private fun MediaLightboxDialog(
 ) {
   var scale by remember { mutableFloatStateOf(1f) }
   var offset by remember { mutableStateOf(Offset.Zero) }
+  var dismissDragY by remember { mutableFloatStateOf(0f) }
 
   Dialog(
     onDismissRequest = onDismiss,
     properties = DialogProperties(usePlatformDefaultWidth = false),
   ) {
+    val bgAlpha = (0.96f - (kotlin.math.abs(dismissDragY) / 900f).coerceIn(0f, 0.45f))
     Box(
       modifier =
         Modifier.fillMaxSize()
-          .background(Color.Black.copy(alpha = 0.96f))
+          .background(Color.Black.copy(alpha = bgAlpha))
           .systemBarsPadding()
     ) {
       Box(
@@ -1298,20 +1350,37 @@ private fun MediaLightboxDialog(
                     scale = 1f
                     offset = Offset.Zero
                   } else {
-                    scale = 2.4f
+                    scale = 2.5f
                   }
                 }
               )
             }
             .pointerInput(Unit) {
+              detectVerticalDragGestures(
+                onDragEnd = {
+                  if (scale <= 1.05f && kotlin.math.abs(dismissDragY) > 180f) {
+                    onDismiss()
+                  } else {
+                    dismissDragY = 0f
+                  }
+                },
+                onDragCancel = { dismissDragY = 0f },
+                onVerticalDrag = { _, dragAmount ->
+                  if (scale <= 1.05f) {
+                    dismissDragY += dragAmount
+                  }
+                },
+              )
+            }
+            .pointerInput(Unit) {
               detectTransformGestures { _, pan, zoom, _ ->
-                val newScale = (scale * zoom).coerceIn(1f, 4f)
+                val newScale = (scale * zoom).coerceIn(1f, 5f)
                 scale = newScale
                 offset =
                   if (newScale > 1.02f) {
                     Offset(
-                      x = (offset.x + pan.x).coerceIn(-600f, 600f),
-                      y = (offset.y + pan.y).coerceIn(-600f, 600f),
+                      x = (offset.x + pan.x).coerceIn(-900f, 900f),
+                      y = (offset.y + pan.y).coerceIn(-900f, 900f),
                     )
                   } else {
                     Offset.Zero
@@ -1323,7 +1392,7 @@ private fun MediaLightboxDialog(
         val context = LocalContext.current
         var lightboxLoading by remember(url) { mutableStateOf(true) }
         var lightboxError by remember(url) { mutableStateOf(false) }
-        val dataBitmap = remember(url) { decodeDataUriImageBitmap(url) }
+        val dataBitmap = rememberDataUriImageBitmap(url)
 
         if (dataBitmap != null) {
           lightboxLoading = false
@@ -1337,7 +1406,7 @@ private fun MediaLightboxDialog(
                 scaleX = scale
                 scaleY = scale
                 translationX = offset.x
-                translationY = offset.y
+                translationY = offset.y + dismissDragY
               },
           )
         } else {
@@ -1345,7 +1414,6 @@ private fun MediaLightboxDialog(
             remember(url, context) {
               ImageRequest.Builder(context)
                 .data(url)
-                .allowHardware(false)
                 .crossfade(200)
                 .build()
             }
@@ -1362,7 +1430,7 @@ private fun MediaLightboxDialog(
                 scaleX = scale
                 scaleY = scale
                 translationX = offset.x
-                translationY = offset.y
+                translationY = offset.y + dismissDragY
               },
           )
         }
@@ -1421,10 +1489,18 @@ private fun MediaLightboxDialog(
   }
 }
 
-private val INVITE_CODE_REGEX = Regex("""#join=([A-Za-z0-9_-]{6,64})""")
+private val INVITE_CODE_REGEX =
+  Regex(
+    """(?:https?://[^\s<>"']+(?:[#?&]join=)|(?<![A-Za-z0-9_])[#?]join=)([A-Za-z0-9_-]{4,64})""",
+    RegexOption.IGNORE_CASE,
+  )
 
 fun extractInviteCodesFromBody(body: String): List<String> =
-  INVITE_CODE_REGEX.findAll(body).map { it.groupValues[1] }.distinct().toList()
+  INVITE_CODE_REGEX.findAll(body)
+    .map { AdTargetParser.trimTrailingPunctuation(it.groupValues[1]) }
+    .filter { it.isNotBlank() }
+    .distinct()
+    .toList()
 
 fun extractGlassLinksFromBody(body: String): List<Pair<String, String>> =
   com.example.util.GlassButtonParser.parse(body).buttons.map { it.label to it.url }
@@ -1446,6 +1522,7 @@ fun RichMessageText(
   onHashtagClick: (String) -> Unit = {},
   onPermalinkClick: ((handle: String, postId: Long) -> Unit)? = null,
   onPlainTextClick: () -> Unit = {},
+  onDoubleTap: (() -> Unit)? = null,
   onLongPress: () -> Unit = {},
   highlightUsername: String? = null,
   modifier: Modifier = Modifier,
@@ -1498,7 +1575,11 @@ fun RichMessageText(
               return@detectTapGestures
             }
             val charOffset = layout.getOffsetForPosition(tapOffset)
-            val ann = annotated.getStringAnnotations(charOffset, charOffset).firstOrNull()
+            val ann =
+              annotated.getStringAnnotations(charOffset, charOffset).firstOrNull()
+                ?: if (charOffset > 0) {
+                  annotated.getStringAnnotations(charOffset - 1, charOffset - 1).firstOrNull()
+                } else null
             when (ann?.tag) {
               "SPOILER" -> {
                 val idx = ann.item.toIntOrNull()
@@ -1525,20 +1606,28 @@ fun RichMessageText(
               else -> onPlainTextClick()
             }
           },
+          onDoubleTap = onDoubleTap?.let { cb -> { cb() } },
           onLongPress = { onLongPress() },
         )
       },
   )
 }
 
-// Supports 2..32 char @mentions, ZWNJ-aware #hashtags, *italic*, __underline__, ~~strike~~, `code`, ```block```, ||spoiler||, and > quote
+// Supports 2..32 char @mentions, bare #join/?join invites BEFORE #hashtags, ZWNJ-aware #hashtags,
+// *italic* and legacy __italic__, ~~strike~~, `code`, ```block```, ||spoiler||, and > quote.
 private val RICH_TOKEN_REGEX =
   Regex(
-    """```(?:[a-zA-Z0-9_+-]*\n)?([\s\S]*?)```|`([^`\n]{1,300})`|https?://[^\s<]+|\|\|([^\n|]{1,400})\|\||\*\*([^\n*]{1,500})\*\*|(?<!\*)\*([^\s*\n][^\n*]{0,498})\*(?!\*)|__([^\n_]{1,500})__|~~([^\n~]{1,500})~~|(?<![a-zA-Z0-9._%+-])@([a-zA-Z][a-zA-Z0-9_]{1,31})(?![a-zA-Z0-9_])|(?<![\p{L}\p{N}_\u200C])#([\p{L}\p{N}_\u200C]{2,80})"""
+    """```(?:[a-zA-Z0-9_+-]*\n)?([\s\S]*?)```|`([^`\n]{1,300})`|https?://[^\s<]+|(?<![A-Za-z0-9_])[#?]join=([A-Za-z0-9_-]{4,64})|\|\|([^\n|]{1,400})\|\||\*\*([^\n*]{1,500})\*\*|(?<!\*)\*([^\s*\n][^\n*]{0,498})\*(?!\*)|__([^\n_]{1,500})__|~~([^\n~]{1,500})~~|(?<![a-zA-Z0-9._%+-])@([a-zA-Z][a-zA-Z0-9_]{1,31})(?![a-zA-Z0-9_])|(?<![\p{L}\p{N}_\u200C])#([\p{L}\p{N}_\u200C]{2,80})""",
+    RegexOption.IGNORE_CASE,
   )
 
-private val HASH_USERNAME_REGEX = Regex("""#@([a-zA-Z][a-zA-Z0-9_]{1,31})(?:/(\d+))?""")
+private val HASH_USERNAME_REGEX = Regex("""#@([a-zA-Z][a-zA-Z0-9_]{1,31})(?:/(\d+))?""", RegexOption.IGNORE_CASE)
 private val ASCII_ONLY_REGEX = Regex("""^[A-Za-z0-9_]+$""")
+private val ITALIC_SPAN_STYLE =
+  SpanStyle(
+    fontStyle = FontStyle.Italic,
+    textGeometricTransform = TextGeometricTransform(skewX = -0.22f),
+  )
 
 private fun buildRichMessageAnnotatedString(
   raw: String,
@@ -1564,13 +1653,14 @@ private fun buildRichMessageAnnotatedString(
       val token = match.value
       val codeBlockInner = match.groups[1]?.value
       val inlineCodeInner = match.groups[2]?.value
-      val spoilerInner = match.groups[3]?.value
-      val boldInner = match.groups[4]?.value
-      val starItalicInner = match.groups[5]?.value
-      val underlineInner = match.groups[6]?.value
-      val strikeInner = match.groups[7]?.value
-      val mentionUsername = match.groups[8]?.value
-      val hashtag = match.groups[9]?.value
+      val bareInviteCode = match.groups[3]?.value
+      val spoilerInner = match.groups[4]?.value
+      val boldInner = match.groups[5]?.value
+      val starItalicInner = match.groups[6]?.value
+      val legacyItalicInner = match.groups[7]?.value
+      val strikeInner = match.groups[8]?.value
+      val mentionUsername = match.groups[9]?.value
+      val hashtag = match.groups[10]?.value
 
       when {
         codeBlockInner != null -> {
@@ -1591,8 +1681,19 @@ private fun buildRichMessageAnnotatedString(
             length,
           )
         }
-        token.startsWith("http://") || token.startsWith("https://") -> {
-          val cleanUrl = Formatters.trimTrailingUrlPunctuation(token)
+        bareInviteCode != null -> {
+          val cleanCode = AdTargetParser.trimTrailingPunctuation(bareInviteCode)
+          val start = length
+          append(Formatters.ltrIsolate(token))
+          addStyle(
+            SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline),
+            start,
+            length,
+          )
+          addStringAnnotation("INVITE", cleanCode, start, length)
+        }
+        token.startsWith("http://", ignoreCase = true) || token.startsWith("https://", ignoreCase = true) -> {
+          val cleanUrl = AdTargetParser.trimTrailingPunctuation(Formatters.trimTrailingUrlPunctuation(token))
           val trailing = token.removePrefix(cleanUrl)
           val start = length
           append(cleanUrl)
@@ -1606,7 +1707,7 @@ private fun buildRichMessageAnnotatedString(
           val postId = userMatch?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
           when {
             joinMatch != null ->
-              addStringAnnotation("INVITE", joinMatch.groupValues[1], start, length)
+              addStringAnnotation("INVITE", AdTargetParser.trimTrailingPunctuation(joinMatch.groupValues[1]), start, length)
             userMatch != null && postId != null ->
               addStringAnnotation("PERMALINK", "${userMatch.groupValues[1]}/$postId", start, length)
             userMatch != null ->
@@ -1642,12 +1743,12 @@ private fun buildRichMessageAnnotatedString(
         starItalicInner != null -> {
           val start = length
           append(starItalicInner)
-          addStyle(SpanStyle(fontStyle = FontStyle.Italic), start, length)
+          addStyle(ITALIC_SPAN_STYLE, start, length)
         }
-        underlineInner != null -> {
+        legacyItalicInner != null -> {
           val start = length
-          append(underlineInner)
-          addStyle(SpanStyle(textDecoration = TextDecoration.Underline), start, length)
+          append(legacyItalicInner)
+          addStyle(ITALIC_SPAN_STYLE, start, length)
         }
         strikeInner != null -> {
           val start = length
@@ -1693,7 +1794,11 @@ private fun buildRichMessageAnnotatedString(
     }
     if (isQuote && length > quoteStart) {
       addStyle(
-        SpanStyle(fontStyle = FontStyle.Italic, color = baseColor.copy(alpha = 0.85f)),
+        SpanStyle(
+          fontStyle = FontStyle.Italic,
+          textGeometricTransform = TextGeometricTransform(skewX = -0.18f),
+          color = baseColor.copy(alpha = 0.85f),
+        ),
         quoteStart,
         length,
       )

@@ -1,9 +1,11 @@
 package com.example.data.repository
 
 import android.content.Context
+import androidx.room.withTransaction
 import com.example.data.local.*
 import com.example.data.model.*
 import com.example.data.remote.*
+import com.example.util.AdTargetParser
 import com.example.util.Formatters
 import java.io.IOException
 import java.util.Collections
@@ -479,8 +481,15 @@ class CardinalRepository(context: Context) {
   }
 
   suspend fun previewByInvite(code: String): ApiResult<PublicChatPreviewResponseDto> {
-    val cleanCode = code.substringAfter("#join=").trim()
-    return safeCall { api.previewByInvite(cleanCode) }
+    val cleanCode = AdTargetParser.extractInviteCode(code)
+    if (cleanCode.isBlank()) {
+      return ApiResult.Error(400, "INVALID_INVITE", "کد دعوت نامعتبر است.")
+    }
+    var res = safeCall { api.previewByInvite(cleanCode) }
+    if (res is ApiResult.Error && res.isRouteMissing) {
+      res = safeCall { api.previewByInviteQuery(cleanCode) }
+    }
+    return res
   }
 
   suspend fun joinChat(id: Long): ApiResult<ChatWrapperDto> {
@@ -549,7 +558,10 @@ class CardinalRepository(context: Context) {
   }
 
   suspend fun joinByInvite(code: String): ApiResult<ChatWrapperDto> {
-    val cleanCode = code.substringAfter("#join=").trim()
+    val cleanCode = AdTargetParser.extractInviteCode(code)
+    if (cleanCode.isBlank()) {
+      return ApiResult.Error(400, "INVALID_INVITE", "کد دعوت نامعتبر است.")
+    }
     var res = safeCall { api.joinByInvite(cleanCode) }
     if (res is ApiResult.Error && (res.httpCode == 503 || res.errorCode.equals("SERVICE_BUSY", ignoreCase = true))) {
       delay(500L)
@@ -925,22 +937,37 @@ class CardinalRepository(context: Context) {
   ) {
     if (messages.isEmpty()) return
     withContext(Dispatchers.IO) {
+      val ids = messages.map { it.id }.distinct()
+      val existingMap =
+        if (ids.size <= 500) {
+          messageDao.getMessagesByIds(ownerUserId, chatId, ids).associate { it.messageId to it.messageJson }
+        } else {
+          emptyMap()
+        }
       val entities =
-        messages.map { msg ->
-          CachedMessageEntity(
-            ownerUserId = ownerUserId,
-            chatId = chatId,
-            messageId = msg.id,
-            messageJson = messageAdapter.toJson(msg),
+        messages.mapNotNull { msg ->
+          val json = messageAdapter.toJson(msg)
+          if (existingMap[msg.id] == json) {
+            null
+          } else {
+            CachedMessageEntity(
+              ownerUserId = ownerUserId,
+              chatId = chatId,
+              messageId = msg.id,
+              messageJson = json,
+            )
+          }
+        }
+      if (entities.isEmpty()) return@withContext
+      db.withTransaction {
+        messageDao.upsertMessages(entities)
+        if (trimToLimit && messageDao.getMessageCount(ownerUserId, chatId) > CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT) {
+          messageDao.trimMessagesToLimit(
+            ownerUserId,
+            chatId,
+            CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT,
           )
         }
-      messageDao.upsertMessages(entities)
-      if (trimToLimit && messageDao.getMessageCount(ownerUserId, chatId) > CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT) {
-        messageDao.trimMessagesToLimit(
-          ownerUserId,
-          chatId,
-          CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT,
-        )
       }
     }
   }
@@ -1083,37 +1110,56 @@ class CardinalRepository(context: Context) {
     if (res is ApiResult.Success) {
       val sync = res.data
       prefs.updateSyncCursor(sync.latestMessageId, sync.syncTime)
-      val allMsgs = sync.newMessages + sync.updatedMessages
-      allMsgs
-        .groupBy { it.chatId }
-        .forEach { (cId, list) -> cacheMessages(uid, cId, list) }
-      if (sync.deletedMessages.isNotEmpty() || sync.deletedMessageIds.isNotEmpty()) {
-        withContext(Dispatchers.IO) {
-          val handledIds = HashSet<Long>()
-          sync.deletedMessages
+      withContext(Dispatchers.IO) {
+        db.withTransaction {
+          val allMsgs = sync.newMessages + sync.updatedMessages
+          allMsgs
             .groupBy { it.chatId }
-            .forEach { (cId, refs) ->
-              val ids = refs.map { it.id }
-              handledIds.addAll(ids)
-              messageDao.deleteMessagesInChatByIds(uid, cId, ids)
-              clearPinnedMessageIfMatches(uid, cId, ids)
+            .forEach { (cId, list) ->
+              val ids = list.map { it.id }.distinct()
+              val existing =
+                if (ids.size <= 500) {
+                  messageDao.getMessagesByIds(uid, cId, ids).associate { it.messageId to it.messageJson }
+                } else emptyMap()
+              val changed = list.mapNotNull { msg ->
+                val json = messageAdapter.toJson(msg)
+                if (existing[msg.id] == json) null
+                else CachedMessageEntity(uid, cId, msg.id, json)
+              }
+              if (changed.isNotEmpty()) {
+                messageDao.upsertMessages(changed)
+                if (messageDao.getMessageCount(uid, cId) > CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT) {
+                  messageDao.trimMessagesToLimit(uid, cId, CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT)
+                }
+              }
             }
-          val remainingIds = sync.deletedMessageIds.filter { it !in handledIds }
-          if (remainingIds.isNotEmpty()) {
-            messageDao.deleteMessagesByIds(uid, remainingIds)
-            clearPinnedMessageAcrossChats(uid, remainingIds.toHashSet())
+          if (sync.deletedMessages.isNotEmpty() || sync.deletedMessageIds.isNotEmpty()) {
+            val handledIds = HashSet<Long>()
+            sync.deletedMessages
+              .groupBy { it.chatId }
+              .forEach { (cId, refs) ->
+                val ids = refs.map { it.id }
+                handledIds.addAll(ids)
+                messageDao.deleteMessagesInChatByIds(uid, cId, ids)
+                clearPinnedMessageIfMatches(uid, cId, ids)
+              }
+            val remainingIds = sync.deletedMessageIds.filter { it !in handledIds }
+            if (remainingIds.isNotEmpty()) {
+              messageDao.deleteMessagesByIds(uid, remainingIds)
+              clearPinnedMessageAcrossChats(uid, remainingIds.toHashSet())
+            }
           }
-        }
-      }
-      // Patch synced auto-delete and theme updates into Room chat cache
-      sync.chatAutoDelete.forEach { (k, secs) ->
-        k.toLongOrNull()?.let { cId ->
-          patchCachedChat(uid, cId) { it.copy(autoDeleteSeconds = secs) }
-        }
-      }
-      sync.chatThemes.forEach { (k, theme) ->
-        k.toLongOrNull()?.let { cId ->
-          patchCachedChat(uid, cId) { it.copy(themeColor = theme) }
+          // Patch synced auto-delete and theme updates into Room chat cache
+          sync.chatAutoDelete.forEach { (k, secs) ->
+            k.toLongOrNull()?.let { cId ->
+              patchCachedChat(uid, cId) { it.copy(autoDeleteSeconds = secs) }
+            }
+          }
+          sync.chatThemes.forEach { (k, theme) ->
+            k.toLongOrNull()?.let { cId ->
+              patchCachedChat(uid, cId) { it.copy(themeColor = theme) }
+            }
+          }
         }
       }
     }

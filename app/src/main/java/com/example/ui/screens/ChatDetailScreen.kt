@@ -84,6 +84,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -94,6 +95,7 @@ import android.app.Activity
 import android.view.WindowManager
 import com.example.data.model.BadgeStatusDto
 import com.example.data.model.CardinalConstants
+import com.example.data.model.ChatDto
 import com.example.data.model.MessageDto
 import com.example.data.model.ReactionDto
 import com.example.data.model.UserDto
@@ -102,8 +104,10 @@ import com.example.ui.components.*
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.ChatViewModel
 import com.example.ui.viewmodel.MainViewModel
+import com.example.util.AdTargetParser
 import com.example.util.Formatters
 import com.example.util.GlassButtonParser
+import com.example.util.ParsedTarget
 import com.example.util.effectiveIsVerifiedBlue
 import com.example.util.hasVipOrOfficialBadge
 import com.example.util.isSavedChat
@@ -154,6 +158,7 @@ fun ChatDetailScreen(
   val activeThemeKey = mainState.chatThemes[effectiveChatId] ?: chat?.themeColor ?: "default"
   val activeThemeSpec = remember(activeThemeKey) { CardinalChatThemes.forKey(activeThemeKey) }
   val effectiveAutoDelete = mainState.chatAutoDelete[effectiveChatId] ?: chat?.autoDeleteSeconds ?: 0
+  val uniqueMessages = remember(state.messages) { state.messages.distinctBy { it.id } }
   val listState = rememberLazyListState()
 
   var showTopMenu by remember { mutableStateOf(false) }
@@ -182,7 +187,8 @@ fun ChatDetailScreen(
   var highlightedMessageId by remember(chatId) { mutableStateOf<Long?>(null) }
   var pinDialogTarget by remember(chatId) { mutableStateOf<MessageDto?>(null) }
   var showBulkDeleteConfirm by remember(chatId) { mutableStateOf(false) }
-  var draftFieldValue by remember(chatId) { mutableStateOf(TextFieldValue("")) }
+  val draftTextRef = remember(chatId) { DraftTextRef() }
+  var clearDraftSignal by remember(chatId) { mutableIntStateOf(0) }
   var isExiting by remember(chatId) { mutableStateOf(false) }
   var failedMessageActionTarget by remember(chatId) { mutableStateOf<MessageDto?>(null) }
   var searchMatchIndex by remember(chatId) { mutableIntStateOf(0) }
@@ -209,6 +215,12 @@ fun ChatDetailScreen(
     holdingHeightForImeOpen = false
   }
 
+  BackHandler(enabled = showSearchBar) {
+    showSearchBar = false
+    searchQuery = ""
+    viewModel.clearSearch()
+  }
+
   val keyboardControllerForReply = LocalSoftwareKeyboardController.current
   LaunchedEffect(state.replyTo?.id) {
     if (state.replyTo != null && !state.isPreview && !isSupportBot) {
@@ -228,7 +240,7 @@ fun ChatDetailScreen(
       searchMatchIndex = 0
       val firstId = matches.first().id
       viewModel.jumpToMessage(firstId) { foundId ->
-        val idx = state.messages.distinctBy { it.id }.indexOfFirst { it.id == foundId }
+        val idx = uniqueMessages.indexOfFirst { it.id == foundId }
         if (idx >= 0) {
           scope.launch {
             listState.animateScrollToItem(idx)
@@ -247,7 +259,7 @@ fun ChatDetailScreen(
     searchMatchIndex = wrapped
     val targetId = searchMatches[wrapped].id
     viewModel.jumpToMessage(targetId) { foundId ->
-      val idx = state.messages.distinctBy { it.id }.indexOfFirst { it.id == foundId }
+      val idx = uniqueMessages.indexOfFirst { it.id == foundId }
       if (idx >= 0) {
         scope.launch {
           listState.animateScrollToItem(idx)
@@ -329,7 +341,7 @@ fun ChatDetailScreen(
     if (initialJumpMessageId != null && initialJumpMessageId > 0L) {
       delay(220L)
       viewModel.jumpToMessage(initialJumpMessageId) { foundId ->
-        val idx = state.messages.distinctBy { it.id }.indexOfFirst { it.id == foundId }
+        val idx = uniqueMessages.indexOfFirst { it.id == foundId }
         if (idx >= 0) {
           scope.launch {
             listState.animateScrollToItem(idx)
@@ -342,9 +354,9 @@ fun ChatDetailScreen(
   }
 
   val selectedMessagesList =
-    remember(state.messages, selectedMessageIds) {
+    remember(uniqueMessages, selectedMessageIds) {
       if (selectedMessageIds.isEmpty()) emptyList()
-      else state.messages.filter { it.id in selectedMessageIds }.distinctBy { it.id }
+      else uniqueMessages.filter { it.id in selectedMessageIds }
     }
   val deletableSelectedIds =
     remember(selectedMessagesList, chat?.myRole, chat?.myPermissions) {
@@ -383,32 +395,7 @@ fun ChatDetailScreen(
   }
 
   LaunchedEffect(state.draftText) {
-    if (state.draftText != draftFieldValue.text) {
-      draftFieldValue = TextFieldValue(state.draftText, TextRange(state.draftText.length))
-    }
-  }
-
-  fun applyMarkdownFormat(prefix: String, suffix: String, placeholder: String) {
-    val currentText = draftFieldValue.text
-    val sel = draftFieldValue.selection
-    val start = sel.min.coerceIn(0, currentText.length)
-    val end = sel.max.coerceIn(start, currentText.length)
-    val selected = currentText.substring(start, end)
-    val inner = selected.ifEmpty { placeholder }
-    val inserted = "$prefix$inner$suffix"
-    val newText = currentText.substring(0, start) + inserted + currentText.substring(end)
-    if (newText.length <= 4096) {
-      val newSelStart = start + prefix.length
-      val newSelEnd = newSelStart + inner.length
-      draftFieldValue =
-        TextFieldValue(
-          text = newText,
-          selection =
-            if (selected.isEmpty()) TextRange(newSelStart, newSelEnd)
-            else TextRange(start + inserted.length),
-        )
-      viewModel.onDraftChanged(newText)
-    }
+    draftTextRef.text = state.draftText
   }
 
   LaunchedEffect(mainState.bannerMessage) {
@@ -474,11 +461,10 @@ fun ChatDetailScreen(
   var lastSeenTopIds by remember(chatId) { mutableStateOf<Set<Long>>(emptySet()) }
 
   val unreadDividerMessageId =
-    remember(state.messages, state.sessionUnreadAfterId, state.sessionUnreadCount, state.isPreview) {
+    remember(uniqueMessages, state.sessionUnreadAfterId, state.sessionUnreadCount, state.isPreview) {
       val afterId = state.sessionUnreadAfterId ?: return@remember null
       if (state.isPreview || state.sessionUnreadCount <= 0) return@remember null
-      state.messages
-        .distinctBy { it.id }
+      uniqueMessages
         .filter { !it.isMine && it.id > afterId }
         .minByOrNull { it.id }
         ?.id
@@ -488,9 +474,9 @@ fun ChatDetailScreen(
     if (isNearBottom) pendingNewCount = 0
   }
 
-  LaunchedEffect(state.pendingScrollToMessageId, state.messages) {
+  LaunchedEffect(state.pendingScrollToMessageId, uniqueMessages) {
     val targetId = state.pendingScrollToMessageId ?: return@LaunchedEffect
-    val idx = state.messages.distinctBy { it.id }.indexOfFirst { it.id == targetId }
+    val idx = uniqueMessages.indexOfFirst { it.id == targetId }
     if (idx >= 0) {
       listState.scrollToItem(idx)
       highlightedMessageId = targetId
@@ -499,11 +485,11 @@ fun ChatDetailScreen(
     }
   }
 
-  val newestMessageId = state.messages.firstOrNull()?.id
-  val newestMessageIsMine = state.messages.firstOrNull()?.isMine == true
-  LaunchedEffect(chatId, state.isLoadingInitial, state.messages.size, newestMessageId, showSearchBar) {
+  val newestMessageId = uniqueMessages.firstOrNull()?.id
+  val newestMessageIsMine = uniqueMessages.firstOrNull()?.isMine == true
+  LaunchedEffect(chatId, state.isLoadingInitial, uniqueMessages.size, newestMessageId, showSearchBar) {
     if (showSearchBar || state.searchResults != null) return@LaunchedEffect
-    val currentMessages = state.messages.distinctBy { it.id }
+    val currentMessages = uniqueMessages
     if (currentMessages.isEmpty()) return@LaunchedEffect
 
     if (!hasDoneInitialScroll && !state.isLoadingInitial) {
@@ -631,7 +617,7 @@ fun ChatDetailScreen(
         }
       }
       chat?.type == "group" -> {
-        val online = mainState.groupOnlineCounts[chatId] ?: chat.onlineCount ?: 0
+        val online = mainState.groupOnlineCounts[effectiveChatId] ?: chat.onlineCount ?: 0
         buildString {
           append("${Formatters.formatInt(chat.memberCount)} عضو")
           if (online > 0) {
@@ -672,10 +658,12 @@ fun ChatDetailScreen(
 
     Box(
       modifier =
-        Modifier.fillMaxSize().pointerInput(chatId, maxWidthPx) {
+        Modifier.fillMaxSize().pointerInput(effectiveChatId, maxWidthPx) {
           val touchSlop = viewConfiguration.touchSlop
+          val edgeThresholdPx = with(density) { 32.dp.toPx() }
           awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
+            if (down.position.x > edgeThresholdPx) return@awaitEachGesture
             var dxAccum = 0f
             var dyAccum = 0f
             var locked = false
@@ -925,7 +913,15 @@ fun ChatDetailScreen(
                 verticalAlignment = Alignment.CenterVertically,
               ) {
                 IconButton(
-                  onClick = { performBack(fromSwipe = false) },
+                  onClick = {
+                    if (showSearchBar) {
+                      showSearchBar = false
+                      searchQuery = ""
+                      viewModel.clearSearch()
+                    } else {
+                      performBack(fromSwipe = false)
+                    }
+                  },
                   modifier = Modifier.testTag("chat_back_button"),
                 ) {
                   Icon(
@@ -1240,8 +1236,7 @@ fun ChatDetailScreen(
                       viewModel.clearSearch()
                     }
                     viewModel.jumpToMessage(pinned.id) { foundId ->
-                      val activeList = state.messages.distinctBy { it.id }
-                      val targetIdx = activeList.indexOfFirst { it.id == foundId }
+                      val targetIdx = uniqueMessages.indexOfFirst { it.id == foundId }
                       if (targetIdx >= 0) {
                         scope.launch {
                           listState.animateScrollToItem(targetIdx)
@@ -1554,394 +1549,51 @@ fun ChatDetailScreen(
             }
           }
 
-          AnimatedVisibility(visible = showFormattingBar) {
-            Column(modifier = Modifier.fillMaxWidth().background(extColors.topBarBackground)) {
-              HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
-              Row(
-                modifier =
-                  Modifier.fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-              ) {
-                AssistChip(
-                  onClick = { applyMarkdownFormat("||", "||", "متن مخفی") },
-                  label = { Text("اسپویلر") },
-                  leadingIcon = {
-                    Icon(
-                      Icons.Default.VisibilityOff,
-                      contentDescription = null,
-                      modifier = Modifier.size(16.dp),
-                    )
-                  },
-                  modifier = Modifier.testTag("format_spoiler_chip"),
-                )
-                AssistChip(
-                  onClick = { applyMarkdownFormat("**", "**", "متن پررنگ") },
-                  label = { Text("پررنگ") },
-                  leadingIcon = {
-                    Icon(
-                      Icons.Default.FormatBold,
-                      contentDescription = null,
-                      modifier = Modifier.size(16.dp),
-                    )
-                  },
-                )
-                AssistChip(
-                  onClick = { applyMarkdownFormat("__", "__", "متن مورب") },
-                  label = { Text("مورب") },
-                  leadingIcon = {
-                    Icon(
-                      Icons.Default.FormatItalic,
-                      contentDescription = null,
-                      modifier = Modifier.size(16.dp),
-                    )
-                  },
-                )
-                AssistChip(
-                  onClick = { applyMarkdownFormat("~~", "~~", "خط‌خورده") },
-                  label = { Text("خط‌خورده") },
-                  leadingIcon = {
-                    Icon(
-                      Icons.Default.FormatStrikethrough,
-                      contentDescription = null,
-                      modifier = Modifier.size(16.dp),
-                    )
-                  },
-                )
-                AssistChip(
-                  onClick = { applyMarkdownFormat("`", "`", "code") },
-                  label = { Text("کد") },
-                  leadingIcon = {
-                    Icon(
-                      Icons.Default.Code,
-                      contentDescription = null,
-                      modifier = Modifier.size(16.dp),
-                    )
-                  },
-                )
-                AssistChip(
-                  onClick = { applyMarkdownFormat("```\n", "\n```", "code") },
-                  label = { Text("بلوک کد") },
-                )
-                if (chat?.allowGlassMessages == true) {
-                  AssistChip(
-                    onClick = { applyMarkdownFormat("[", "](https://example.com)", "دکمه شیشه‌ای") },
-                    label = { Text("دکمه شیشه‌ای") },
-                    leadingIcon = {
-                      Icon(
-                        Icons.Default.OpenInNew,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                      )
-                    },
-                  )
-                }
-                if (chat != null && chat.canViewInviteLink && !chat.inviteCode.isNullOrBlank()) {
-                  AssistChip(
-                    onClick = {
-                      val inviteUrl = "${CardinalConstants.INVITE_URL_PREFIX}${chat.inviteCode}"
-                      val updated =
-                        if (draftFieldValue.text.isBlank()) inviteUrl
-                        else "${draftFieldValue.text}\n$inviteUrl"
-                      if (updated.length <= 4096) {
-                        draftFieldValue = TextFieldValue(updated, TextRange(updated.length))
-                        viewModel.onDraftChanged(updated)
-                      }
-                    },
-                    label = { Text("لینک دعوت") },
-                    leadingIcon = {
-                      Icon(
-                        Icons.Default.Link,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                      )
-                    },
-                  )
-                }
-              }
-            }
-          }
-
-          if (state.isSilentSend && state.editingMessage == null) {
-            Row(
-              modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Surface(
-                color = extColors.accentSoft,
-                shape = RoundedCornerShape(999.dp),
-                onClick = { viewModel.toggleSilentSend() },
-                modifier = Modifier.testTag("silent_send_active_pill"),
-              ) {
-                Row(
-                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                  Text(text = "🔕", fontSize = 11.sp)
-                  Text(
-                    text = "ارسال بی‌صدا فعال",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = extColors.accentText,
-                    fontWeight = FontWeight.Medium,
-                  )
-                  Icon(
-                    Icons.Default.Close,
-                    contentDescription = "لغو ارسال بی‌صدا",
-                    tint = extColors.accentText,
-                    modifier = Modifier.size(13.dp),
-                  )
-                }
-              }
-            }
-          }
-
-          HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
-          Row(
-            modifier =
-              Modifier.fillMaxWidth()
-                .background(extColors.topBarBackground)
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-          ) {
-            // 1. Start (Right in RTL): Emoji / Keyboard toggle
-            IconButton(
-              onClick = {
-                if (trayMode == InputTrayMode.EMOJI) {
-                  holdingHeightForImeOpen = true
-                  trayMode = InputTrayMode.KEYBOARD
-                  composerFocusRequester.requestFocus()
-                  keyboardController?.show()
-                } else {
-                  holdingHeightForImeOpen = false
-                  trayMode = InputTrayMode.EMOJI
-                  keyboardController?.hide()
-                }
-              },
-              modifier = Modifier.size(48.dp).testTag("chat_emoji_toggle"),
-            ) {
-              Icon(
-                imageVector =
-                  if (trayMode == InputTrayMode.EMOJI) Icons.Outlined.Keyboard
-                  else Icons.Outlined.SentimentSatisfiedAlt,
-                contentDescription = if (trayMode == InputTrayMode.EMOJI) "کیبورد" else "ایموجی",
-                tint = if (trayMode == InputTrayMode.EMOJI) extColors.accentText else extColors.textSecondary,
-                modifier = Modifier.size(24.dp),
-              )
-            }
-
-            // 2. Center: Clean rounded message input (no inner clutter icons)
-            Surface(
-              shape = RoundedCornerShape(24.dp),
-              color =
-                if (extColors.isDark) Color(0xFF14171D)
-                else extColors.groupedBackground,
-              modifier =
-                Modifier.weight(1f).pointerInput(trayMode) {
-                  awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                    if (trayMode == InputTrayMode.EMOJI) {
-                      holdingHeightForImeOpen = true
-                      trayMode = InputTrayMode.KEYBOARD
-                      composerFocusRequester.requestFocus()
-                      keyboardController?.show()
-                    }
-                  }
-                },
-            ) {
-              Box(
-                modifier =
-                  Modifier.fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                contentAlignment = Alignment.CenterStart,
-              ) {
-                if (draftFieldValue.text.isEmpty()) {
-                  Text(
-                    text = "پیام...",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = extColors.textDim,
-                  )
-                }
-                BasicTextField(
-                  value = draftFieldValue,
-                  onValueChange = { newVal ->
-                    if (newVal.text.length <= 4096) {
-                      draftFieldValue = newVal
-                      viewModel.onDraftChanged(newVal.text)
-                    }
-                  },
-                  maxLines = 5,
-                  textStyle =
-                    MaterialTheme.typography.bodyLarge.copy(color = extColors.textPrimary),
-                  cursorBrush = SolidColor(extColors.accent),
-                  modifier =
-                    Modifier.fillMaxWidth()
-                      .focusRequester(composerFocusRequester)
-                      .testTag("chat_message_input"),
-                )
-              }
-            }
-
-            // 3. End-Inner: Attach button
-            if (state.editingMessage == null) {
-              IconButton(
-                onClick = {
-                  trayMode = InputTrayMode.NONE
-                  holdingHeightForImeOpen = false
-                  showAttachSheet = true
-                },
-                modifier = Modifier.size(48.dp).testTag("chat_attach_button"),
-              ) {
-                Icon(
-                  Icons.Default.AttachFile,
-                  contentDescription = "ارسال پیوست، نظرسنجی، اسپویلر یا مخاطب",
-                  tint = extColors.textSecondary,
-                )
-              }
-            }
-
-            // 4. End-Outer: Circular accent Send button (tap sends, long-press opens send options)
-            val waitSec = state.slowModeWaitSeconds
-            val canTapSend = draftFieldValue.text.isNotBlank() && waitSec == 0
-            val sendBgColor by
-              animateColorAsState(
-                targetValue =
-                  when {
-                    canTapSend -> activeThemeSpec.sendFab
-                    waitSec > 0 -> activeThemeSpec.sendFab.copy(alpha = 0.72f)
-                    extColors.isDark -> Color(0xFF282E3A)
-                    else -> Color(0xFFDCE3EC)
-                  },
-                animationSpec = tween(durationMillis = 160),
-                label = "sendBtnBg",
-              )
-            val sendIconTint by
-              animateColorAsState(
-                targetValue =
-                  if (canTapSend) Color.White
-                  else if (extColors.isDark) Color(0xFFAEB6C4)
-                  else Color(0xFF5A6577),
-                animationSpec = tween(durationMillis = 160),
-                label = "sendBtnTint",
-              )
-            Box(contentAlignment = Alignment.Center) {
-              Box(
-                modifier =
-                  Modifier.size(48.dp)
-                    .clip(CircleShape)
-                    .combinedClickable(
-                      enabled = canTapSend || (state.editingMessage == null && draftFieldValue.text.isNotBlank()),
-                      onClick = {
-                        if (!canTapSend) return@combinedClickable
-                        showFormattingBar = false
-                        val textToSend = draftFieldValue.text
-                        val shouldClearImmediately = state.editingMessage != null || waitSec == 0
-                        if (shouldClearImmediately && textToSend.isNotBlank()) {
-                          draftFieldValue = TextFieldValue("")
-                        }
-                        viewModel.sendTextOrEdit(rawBodyOverride = textToSend)
-                        if (state.editingMessage == null && state.searchResults == null) {
-                          scope.launch { listState.animateScrollToItem(0) }
-                        }
-                      },
-                      onLongClick = {
-                        if (state.editingMessage == null) {
-                          haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                          showSendOptionsMenu = true
-                        }
-                      },
-                    )
-                    .testTag("chat_send_button"),
-                contentAlignment = Alignment.Center,
-              ) {
-                Box(
-                  modifier =
-                    Modifier.size(44.dp)
-                      .clip(CircleShape)
-                      .background(sendBgColor),
-                  contentAlignment = Alignment.Center,
-                ) {
-                  if (waitSec > 0) {
-                    Text(
-                      text = Formatters.formatInt(waitSec),
-                      color = Color.White,
-                      style = MaterialTheme.typography.labelMedium,
-                      fontWeight = FontWeight.Bold,
-                    )
-                  } else {
-                    Icon(
-                      imageVector =
-                        if (state.editingMessage != null) Icons.Default.Check
-                        else Icons.AutoMirrored.Filled.Send,
-                      contentDescription = "ارسال",
-                      tint = sendIconTint,
-                      modifier = Modifier.size(20.dp),
-                    )
-                  }
-                }
-              }
-              DropdownMenu(
-                expanded = showSendOptionsMenu,
-                onDismissRequest = { showSendOptionsMenu = false },
-              ) {
-                DropdownMenuItem(
-                  text = {
-                    Text(
-                      if (state.isSilentSend) "خاموش کردن ارسال بی‌صدا"
-                      else "ارسال بی‌صدا 🔕"
-                    )
-                  },
-                  leadingIcon = {
-                    Icon(
-                      if (state.isSilentSend) Icons.Outlined.NotificationsActive
-                      else Icons.Outlined.NotificationsOff,
-                      contentDescription = null,
-                    )
-                  },
-                  onClick = {
-                    showSendOptionsMenu = false
-                    viewModel.toggleSilentSend()
-                  },
-                )
-                if (draftFieldValue.text.isNotBlank()) {
-                  DropdownMenuItem(
-                    text = { Text("ارسال زمان‌بندی‌شده ⏰") },
-                    leadingIcon = {
-                      Icon(Icons.Outlined.Schedule, contentDescription = null)
-                    },
-                    onClick = {
-                      showSendOptionsMenu = false
-                      trayMode = InputTrayMode.NONE
-                      holdingHeightForImeOpen = false
-                      showSchedulePicker = true
-                    },
-                  )
-                }
-              }
-            }
-          }
-
-          UnifiedInputTray(
+          ChatComposerBar(
+            chatId = effectiveChatId,
+            chat = chat,
+            initialDraft = state.draftText,
+            clearDraftSignal = clearDraftSignal,
+            isEditing = state.editingMessage != null,
+            isSilentSend = state.isSilentSend,
+            slowModeWaitSeconds = state.slowModeWaitSeconds,
+            showFormattingBar = showFormattingBar,
+            showSendOptionsMenu = showSendOptionsMenu,
             trayMode = trayMode,
             holdingHeightForImeOpen = holdingHeightForImeOpen,
             savedImeHeightPx = savedImeHeightPx,
             recentEmojis = recentEmojis,
-            onEmojiSelected = { emoji ->
-              val updated = insertEmojiAtCursor(draftFieldValue, emoji)
-              if (updated.text.length <= 4096) {
-                draftFieldValue = updated
-                viewModel.onDraftChanged(updated.text)
+            composerFocusRequester = composerFocusRequester,
+            sendFabColor = activeThemeSpec.sendFab,
+            onDraftSnapshot = { text ->
+              draftTextRef.text = text
+              viewModel.onDraftChanged(text)
+            },
+            onSend = { textToSend ->
+              showFormattingBar = false
+              val isEditing = state.editingMessage != null
+              viewModel.sendTextOrEdit(rawBodyOverride = textToSend)
+              if (!isEditing && state.searchResults == null) {
+                scope.launch { listState.animateScrollToItem(0) }
               }
-              mainViewModel.recordRecentEmoji(emoji)
             },
-            onBackspace = {
-              val updated = deleteGraphemeAtCursor(draftFieldValue)
-              draftFieldValue = updated
-              viewModel.onDraftChanged(updated.text)
+            onOpenSchedulePicker = {
+              trayMode = InputTrayMode.NONE
+              holdingHeightForImeOpen = false
+              showSchedulePicker = true
             },
+            onSetShowSendOptionsMenu = { showSendOptionsMenu = it },
+            onToggleSilentSend = { viewModel.toggleSilentSend() },
+            onOpenAttachSheet = {
+              trayMode = InputTrayMode.NONE
+              holdingHeightForImeOpen = false
+              showAttachSheet = true
+            },
+            onTrayModeChange = { nextMode, holdHeight ->
+              trayMode = nextMode
+              holdingHeightForImeOpen = holdHeight
+            },
+            onRecordRecentEmoji = { emoji -> mainViewModel.recordRecentEmoji(emoji) },
           )
         } else if (isSupportBot) {
           Column(modifier = Modifier.fillMaxWidth().background(extColors.topBarBackground)) {
@@ -2001,10 +1653,7 @@ fun ChatDetailScreen(
         modifier = Modifier.fillMaxSize(),
       )
 
-      val displayedMessages =
-        remember(state.messages) {
-          state.messages.distinctBy { it.id }
-        }
+      val displayedMessages = uniqueMessages
 
       LaunchedEffect(effectiveChatId, state.isPreview, chat?.type, unreadMentionIds) {
         if (state.isPreview || chat?.type != "group" || unreadMentionIds.isEmpty()) return@LaunchedEffect
@@ -2176,6 +1825,7 @@ fun ChatDetailScreen(
                 messageFontSizeSp = messageFontSize,
                 signMessages = chat?.signMessages == true,
                 allowGlassMessages = chat?.allowGlassMessages == true,
+                protectContent = chat?.protectContent == true,
                 canReply = canSendMessage && !isSupportBot && msg.id > 0L,
                 canClosePoll = canClosePoll,
                 isFirstInGroup = isFirstInGroup,
@@ -2220,6 +1870,14 @@ fun ChatDetailScreen(
                 onReactionToggle = { emoji ->
                   if (!state.isPreview && msg.id > 0L) viewModel.toggleReaction(msg.id, emoji)
                 },
+                onQuickReact =
+                  if (!state.isPreview && msg.id > 0L && !msg.isDeleted) {
+                    { viewModel.toggleReaction(msg.id, "❤️") }
+                  } else null,
+                onQuickForward =
+                  if (!state.isPreview && chat?.type == "channel" && !msg.isDeleted && chat.protectContent != true && msg.id > 0L) {
+                    { forwardMessageIds = listOf(msg.id) }
+                  } else null,
                 onUsernameClick = { uname ->
                   mainViewModel.resolveUsername(uname) { targetChatId, postId, isPreviewTarget ->
                     if (onOpenChatAtMessage != null) {
@@ -2269,10 +1927,30 @@ fun ChatDetailScreen(
                     viewModel.searchMessages(tag)
                   }
                 },
-                onInviteCodeClick = { code -> mainViewModel.openInvitePreview(code) },
+                onInviteCodeClick = { code ->
+                  mainViewModel.openInvitePreview(code) { id -> onOpenChat(id) }
+                },
                 onUrlClick = { url ->
-                  val safeUrl = Formatters.resolveMediaUrl(url) ?: url
-                  runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))) }
+                  when (val target = AdTargetParser.parseRawUrl(url)) {
+                    is ParsedTarget.Invite ->
+                      mainViewModel.openInvitePreview(target.code) { id -> onOpenChat(id) }
+                    is ParsedTarget.Mention ->
+                      mainViewModel.resolveUsername(target.handle, target.postId) { targetChatId, postId, isPreviewTarget ->
+                        if (onOpenChatAtMessage != null) {
+                          onOpenChatAtMessage(targetChatId, postId, isPreviewTarget)
+                        } else {
+                          onOpenChat(targetChatId)
+                        }
+                      }
+                    is ParsedTarget.External -> {
+                      val safeUrl = Formatters.resolveMediaUrl(target.url) ?: target.url
+                      runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))) }
+                    }
+                    null -> {
+                      val safeUrl = Formatters.resolveMediaUrl(url) ?: url
+                      runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))) }
+                    }
+                  }
                 },
                 onContactClick = { contactUserId ->
                   if (!state.isPreview && contactUserId > 0L) {
@@ -2596,13 +2274,13 @@ fun ChatDetailScreen(
           headlineContent = { Text("ارسال زمان‌بندی‌شده ⏰") },
           supportingContent = {
             Text(
-              if (draftFieldValue.text.isNotBlank()) "انتخاب زمان ارسال برای متن فعلی"
+              if (draftTextRef.text.isNotBlank()) "انتخاب زمان ارسال برای متن فعلی"
               else "ابتدا متن پیام را بنویسید، سپس زمان را تعیین کنید"
             )
           },
           leadingContent = { SettingsIconBadge(Icons.Outlined.Schedule, Color(0xFF8B5CF6)) },
           modifier =
-            Modifier.clickable(enabled = draftFieldValue.text.isNotBlank()) {
+            Modifier.clickable(enabled = draftTextRef.text.isNotBlank()) {
               showAttachSheet = false
               showSchedulePicker = true
             }
@@ -3276,35 +2954,15 @@ fun ChatDetailScreen(
 
   val fwdIds = forwardMessageIds
   if (!fwdIds.isNullOrEmpty()) {
-    CardinalAlertDialog(
-      onDismissRequest = { forwardMessageIds = null },
-      title = {
-        Text(
-          if (fwdIds.size == 1) "بازارسال پیام به..."
-          else "بازارسال ${Formatters.formatInt(fwdIds.size)} پیام به..."
-        )
+    ForwardMessagesBottomSheet(
+      messageCount = fwdIds.size,
+      chats = mainState.chats,
+      onSelectChat = { targetChat ->
+        forwardMessageIds = null
+        if (isSelectionMode) exitSelectionMode()
+        viewModel.forwardMessages(fwdIds, targetChat.id)
       },
-      text = {
-        val forwardableChats = remember(mainState.chats) {
-          mainState.chats.filter { !it.isSupportBotChat() }
-        }
-        LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
-          items(forwardableChats, key = { it.id }) { targetChat ->
-            ListItem(
-              headlineContent = { Text(Formatters.chatDisplayTitle(targetChat)) },
-              modifier =
-                Modifier.clickable {
-                  forwardMessageIds = null
-                  if (isSelectionMode) exitSelectionMode()
-                  viewModel.forwardMessages(fwdIds, targetChat.id)
-                },
-            )
-          }
-        }
-      },
-      confirmButton = {
-        TextButton(onClick = { forwardMessageIds = null }) { Text("لغو") }
-      },
+      onDismiss = { forwardMessageIds = null },
     )
   }
 
@@ -3416,8 +3074,9 @@ fun ChatDetailScreen(
   if (showSchedulePicker) {
     ScheduleTimePickerDialog(
       onConfirmIso = { iso ->
-        val textToSend = draftFieldValue.text
-        draftFieldValue = TextFieldValue("")
+        val textToSend = draftTextRef.text
+        draftTextRef.text = ""
+        clearDraftSignal++
         viewModel.sendTextOrEdit(rawBodyOverride = textToSend, scheduledAtIso = iso)
       },
       onDismiss = { showSchedulePicker = false },
@@ -3663,6 +3322,7 @@ private fun MessageBubbleItem(
   messageFontSizeSp: Float = 15f,
   signMessages: Boolean,
   allowGlassMessages: Boolean,
+  protectContent: Boolean = false,
   canReply: Boolean,
   canClosePoll: Boolean = false,
   isFirstInGroup: Boolean = true,
@@ -3684,6 +3344,8 @@ private fun MessageBubbleItem(
   onSwipeReply: () -> Unit,
   onReplyQuoteClick: (Long) -> Unit,
   onReactionToggle: (String) -> Unit,
+  onQuickReact: (() -> Unit)? = null,
+  onQuickForward: (() -> Unit)? = null,
   onUsernameClick: (String) -> Unit,
   onPermalinkClick: ((handle: String, postId: Long) -> Unit)? = null,
   onForwardedFromClick: ((com.example.data.model.ForwardInfoDto) -> Unit)? = null,
@@ -3698,6 +3360,18 @@ private fun MessageBubbleItem(
   onClosePoll: () -> Unit = {},
 ) {
   val extColors = LocalCardinalColors.current
+  val bubbleHaptic = LocalHapticFeedback.current
+  var heartBurstTrigger by remember(message.id) { mutableIntStateOf(0) }
+  val heartBurstProgress = remember(message.id) { Animatable(0f) }
+  LaunchedEffect(heartBurstTrigger) {
+    if (heartBurstTrigger > 0) {
+      heartBurstProgress.snapTo(0f)
+      heartBurstProgress.animateTo(
+        targetValue = 1f,
+        animationSpec = tween(durationMillis = 600, easing = FastOutSlowInEasing),
+      )
+    }
+  }
 
   if (message.messageType == "system") {
     Box(
@@ -4025,45 +3699,84 @@ private fun MessageBubbleItem(
       }
     }
 
+    val showChannelQuickForward =
+      chatType == "channel" &&
+        !isSelectionMode &&
+        !message.isDeleted &&
+        !protectContent &&
+        message.messageType != "system" &&
+        onQuickForward != null
+    if (showChannelQuickForward) {
+      Box(
+        modifier =
+          Modifier.padding(end = 4.dp, bottom = 2.dp)
+            .minimumInteractiveComponentSize()
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(
+              if (extColors.isDark) Color(0xFF1F2633).copy(alpha = 0.78f)
+              else Color.Black.copy(alpha = 0.28f)
+            )
+            .clickable { onQuickForward?.invoke() }
+            .testTag("channel_quick_forward_${message.id}"),
+        contentAlignment = Alignment.Center,
+      ) {
+        Icon(
+          imageVector = Icons.Default.Forward,
+          contentDescription = "بازارسال سریع",
+          tint = Color.White,
+          modifier = Modifier.size(18.dp),
+        )
+      }
+    }
+
     Column(
       horizontalAlignment = if (isMine) Alignment.Start else Alignment.End,
-      modifier = Modifier.widthIn(min = 96.dp, max = effectiveMaxWidth),
+      modifier = Modifier.widthIn(min = 72.dp, max = effectiveMaxWidth),
     ) {
       val bubbleElevation = if (!isMine && !extColors.isDark && !isJumboEmoji) 1.dp else 0.dp
-      Surface(
-        shape = bubbleShape,
-        color = Color.Transparent,
-        shadowElevation = bubbleElevation,
-      ) {
-        Box(
-          modifier =
-            Modifier.widthIn(min = if (isJumboEmoji) 56.dp else 96.dp, max = effectiveMaxWidth)
-              .clip(bubbleShape)
-              .let { mod ->
-                if (isJumboEmoji) return@let mod
-                val withBg =
-                  if (isMine) mod.background(outgoingBrush)
-                  else mod.background(extColors.incomingBubble)
-                when {
-                  isGroupBubbleWithDualBadge ->
-                    withBg.border(1.25.dp, DUAL_BADGE_BORDER_BRUSH, bubbleShape)
-                  isGroupBubbleWithGoldBadge ->
-                    withBg.border(1.25.dp, GOLD_BADGE_BORDER_BRUSH, bubbleShape)
-                  isGroupBubbleWithBlueBadge ->
-                    withBg.border(1.25.dp, BLUE_BADGE_BORDER_SOLID, bubbleShape)
-                  else -> withBg
-                }
-              }
-              .combinedClickable(
-                onClick = { if (isSelectionMode) onToggleSelect() else onMenuClick() },
-                onLongClick = { if (isSelectionMode) onToggleSelect() else onEnterSelection() },
-              )
-              .padding(
-                horizontal = if (isJumboEmoji) 4.dp else 11.dp,
-                vertical = if (isJumboEmoji) 2.dp else 7.dp,
-              )
+      Box {
+        Surface(
+          shape = bubbleShape,
+          color = Color.Transparent,
+          shadowElevation = bubbleElevation,
         ) {
-          Column(modifier = Modifier.width(IntrinsicSize.Max)) {
+          Box(
+            modifier =
+              Modifier.widthIn(min = if (isJumboEmoji) 56.dp else 72.dp, max = effectiveMaxWidth)
+                .clip(bubbleShape)
+                .let { mod ->
+                  if (isJumboEmoji) return@let mod
+                  val withBg =
+                    if (isMine) mod.background(outgoingBrush)
+                    else mod.background(extColors.incomingBubble)
+                  when {
+                    isGroupBubbleWithDualBadge ->
+                      withBg.border(1.25.dp, DUAL_BADGE_BORDER_BRUSH, bubbleShape)
+                    isGroupBubbleWithGoldBadge ->
+                      withBg.border(1.25.dp, GOLD_BADGE_BORDER_BRUSH, bubbleShape)
+                    isGroupBubbleWithBlueBadge ->
+                      withBg.border(1.25.dp, BLUE_BADGE_BORDER_SOLID, bubbleShape)
+                    else -> withBg
+                  }
+                }
+                .combinedClickable(
+                  onClick = { if (isSelectionMode) onToggleSelect() else onMenuClick() },
+                  onLongClick = { if (isSelectionMode) onToggleSelect() else onEnterSelection() },
+                  onDoubleClick = {
+                    if (!isSelectionMode && !message.isDeleted && message.id > 0L && onQuickReact != null) {
+                      bubbleHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                      heartBurstTrigger++
+                      onQuickReact()
+                    }
+                  },
+                )
+                .padding(
+                  horizontal = if (isJumboEmoji) 4.dp else 11.dp,
+                  vertical = if (isJumboEmoji) 2.dp else 7.dp,
+                )
+          ) {
+            Column(modifier = Modifier.widthIn(min = 48.dp, max = effectiveMaxWidth)) {
             if (showGroupAvatarSlot && isFirstInGroup && message.sender != null && !isJumboEmoji) {
               val senderColor =
                 remember(message.sender.id, extColors.isDark) {
@@ -4297,6 +4010,14 @@ private fun MessageBubbleItem(
                   onUrlClick = onUrlClick,
                   onPlainTextClick = { if (isSelectionMode) onToggleSelect() else onMenuClick() },
                   onLongPress = { if (isSelectionMode) onToggleSelect() else onEnterSelection() },
+                  onDoubleTap =
+                    if (!isSelectionMode && !message.isDeleted && message.id > 0L && onQuickReact != null) {
+                      {
+                        bubbleHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        heartBurstTrigger++
+                        onQuickReact()
+                      }
+                    } else null,
                 )
               }
 
@@ -4521,44 +4242,73 @@ private fun MessageBubbleItem(
             }
           }
         }
-      }
+          }
+        }
+        if (heartBurstTrigger > 0 && heartBurstProgress.value < 1f) {
+          val p = heartBurstProgress.value
+          val heartScale =
+            when {
+              p < 0.28f -> 0.4f + (p / 0.28f) * 1.05f
+              p < 0.55f -> 1.45f - ((p - 0.28f) / 0.27f) * 0.25f
+              else -> 1.2f + ((p - 0.55f) / 0.45f) * 0.15f
+            }
+          val heartAlpha = if (p < 0.55f) 1f else (1f - (p - 0.55f) / 0.45f).coerceIn(0f, 1f)
+          Text(
+            text = "❤️",
+            fontSize = 36.sp,
+            modifier =
+              Modifier.align(Alignment.Center)
+                .graphicsLayer {
+                  scaleX = heartScale
+                  scaleY = heartScale
+                  alpha = heartAlpha
+                  translationY = -p * 42f
+                },
+          )
+        }
       }
 
       if (reactions.isNotEmpty()) {
-        Row(
-          modifier = Modifier.padding(top = 3.dp).horizontalScroll(rememberScrollState()),
-          horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-          reactions.forEach { reaction ->
-            Box(
-              modifier =
-                Modifier.minimumInteractiveComponentSize()
-                  .clip(RoundedCornerShape(999.dp))
-                  .clickable { onReactionToggle(reaction.emoji) },
-              contentAlignment = Alignment.Center,
-            ) {
+        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+          FlowRow(
+            modifier = Modifier.padding(top = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            reactions.forEach { reaction ->
+              val pillScale by
+                animateFloatAsState(
+                  targetValue = if (reaction.reactedByMe) 1.04f else 1f,
+                  animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+                  label = "reactionPillScale_${reaction.emoji}",
+                )
               Surface(
-                shape = RoundedCornerShape(999.dp),
+                onClick = { onReactionToggle(reaction.emoji) },
+                shape = RoundedCornerShape(50),
                 color =
                   if (reaction.reactedByMe) extColors.accentSoft
                   else if (extColors.isDark) Color(0xFF1F2530)
-                  else Color.White.copy(alpha = 0.92f),
+                  else Color.White.copy(alpha = 0.94f),
                 border =
-                  if (reaction.reactedByMe) BorderStroke(0.8.dp, extColors.accent.copy(alpha = 0.6f))
+                  if (reaction.reactedByMe) BorderStroke(0.9.dp, extColors.accent.copy(alpha = 0.65f))
                   else BorderStroke(0.5.dp, extColors.divider),
-                modifier = Modifier.height(24.dp),
+                modifier =
+                  Modifier.height(26.dp).graphicsLayer {
+                    scaleX = pillScale
+                    scaleY = pillScale
+                  },
               ) {
                 Row(
                   modifier = Modifier.padding(horizontal = 8.dp),
                   verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(3.dp),
+                  horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                  Text(text = reaction.emoji, fontSize = 12.5.sp)
+                  Text(text = reaction.emoji, fontSize = 13.sp)
                   Text(
                     text = Formatters.formatInt(reaction.count),
                     style = MaterialTheme.typography.labelSmall,
                     color = if (reaction.reactedByMe) extColors.accentText else extColors.textPrimary,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = FontWeight.SemiBold,
                   )
                 }
               }
@@ -4756,4 +4506,720 @@ private fun SendLinkMediaDialog(
     },
     dismissButton = { TextButton(onClick = onDismiss) { Text("لغو") } },
   )
+}
+
+private class DraftTextRef(var text: String = "")
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+private fun ChatComposerBar(
+  chatId: Long,
+  chat: ChatDto?,
+  initialDraft: String,
+  clearDraftSignal: Int,
+  isEditing: Boolean,
+  isSilentSend: Boolean,
+  slowModeWaitSeconds: Int,
+  showFormattingBar: Boolean,
+  showSendOptionsMenu: Boolean,
+  trayMode: InputTrayMode,
+  holdingHeightForImeOpen: Boolean,
+  savedImeHeightPx: Int,
+  recentEmojis: List<String>,
+  composerFocusRequester: FocusRequester,
+  sendFabColor: Color,
+  onDraftSnapshot: (String) -> Unit,
+  onSend: (String) -> Unit,
+  onOpenSchedulePicker: () -> Unit,
+  onSetShowSendOptionsMenu: (Boolean) -> Unit,
+  onToggleSilentSend: () -> Unit,
+  onOpenAttachSheet: () -> Unit,
+  onTrayModeChange: (InputTrayMode, Boolean) -> Unit,
+  onRecordRecentEmoji: (String) -> Unit,
+) {
+  val extColors = LocalCardinalColors.current
+  val haptic = LocalHapticFeedback.current
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val scope = rememberCoroutineScope()
+
+  var draftFieldValue by remember(chatId) { mutableStateOf(TextFieldValue(initialDraft, TextRange(initialDraft.length))) }
+
+  LaunchedEffect(initialDraft) {
+    if (initialDraft != draftFieldValue.text && draftFieldValue.text.isEmpty()) {
+      draftFieldValue = TextFieldValue(initialDraft, TextRange(initialDraft.length))
+    }
+  }
+  LaunchedEffect(clearDraftSignal) {
+    if (clearDraftSignal > 0) {
+      draftFieldValue = TextFieldValue("")
+    }
+  }
+
+  fun applyMarkdownFormat(prefix: String, suffix: String, placeholder: String) {
+    val currentText = draftFieldValue.text
+    val sel = draftFieldValue.selection
+    val start = sel.min.coerceIn(0, currentText.length)
+    val end = sel.max.coerceIn(start, currentText.length)
+    val selected = currentText.substring(start, end)
+    val inner = selected.ifEmpty { placeholder }
+    val inserted = "$prefix$inner$suffix"
+    val newText = currentText.substring(0, start) + inserted + currentText.substring(end)
+    if (newText.length <= 4096) {
+      val newSelStart = start + prefix.length
+      val newSelEnd = newSelStart + inner.length
+      draftFieldValue =
+        TextFieldValue(
+          text = newText,
+          selection =
+            if (selected.isEmpty()) TextRange(newSelStart, newSelEnd)
+            else TextRange(start + inserted.length),
+        )
+      onDraftSnapshot(newText)
+    }
+  }
+
+  fun applyQuoteFormat() {
+    val currentText = draftFieldValue.text
+    val sel = draftFieldValue.selection
+    val start = sel.min.coerceIn(0, currentText.length)
+    val end = sel.max.coerceIn(start, currentText.length)
+    val selected = currentText.substring(start, end).ifEmpty { "نقل‌قول" }
+    val quoted = selected.lines().joinToString("\n") { line -> if (line.startsWith("> ")) line else "> $line" }
+    val newText = currentText.substring(0, start) + quoted + currentText.substring(end)
+    if (newText.length <= 4096) {
+      draftFieldValue = TextFieldValue(newText, TextRange(start + quoted.length))
+      onDraftSnapshot(newText)
+    }
+  }
+
+  // Contextual floating formatting pill shown automatically when user selects text in composer
+  val hasTextSelection = draftFieldValue.selection.length > 0
+  AnimatedVisibility(visible = hasTextSelection) {
+    Box(
+      modifier =
+        Modifier.fillMaxWidth()
+          .background(extColors.topBarBackground)
+          .padding(horizontal = 10.dp, vertical = 6.dp),
+      contentAlignment = Alignment.Center,
+    ) {
+      Surface(
+        color = if (extColors.isDark) Color(0xFF1E2430) else Color.White,
+        shape = RoundedCornerShape(999.dp),
+        border = BorderStroke(0.75.dp, extColors.divider),
+        shadowElevation = 3.dp,
+      ) {
+        Row(
+          modifier =
+            Modifier.horizontalScroll(rememberScrollState())
+              .padding(horizontal = 6.dp, vertical = 2.dp),
+          horizontalArrangement = Arrangement.spacedBy(2.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          TextButton(
+            onClick = { applyMarkdownFormat("**", "**", "متن پررنگ") },
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.heightIn(min = 36.dp).testTag("sel_fmt_bold"),
+          ) {
+            Text("پررنگ", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+          }
+          TextButton(
+            onClick = { applyMarkdownFormat("*", "*", "متن مورب") },
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.heightIn(min = 36.dp).testTag("sel_fmt_italic"),
+          ) {
+            Text("مورب", fontStyle = androidx.compose.ui.text.font.FontStyle.Italic, fontSize = 12.sp)
+          }
+          TextButton(
+            onClick = { applyMarkdownFormat("~~", "~~", "خط‌خورده") },
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.heightIn(min = 36.dp).testTag("sel_fmt_strike"),
+          ) {
+            Text("خط‌خورده", fontSize = 12.sp)
+          }
+          TextButton(
+            onClick = { applyMarkdownFormat("`", "`", "code") },
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.heightIn(min = 36.dp).testTag("sel_fmt_code"),
+          ) {
+            Text("کد", fontSize = 12.sp)
+          }
+          TextButton(
+            onClick = { applyMarkdownFormat("||", "||", "متن مخفی") },
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.heightIn(min = 36.dp).testTag("sel_fmt_spoiler"),
+          ) {
+            Text("اسپویلر", fontSize = 12.sp)
+          }
+          TextButton(
+            onClick = { applyQuoteFormat() },
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.heightIn(min = 36.dp).testTag("sel_fmt_quote"),
+          ) {
+            Text("نقل‌قول", fontSize = 12.sp)
+          }
+        }
+      }
+    }
+  }
+
+  AnimatedVisibility(visible = showFormattingBar && !hasTextSelection) {
+    Column(modifier = Modifier.fillMaxWidth().background(extColors.topBarBackground)) {
+      HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+      Row(
+        modifier =
+          Modifier.fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        AssistChip(
+          onClick = { applyMarkdownFormat("||", "||", "متن مخفی") },
+          label = { Text("اسپویلر") },
+          leadingIcon = { Icon(Icons.Default.VisibilityOff, contentDescription = null, modifier = Modifier.size(16.dp)) },
+          modifier = Modifier.testTag("format_spoiler_chip"),
+        )
+        AssistChip(
+          onClick = { applyMarkdownFormat("**", "**", "متن پررنگ") },
+          label = { Text("پررنگ") },
+          leadingIcon = { Icon(Icons.Default.FormatBold, contentDescription = null, modifier = Modifier.size(16.dp)) },
+        )
+        AssistChip(
+          onClick = { applyMarkdownFormat("*", "*", "متن مورب") },
+          label = { Text("مورب") },
+          leadingIcon = { Icon(Icons.Default.FormatItalic, contentDescription = null, modifier = Modifier.size(16.dp)) },
+        )
+        AssistChip(
+          onClick = { applyMarkdownFormat("~~", "~~", "خط‌خورده") },
+          label = { Text("خط‌خورده") },
+          leadingIcon = { Icon(Icons.Default.FormatStrikethrough, contentDescription = null, modifier = Modifier.size(16.dp)) },
+        )
+        AssistChip(
+          onClick = { applyMarkdownFormat("`", "`", "code") },
+          label = { Text("کد") },
+          leadingIcon = { Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(16.dp)) },
+        )
+        AssistChip(
+          onClick = { applyMarkdownFormat("```\n", "\n```", "code") },
+          label = { Text("بلوک کد") },
+        )
+        if (chat?.allowGlassMessages == true) {
+          AssistChip(
+            onClick = { applyMarkdownFormat("[", "](https://example.com)", "دکمه شیشه‌ای") },
+            label = { Text("دکمه شیشه‌ای") },
+            leadingIcon = { Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp)) },
+          )
+        }
+        if (chat != null && chat.canViewInviteLink && !chat.inviteCode.isNullOrBlank()) {
+          AssistChip(
+            onClick = {
+              val inviteUrl = "${CardinalConstants.INVITE_URL_PREFIX}${chat.inviteCode}"
+              val updated =
+                if (draftFieldValue.text.isBlank()) inviteUrl
+                else "${draftFieldValue.text}\n$inviteUrl"
+              if (updated.length <= 4096) {
+                draftFieldValue = TextFieldValue(updated, TextRange(updated.length))
+                onDraftSnapshot(updated)
+              }
+            },
+            label = { Text("لینک دعوت") },
+            leadingIcon = { Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp)) },
+          )
+        }
+      }
+    }
+  }
+
+  if (isSilentSend && !isEditing) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Surface(
+        color = extColors.accentSoft,
+        shape = RoundedCornerShape(999.dp),
+        onClick = onToggleSilentSend,
+        modifier = Modifier.testTag("silent_send_active_pill"),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          Text(text = "🔕", fontSize = 11.sp)
+          Text(
+            text = "ارسال بی‌صدا فعال",
+            style = MaterialTheme.typography.labelSmall,
+            color = extColors.accentText,
+            fontWeight = FontWeight.Medium,
+          )
+          Icon(
+            Icons.Default.Close,
+            contentDescription = "لغو ارسال بی‌صدا",
+            tint = extColors.accentText,
+            modifier = Modifier.size(13.dp),
+          )
+        }
+      }
+    }
+  }
+
+  HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+
+  // Modern RTL Telegram-style Composer Row:
+  // Rightmost (Start in RTL): Circular Send button (44.dp, 2s press-and-hold schedule ring)
+  // Beside Send: Attach button (40.dp)
+  // Center (weight 1f): Rounded pill BasicTextField with Emoji toggle inside Left (End) edge
+  val waitSec = slowModeWaitSeconds
+  val canTapSend = draftFieldValue.text.isNotBlank() && waitSec == 0
+  val sendBgColor by
+    animateColorAsState(
+      targetValue =
+        when {
+          canTapSend -> sendFabColor
+          waitSec > 0 -> sendFabColor.copy(alpha = 0.72f)
+          extColors.isDark -> Color(0xFF282E3A)
+          else -> Color(0xFFDCE3EC)
+        },
+      animationSpec = tween(durationMillis = 160),
+      label = "sendBtnBg",
+    )
+  val sendIconTint by
+    animateColorAsState(
+      targetValue =
+        if (canTapSend) Color.White
+        else if (extColors.isDark) Color(0xFFAEB6C4)
+        else Color(0xFF5A6577),
+      animationSpec = tween(durationMillis = 160),
+      label = "sendBtnTint",
+    )
+  var holdProgress by remember { mutableFloatStateOf(0f) }
+
+  Row(
+    modifier =
+      Modifier.fillMaxWidth()
+        .background(extColors.topBarBackground)
+        .padding(horizontal = 6.dp, vertical = 6.dp),
+    verticalAlignment = Alignment.Bottom,
+    horizontalArrangement = Arrangement.spacedBy(2.dp),
+  ) {
+    // 1. Rightmost (Start in RTL): Circular Send Button with 2000ms hold-to-schedule progress ring
+    Box(contentAlignment = Alignment.Center) {
+      Box(
+        modifier =
+          Modifier.size(48.dp)
+            .clip(CircleShape)
+            .pointerInput(isEditing, waitSec, draftFieldValue.text) {
+              awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                down.consume()
+                val pressStart = System.currentTimeMillis()
+                var holdJob: kotlinx.coroutines.Job? = null
+                var firedSchedule = false
+                if (!isEditing) {
+                  holdJob =
+                    scope.launch {
+                      delay(250L)
+                      val remaining = 1750L
+                      val startRing = System.currentTimeMillis()
+                      while (true) {
+                        val elapsed = System.currentTimeMillis() - startRing
+                        val frac = (elapsed.toFloat() / remaining.toFloat()).coerceIn(0f, 1f)
+                        holdProgress = frac
+                        if (frac >= 1f) {
+                          firedSchedule = true
+                          holdProgress = 0f
+                          haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                          if (draftFieldValue.text.isNotBlank()) {
+                            onOpenSchedulePicker()
+                          } else {
+                            onSetShowSendOptionsMenu(true)
+                          }
+                          break
+                        }
+                        delay(16L)
+                      }
+                    }
+                }
+                while (true) {
+                  val event = awaitPointerEvent()
+                  val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                  if (!change.pressed || change.changedToUpIgnoreConsumed()) {
+                    holdJob?.cancel()
+                    val heldMs = System.currentTimeMillis() - pressStart
+                    holdProgress = 0f
+                    if (!firedSchedule) {
+                      if (heldMs < 450L) {
+                        if (canTapSend) {
+                          val textToSend = draftFieldValue.text
+                          draftFieldValue = TextFieldValue("")
+                          onSend(textToSend)
+                        }
+                      } else if (!isEditing) {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onSetShowSendOptionsMenu(true)
+                      }
+                    }
+                    break
+                  }
+                }
+              }
+            }
+            .testTag("chat_send_button"),
+        contentAlignment = Alignment.Center,
+      ) {
+        if (holdProgress > 0f) {
+          val ringColor = sendFabColor
+          Canvas(modifier = Modifier.size(48.dp)) {
+            drawArc(
+              color = ringColor.copy(alpha = 0.25f),
+              startAngle = 0f,
+              sweepAngle = 360f,
+              useCenter = false,
+              style = Stroke(width = 3.dp.toPx()),
+            )
+            drawArc(
+              color = ringColor,
+              startAngle = -90f,
+              sweepAngle = 360f * holdProgress,
+              useCenter = false,
+              style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round),
+            )
+          }
+        }
+        Box(
+          modifier =
+            Modifier.size(44.dp)
+              .clip(CircleShape)
+              .background(sendBgColor),
+          contentAlignment = Alignment.Center,
+        ) {
+          if (waitSec > 0) {
+            Text(
+              text = Formatters.formatInt(waitSec),
+              color = Color.White,
+              style = MaterialTheme.typography.labelMedium,
+              fontWeight = FontWeight.Bold,
+            )
+          } else {
+            Icon(
+              imageVector =
+                if (isEditing) Icons.Default.Check
+                else Icons.AutoMirrored.Filled.Send,
+              contentDescription = "ارسال (نگه‌داشتن ۲ ثانیه برای زمان‌بندی)",
+              tint = sendIconTint,
+              modifier = Modifier.size(20.dp),
+            )
+          }
+        }
+      }
+      DropdownMenu(
+        expanded = showSendOptionsMenu,
+        onDismissRequest = { onSetShowSendOptionsMenu(false) },
+      ) {
+        DropdownMenuItem(
+          text = {
+            Text(if (isSilentSend) "خاموش کردن ارسال بی‌صدا" else "ارسال بی‌صدا 🔕")
+          },
+          leadingIcon = {
+            Icon(
+              if (isSilentSend) Icons.Outlined.NotificationsActive
+              else Icons.Outlined.NotificationsOff,
+              contentDescription = null,
+            )
+          },
+          onClick = {
+            onSetShowSendOptionsMenu(false)
+            onToggleSilentSend()
+          },
+        )
+        if (draftFieldValue.text.isNotBlank()) {
+          DropdownMenuItem(
+            text = { Text("ارسال زمان‌بندی‌شده ⏰") },
+            leadingIcon = { Icon(Icons.Outlined.Schedule, contentDescription = null) },
+            onClick = {
+              onSetShowSendOptionsMenu(false)
+              onOpenSchedulePicker()
+            },
+          )
+        }
+      }
+    }
+
+    // 2. Beside Send: Attach button (40.dp visual inside 48.dp touch target)
+    if (!isEditing) {
+      IconButton(
+        onClick = onOpenAttachSheet,
+        modifier = Modifier.size(48.dp).testTag("chat_attach_button"),
+      ) {
+        Box(
+          modifier = Modifier.size(40.dp).clip(CircleShape),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            Icons.Default.AttachFile,
+            contentDescription = "ارسال پیوست، نظرسنجی، اسپویلر یا مخاطب",
+            tint = extColors.textSecondary,
+            modifier = Modifier.size(22.dp),
+          )
+        }
+      }
+    }
+
+    // 3. Center (weight 1f): Rounded pill BasicTextField with Emoji toggle inside Left (End) edge
+    Surface(
+      shape = RoundedCornerShape(24.dp),
+      color = if (extColors.isDark) Color(0xFF14171D) else extColors.groupedBackground,
+      modifier =
+        Modifier.weight(1f).pointerInput(trayMode) {
+          awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            if (trayMode == InputTrayMode.EMOJI) {
+              onTrayModeChange(InputTrayMode.KEYBOARD, true)
+              composerFocusRequester.requestFocus()
+              keyboardController?.show()
+            }
+          }
+        },
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.Bottom,
+      ) {
+        Box(
+          modifier = Modifier.weight(1f).padding(vertical = 10.dp),
+          contentAlignment = Alignment.CenterStart,
+        ) {
+          if (draftFieldValue.text.isEmpty()) {
+            Text(
+              text = "پیام...",
+              style = MaterialTheme.typography.bodyLarge,
+              color = extColors.textDim,
+            )
+          }
+          BasicTextField(
+            value = draftFieldValue,
+            onValueChange = { newVal ->
+              if (newVal.text.length <= 4096) {
+                draftFieldValue = newVal
+                onDraftSnapshot(newVal.text)
+              }
+            },
+            maxLines = 5,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = extColors.textPrimary),
+            cursorBrush = SolidColor(extColors.accent),
+            modifier =
+              Modifier.fillMaxWidth()
+                .focusRequester(composerFocusRequester)
+                .testTag("chat_message_input"),
+          )
+        }
+        IconButton(
+          onClick = {
+            if (trayMode == InputTrayMode.EMOJI) {
+              onTrayModeChange(InputTrayMode.KEYBOARD, true)
+              composerFocusRequester.requestFocus()
+              keyboardController?.show()
+            } else {
+              onTrayModeChange(InputTrayMode.EMOJI, false)
+              keyboardController?.hide()
+            }
+          },
+          modifier = Modifier.size(44.dp).minimumInteractiveComponentSize().testTag("chat_emoji_toggle"),
+        ) {
+          Icon(
+            imageVector =
+              if (trayMode == InputTrayMode.EMOJI) Icons.Outlined.Keyboard
+              else Icons.Outlined.SentimentSatisfiedAlt,
+            contentDescription = if (trayMode == InputTrayMode.EMOJI) "کیبورد" else "ایموجی",
+            tint = if (trayMode == InputTrayMode.EMOJI) extColors.accentText else extColors.textSecondary,
+            modifier = Modifier.size(22.dp),
+          )
+        }
+      }
+    }
+  }
+
+  UnifiedInputTray(
+    trayMode = trayMode,
+    holdingHeightForImeOpen = holdingHeightForImeOpen,
+    savedImeHeightPx = savedImeHeightPx,
+    recentEmojis = recentEmojis,
+    onEmojiSelected = { emoji ->
+      val updated = insertEmojiAtCursor(draftFieldValue, emoji)
+      if (updated.text.length <= 4096) {
+        draftFieldValue = updated
+        onDraftSnapshot(updated.text)
+      }
+      onRecordRecentEmoji(emoji)
+    },
+    onBackspace = {
+      val updated = deleteGraphemeAtCursor(draftFieldValue)
+      draftFieldValue = updated
+      onDraftSnapshot(updated.text)
+    },
+  )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ForwardMessagesBottomSheet(
+  messageCount: Int,
+  chats: List<ChatDto>,
+  onSelectChat: (ChatDto) -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val extColors = LocalCardinalColors.current
+  var query by remember { mutableStateOf("") }
+
+  val filteredChats =
+    remember(chats, query) {
+      val eligible =
+        chats.filter { c ->
+          when {
+            c.isSupportBotChat() -> false
+            c.isBanned -> false
+            c.type == "channel" && !c.canPost -> false
+            c.type == "private" && (c.isBlockedByMe || c.hasBlockedMe) -> false
+            c.type == "group" &&
+              c.myRole != "owner" &&
+              c.myRole != "admin" &&
+              c.memberPermissions?.canSendMessages == false -> false
+            else -> true
+          }
+        }
+      val sorted =
+        eligible.sortedWith(
+          compareByDescending<ChatDto> { it.isSavedChat() }
+            .thenByDescending { it.isPinned }
+        )
+      val q = query.trim().lowercase()
+      if (q.isEmpty()) sorted
+      else {
+        sorted.filter { c ->
+          val title = Formatters.chatDisplayTitle(c).lowercase()
+          val uname = (c.channelUsername ?: c.peer?.username).orEmpty().lowercase()
+          title.contains(q) || uname.contains(q)
+        }
+      }
+    }
+
+  ModalBottomSheet(
+    onDismissRequest = onDismiss,
+    containerColor = extColors.topBarBackground,
+    dragHandle = { BottomSheetDefaults.DragHandle() },
+  ) {
+    Column(
+      modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Text(
+          text =
+            if (messageCount == 1) "بازارسال پیام به..."
+            else "بازارسال ${Formatters.formatInt(messageCount)} پیام به...",
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.Bold,
+          color = extColors.textPrimary,
+        )
+        TextButton(onClick = onDismiss) { Text("بستن") }
+      }
+
+      CardinalSoftTextField(
+        value = query,
+        onValueChange = { query = it },
+        placeholder = "جست‌وجوی مخاطب، گروه یا کانال...",
+        leadingIcon = Icons.Default.Search,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag("forward_search_input"),
+      )
+
+      if (filteredChats.isEmpty()) {
+        Box(
+          modifier = Modifier.fillMaxWidth().padding(vertical = 36.dp),
+          contentAlignment = Alignment.Center,
+        ) {
+          Text(
+            text = "گفت‌وگویی برای بازارسال یافت نشد.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = extColors.textSecondary,
+          )
+        }
+      } else {
+        LazyColumn(
+          modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+          contentPadding = PaddingValues(vertical = 4.dp),
+        ) {
+          items(filteredChats, key = { it.id }) { targetChat ->
+            val isSavedChat = targetChat.isSavedChat()
+            val subtitle =
+              when {
+                isSavedChat -> "فضای ذخیره شخصی شما"
+                targetChat.type == "channel" -> "کانال • ${Formatters.formatInt(targetChat.memberCount)} مشترک"
+                targetChat.type == "group" -> "گروه • ${Formatters.formatInt(targetChat.memberCount)} عضو"
+                else -> "گفت‌وگوی خصوصی"
+              }
+            Row(
+              modifier =
+                Modifier.fillMaxWidth()
+                  .clickable { onSelectChat(targetChat) }
+                  .padding(horizontal = 16.dp, vertical = 9.dp)
+                  .testTag("forward_target_${targetChat.id}"),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              CardinalAvatar(
+                title = Formatters.chatDisplayTitle(targetChat),
+                avatarUrl = if (isSavedChat) null else targetChat.avatarUrl ?: targetChat.peer?.avatarUrl,
+                avatarColor = targetChat.avatarColor ?: targetChat.peer?.avatarColor,
+                avatarIsHeavy = targetChat.avatarIsHeavy || (targetChat.peer?.avatarIsHeavy == true),
+                isSavedMessages = isSavedChat,
+                ringStyle =
+                  resolveAvatarRingStyle(
+                    isVerifiedBlue = targetChat.effectiveIsVerifiedBlue(),
+                    isPremiumYellow = targetChat.isPremiumYellow || (targetChat.peer?.isPremiumYellow == true),
+                  ),
+                size = 44.dp,
+              )
+              Column(modifier = Modifier.weight(1f)) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                  Text(
+                    text = Formatters.chatDisplayTitle(targetChat),
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = extColors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  VerifiedBadgesRow(
+                    isVerifiedBlue = targetChat.effectiveIsVerifiedBlue(),
+                    isPremiumYellow = targetChat.isPremiumYellow || (targetChat.peer?.isPremiumYellow == true),
+                    badgeSize = 15.dp,
+                  )
+                }
+                Text(
+                  text = subtitle,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = extColors.textSecondary,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+              Icon(
+                imageVector = Icons.Default.Forward,
+                contentDescription = null,
+                tint = extColors.textDim,
+                modifier = Modifier.size(18.dp),
+              )
+            }
+          }
+        }
+      }
+    }
+  }
 }
