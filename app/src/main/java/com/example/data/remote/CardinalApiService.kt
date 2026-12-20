@@ -121,6 +121,7 @@ interface CardinalApiService {
   suspend fun previewPublicChat(
     @Path("id") id: Long,
     @Query("limit") limit: Int = 25,
+    @Query("around_id") aroundId: Long? = null,
   ): Response<ApiEnvelope<PublicChatPreviewResponseDto>>
 
   @POST("chats/{id}/join")
@@ -168,6 +169,11 @@ interface CardinalApiService {
   suspend fun regenerateInviteLink(
     @Path("id") id: Long
   ): Response<ApiEnvelope<InviteLinkResponseDto>>
+
+  @GET("chats/invite/{code}")
+  suspend fun previewByInvite(
+    @Path("code") code: String
+  ): Response<ApiEnvelope<PublicChatPreviewResponseDto>>
 
   @POST("chats/invite/{code}")
   suspend fun joinByInvite(@Path("code") code: String): Response<ApiEnvelope<ChatWrapperDto>>
@@ -303,6 +309,7 @@ interface CardinalApiService {
     @Query("limit") limit: Int = 40,
     @Query("before_id") beforeId: Long? = null,
     @Query("after_id") afterId: Long? = null,
+    @Query("around_id") aroundId: Long? = null,
     @Query("since_edited_at") sinceEditedAt: String? = null,
   ): Response<ApiEnvelope<MessagesResponseDto>>
 

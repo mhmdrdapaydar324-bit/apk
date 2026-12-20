@@ -270,7 +270,7 @@ fun SearchAndDiscoverScreen(
 
       if (users.isNotEmpty() && selectedFilter == DiscoverFilter.ALL) {
         item(key = "users_section", contentType = "users_section") {
-          Column(modifier = Modifier.animateItem().background(extColors.listBackground)) {
+          Column(modifier = Modifier.background(extColors.listBackground)) {
             Text(
               text = "کاربران و مخاطبین",
               style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
@@ -284,7 +284,7 @@ fun SearchAndDiscoverScreen(
                   Modifier.fillMaxWidth()
                     .heightIn(min = 66.dp)
                     .clickable {
-                      mainViewModel.startPrivateChat(peerUserId = user.id, onOpened = onOpenChat)
+                      mainViewModel.openUserProfilePreview(user.id)
                     }
                     .padding(horizontal = 14.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -467,10 +467,10 @@ private fun DiscoverSection(
                 containerColor = extColors.accentSoft,
                 contentColor = extColors.accentText,
               ),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-            modifier = Modifier.heightIn(min = 36.dp).minimumInteractiveComponentSize(),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            modifier = Modifier.heightIn(min = 34.dp).minimumInteractiveComponentSize(),
           ) {
-            Text("عضو شدید", style = MaterialTheme.typography.labelMedium)
+            Text("عضو شدید", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
           }
         } else {
           FilledTonalButton(
@@ -482,10 +482,10 @@ private fun DiscoverSection(
                 containerColor = extColors.accent,
                 contentColor = Color.White,
               ),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-            modifier = Modifier.heightIn(min = 36.dp).minimumInteractiveComponentSize(),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            modifier = Modifier.heightIn(min = 34.dp).minimumInteractiveComponentSize(),
           ) {
-            Text("مشاهده", style = MaterialTheme.typography.labelMedium, color = Color.White)
+            Text("مشاهده", style = MaterialTheme.typography.labelMedium, color = Color.White, maxLines = 1, softWrap = false)
           }
         }
       }

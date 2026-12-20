@@ -62,6 +62,7 @@ fun ProfileAndSettingsScreen(
   val themeMode by mainViewModel.themeMode.collectAsStateWithLifecycle()
   val wallpaperKey by mainViewModel.wallpaper.collectAsStateWithLifecycle()
   val messageFontSize by mainViewModel.messageFontSize.collectAsStateWithLifecycle()
+  val backgroundSyncEnabled by mainViewModel.backgroundSyncEnabled.collectAsStateWithLifecycle()
   val extColors = LocalCardinalColors.current
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
@@ -456,6 +457,82 @@ fun ProfileAndSettingsScreen(
               HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.45f))
 
               Row(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                SettingsIconBadge(Icons.Default.Sync, CardinalSky, size = 34.dp)
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "همگام‌سازی دائم در پس‌زمینه (اعلان فوری خارج از برنامه)",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = extColors.textPrimary,
+                  )
+                  Text(
+                    text =
+                      if (backgroundSyncEnabled) "فعال — اعلان فوری با سرویس پس‌زمینه"
+                      else "غیرفعال — بدون اعلان ثابت در نوار وضعیت",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = extColors.textSecondary,
+                  )
+                }
+                Switch(
+                  checked = backgroundSyncEnabled,
+                  onCheckedChange = { enabled ->
+                    mainViewModel.setBackgroundSyncEnabled(enabled)
+                    statusMessage =
+                      if (enabled) "همگام‌سازی دائم در پس‌زمینه فعال شد."
+                      else "همگام‌سازی پس‌زمینه خاموش شد؛ نوار ثابت دیگر نمایش داده نمی‌شود."
+                  },
+                  modifier = Modifier.testTag("settings_background_sync_switch"),
+                )
+              }
+
+              HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.45f))
+
+              Row(
+                modifier =
+                  Modifier.fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable {
+                      scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        val loader = coil.Coil.imageLoader(context)
+                        loader.memoryCache?.clear()
+                        loader.diskCache?.clear()
+                      }
+                      mainViewModel.clearHeavyAvatarsRecord()
+                      statusMessage = "کش تصاویر و آواتارها پاک شد."
+                    }
+                    .padding(vertical = 4.dp)
+                    .testTag("settings_clear_image_cache_row"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                SettingsIconBadge(Icons.Default.CleaningServices, Color(0xFF14B8A6), size = 34.dp)
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "پاک کردن کش تصاویر و آواتارها",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = extColors.textPrimary,
+                  )
+                  Text(
+                    text = "آزادسازی حافظه و بازنشانی دانلود آواتارهای حجیم",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = extColors.textSecondary,
+                  )
+                }
+                Icon(
+                  imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                  contentDescription = null,
+                  tint = extColors.textDim,
+                  modifier = Modifier.size(20.dp),
+                )
+              }
+
+              HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.45f))
+
+              Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
               ) {
@@ -756,7 +833,11 @@ fun ProfileAndSettingsScreen(
                 }
               }
               HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
-              PrivacySelectorRow("لینک فرستنده در فوروارد", me.forwardPrivacy) { value ->
+              PrivacySelectorRow(
+                label = "پیام‌های بازارسال‌شده (نمایش حساب من در فوروارد)",
+                subtitle = "چه کسانی با کلیک روی نام شما در پیام‌های بازارسال‌شده بتوانند به حساب شما دسترسی پیدا کنند؟",
+                currentValue = me.forwardPrivacy,
+              ) { value ->
                 scope.launch {
                   repo.updateMe(UpdateProfileRequest(forwardPrivacy = value))
                   refreshExtra()
@@ -1289,10 +1370,19 @@ private fun SegmentedOptionChip(
 private fun PrivacySelectorRow(
   label: String,
   currentValue: String?,
+  subtitle: String? = null,
   onSelect: (String) -> Unit,
 ) {
   Column(modifier = Modifier.fillMaxWidth()) {
     Text(label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+    if (!subtitle.isNullOrBlank()) {
+      Spacer(modifier = Modifier.height(2.dp))
+      Text(
+        text = subtitle,
+        style = MaterialTheme.typography.bodySmall,
+        color = LocalCardinalColors.current.textSecondary,
+      )
+    }
     Spacer(modifier = Modifier.height(8.dp))
     Row(
       modifier = Modifier.fillMaxWidth(),

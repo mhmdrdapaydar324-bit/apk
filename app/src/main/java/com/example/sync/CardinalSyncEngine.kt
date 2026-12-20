@@ -64,6 +64,7 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
   private val activeChatIdFlow = MutableStateFlow<Long?>(null)
   private val notifiedMessageIds: MutableSet<Long> = Collections.synchronizedSet(mutableSetOf())
   @Volatile private var hasCompletedInitialSync = false
+  @Volatile private var lastChatsRefreshMs = 0L
 
   private var foregroundSyncJob: Job? = null
   private var heartbeatJob: Job? = null
@@ -164,11 +165,10 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
   fun applyMentionReadUpdate(chatId: Long, count: Int, messageIds: List<Long>) {
     _liveState.update { state ->
       val nextMap = state.unreadMentionsByChat.toMutableMap()
-      if (count <= 0 && messageIds.isEmpty()) {
-        nextMap.remove(chatId)
-      } else {
-        nextMap[chatId] = UnreadMentionInfoDto(count = count.coerceAtLeast(0), messageIds = messageIds)
-      }
+      nextMap[chatId] = UnreadMentionInfoDto(
+        count = count.coerceAtLeast(0),
+        messageIds = messageIds,
+      )
       state.copy(unreadMentionsByChat = nextMap)
     }
   }
@@ -185,19 +185,37 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
       val res = repo.syncTick(if (inForeground) activeId else null)
       if (res is ApiResult.Success) {
         val sync = res.data
+        val nowMs = System.currentTimeMillis()
         if (
-          sync.newMessages.isNotEmpty() ||
+          (sync.newMessages.isNotEmpty() ||
             sync.updatedMessages.isNotEmpty() ||
             sync.deletedMessages.isNotEmpty() ||
-            sync.deletedMessageIds.isNotEmpty()
+            sync.deletedMessageIds.isNotEmpty()) &&
+            (nowMs - lastChatsRefreshMs >= 4000L || !hadSyncedBefore)
         ) {
+          lastChatsRefreshMs = nowMs
           repo.refreshChats()
         }
         hasCompletedInitialSync = true
 
-        // Notify for incoming non-system messages in unmuted chats:
-        // - If app is in background (!inForeground): notify even for the last opened chat!
-        // - If app is in foreground: only notify for chats other than the one currently open.
+        val deletedIdSet =
+          (sync.deletedMessages.map { it.id } + sync.deletedMessageIds).toHashSet()
+        val rawMentions =
+          sync.unreadMentionsByChat
+            .mapNotNull { (k, v) ->
+              k.toLongOrNull()?.let { cId ->
+                val prunedIds =
+                  if (deletedIdSet.isEmpty()) v.messageIds
+                  else v.messageIds.filter { it !in deletedIdSet }
+                cId to UnreadMentionInfoDto(
+                  count = if (prunedIds.size < v.messageIds.size) prunedIds.size else v.count.coerceAtLeast(0),
+                  messageIds = prunedIds,
+                )
+              }
+            }
+            .toMap()
+
+        // Notify for incoming non-system messages in unmuted chats — AND mentions/replies even in muted groups!
         if ((hadSyncedBefore || previousSinceId > 0L) && sync.newMessages.isNotEmpty()) {
           val newestByChat =
             sync.newMessages
@@ -212,7 +230,22 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
 
           newestByChat.forEach { (chatId, msgs) ->
             val chat = repo.getCachedChat(uid, chatId)
-            if (chat == null || !chat.isMuted) {
+            val mentionIdsHere = rawMentions[chatId]?.messageIds.orEmpty().toHashSet()
+            val mentionMsg = msgs.lastOrNull { it.id in mentionIdsHere }
+            val shouldNotifyMention = mentionMsg != null
+            if (shouldNotifyMention) {
+              val senderName = mentionMsg.sender?.fullName ?: "کاربر"
+              val isReplyToMe = mentionMsg.replyTo?.senderId == uid
+              val overrideText =
+                if (isReplyToMe) "@ $senderName به پیام شما پاسخ داد"
+                else "@ $senderName شما را تگ کرد"
+              CardinalNotificationHelper.showNewMessageNotification(
+                context = repo.appContext,
+                chat = chat,
+                message = mentionMsg,
+                overrideText = overrideText,
+              )
+            } else if (chat == null || !chat.isMuted) {
               msgs.lastOrNull()?.let { latestMsg ->
                 CardinalNotificationHelper.showNewMessageNotification(
                   context = repo.appContext,
@@ -256,10 +289,7 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
           sync.deliveryReceipts.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
         val nextUnreadOverrides =
           sync.unreadCounts.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
-        val nextUnreadMentions =
-          sync.unreadMentionsByChat
-            .mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }
-            .toMap()
+        val nextUnreadMentions = rawMentions
         val sameActiveChat = activeId != null && activeChatIdFlow.value == activeId
 
         _liveState.update { state ->
@@ -370,9 +400,27 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
               unreadOverrides =
                 if (state.unreadOverrides == nextUnreadOverrides) state.unreadOverrides
                 else nextUnreadOverrides,
-              unreadMentionsByChat =
-                if (state.unreadMentionsByChat == nextUnreadMentions) state.unreadMentionsByChat
-                else nextUnreadMentions,
+              unreadMentionsByChat = run {
+                val merged = state.unreadMentionsByChat.toMutableMap()
+                for ((cId, info) in nextUnreadMentions) {
+                  merged[cId] = info
+                }
+                // Preserve explicit zero entries when server omits a previously tracked chat
+                for (existingChatId in state.unreadMentionsByChat.keys) {
+                  if (existingChatId !in nextUnreadMentions) {
+                    merged[existingChatId] = UnreadMentionInfoDto(count = 0, messageIds = emptyList())
+                  } else if (deletedIdSet.isNotEmpty()) {
+                    val prev = merged[existingChatId]
+                    if (prev != null) {
+                      val pruned = prev.messageIds.filter { it !in deletedIdSet }
+                      if (pruned.size != prev.messageIds.size) {
+                        merged[existingChatId] = UnreadMentionInfoDto(count = pruned.size, messageIds = pruned)
+                      }
+                    }
+                  }
+                }
+                if (state.unreadMentionsByChat == merged) state.unreadMentionsByChat else merged
+              },
               // Unconditionally replace activeAds whenever server includes the field (even emptyList()!).
               activeAds =
                 if (syncedAds != null) {

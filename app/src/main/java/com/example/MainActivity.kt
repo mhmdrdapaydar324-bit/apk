@@ -2,6 +2,7 @@ package com.example
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -14,20 +15,27 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AlternateEmail
+import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.GroupAdd
+import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -39,23 +47,31 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.data.model.PublicChatPreviewResponseDto
 import com.example.data.model.ResolveResponseDto
 import com.example.data.repository.CardinalRepository
 import com.example.sync.CardinalSyncService
 import com.example.ui.components.CardinalAlertDialog
 import com.example.ui.components.CardinalAvatar
+import com.example.ui.components.LocalDownloadedHeavyAvatars
+import com.example.ui.components.LocalOnMarkHeavyAvatarDownloaded
 import com.example.ui.components.OfficialBotBadge
 import com.example.ui.components.VerifiedBadgesRow
 import com.example.ui.components.resolveAvatarRingStyle
 import com.example.ui.screens.*
 import com.example.ui.theme.BannedRed
 import com.example.ui.theme.CardinalTheme
+import com.example.ui.theme.LocalCardinalColors
+import com.example.ui.theme.OnlineEmerald
 import com.example.ui.viewmodel.AuthViewModel
 import com.example.ui.viewmodel.ChatInfoViewModel
 import com.example.ui.viewmodel.ChatViewModel
 import com.example.ui.viewmodel.MainViewModel
+import com.example.ui.viewmodel.UserProfilePreviewState
+import com.example.util.AdTargetParser
 import com.example.util.CardinalNotificationHelper
 import com.example.util.Formatters
+import com.example.util.ParsedTarget
 import com.example.util.hasVipOrOfficialBadge
 
 class MainActivity : ComponentActivity() {
@@ -78,6 +94,8 @@ class MainActivity : ComponentActivity() {
         viewModel(factory = AuthViewModel.Factory(repository))
 
       val themeMode by mainViewModel.themeMode.collectAsStateWithLifecycle()
+      val downloadedHeavyAvatars by mainViewModel.downloadedHeavyAvatars.collectAsStateWithLifecycle()
+      val backgroundSyncEnabled by mainViewModel.backgroundSyncEnabled.collectAsStateWithLifecycle()
       val token by repository.tokenFlow.collectAsStateWithLifecycle(initialValue = null)
       val mainState by mainViewModel.uiState.collectAsStateWithLifecycle()
       val context = LocalContext.current
@@ -94,22 +112,30 @@ class MainActivity : ComponentActivity() {
               notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
           }
-          runCatching {
-            ContextCompat.startForegroundService(
-              context,
-              Intent(context, CardinalSyncService::class.java),
-            )
-          }
+        }
+      }
+
+      // If user toggles background sync off while running, ensure the foreground service is stopped.
+      LaunchedEffect(backgroundSyncEnabled) {
+        if (!backgroundSyncEnabled) {
+          runCatching { context.stopService(Intent(context, CardinalSyncService::class.java)) }
         }
       }
 
       val lifecycleOwner = LocalLifecycleOwner.current
-      DisposableEffect(lifecycleOwner, token) {
+      DisposableEffect(lifecycleOwner, token, backgroundSyncEnabled) {
         val observer = LifecycleEventObserver { _, event ->
           when (event) {
             Lifecycle.Event.ON_RESUME -> {
               mainViewModel.setForeground(true)
-              if (!token.isNullOrBlank()) {
+              // Zero permanent notification banner while app is in foreground.
+              runCatching { context.stopService(Intent(context, CardinalSyncService::class.java)) }
+            }
+            Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+              if (event == Lifecycle.Event.ON_PAUSE) {
+                mainViewModel.setForeground(false)
+              }
+              if (backgroundSyncEnabled && !token.isNullOrBlank()) {
                 runCatching {
                   ContextCompat.startForegroundService(
                     context,
@@ -118,7 +144,6 @@ class MainActivity : ComponentActivity() {
                 }
               }
             }
-            Lifecycle.Event.ON_PAUSE -> mainViewModel.setForeground(false)
             else -> {}
           }
         }
@@ -126,83 +151,136 @@ class MainActivity : ComponentActivity() {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
       }
 
-      CardinalTheme(themeMode = themeMode) {
-        if (token.isNullOrBlank()) {
-          AuthScreen(viewModel = authViewModel)
-        } else {
-          CardinalMainNav(
-            repo = repository,
-            mainViewModel = mainViewModel,
-            deepLink = pendingDeepLink.value,
-            onConsumeDeepLink = { pendingDeepLink.value = null },
-          )
-        }
+      CompositionLocalProvider(
+        LocalDownloadedHeavyAvatars provides downloadedHeavyAvatars,
+        LocalOnMarkHeavyAvatarDownloaded provides { url -> mainViewModel.markHeavyAvatarDownloaded(url) },
+      ) {
+        CardinalTheme(themeMode = themeMode) {
+          if (token.isNullOrBlank()) {
+            AuthScreen(viewModel = authViewModel)
+          } else {
+            CardinalMainNav(
+              repo = repository,
+              mainViewModel = mainViewModel,
+              deepLink = pendingDeepLink.value,
+              onConsumeDeepLink = { pendingDeepLink.value = null },
+            )
+          }
 
-        // Global @username Resolve Preview Dialog
-        val resolved = mainState.resolvedEntity
-        if (resolved != null) {
-          ResolveResultDialog(
-            resolved = resolved,
-            onDismiss = { mainViewModel.dismissResolvedEntity() },
-            onStartPrivateChat = { userId, onOpened ->
-              mainViewModel.startPrivateChat(peerUserId = userId, onOpened = onOpened)
-            },
-            onJoinPublicChat = { chatId, _ ->
-              mainViewModel.dismissResolvedEntity()
-              pendingDeepLink.value = "open_preview:$chatId"
-            },
-            onNavigateToChat = { chatId ->
-              mainViewModel.dismissResolvedEntity()
-              pendingDeepLink.value = "open_chat:$chatId"
-            },
-          )
-        }
+          // Global User Profile Preview Dialog
+          val profilePreview = mainState.userProfilePreview
+          if (profilePreview != null) {
+            UserProfilePreviewDialog(
+              preview = profilePreview,
+              onDismiss = { mainViewModel.dismissUserProfilePreview() },
+              onSendMessage = {
+                mainViewModel.dismissUserProfilePreview()
+                val existing = profilePreview.existingChatId
+                if (existing != null && existing > 0L && profilePreview.existingChatHasMessages) {
+                  pendingDeepLink.value = "open_chat:$existing"
+                } else {
+                  pendingDeepLink.value = "open_pending_peer:${profilePreview.user.id}"
+                }
+              },
+            )
+          }
 
-        // Global Invalid / Not Found @username Dialog
-        val resolveError = mainState.resolveErrorMessage
-        if (!resolveError.isNullOrBlank()) {
-          CardinalAlertDialog(
-            onDismissRequest = { mainViewModel.dismissResolveError() },
-            title = {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-              ) {
-                Icon(
-                  imageVector = Icons.Default.AlternateEmail,
-                  contentDescription = null,
-                  tint = BannedRed,
-                  modifier = Modifier.size(22.dp),
-                )
-                Text(
-                  text = "آیدی نامعتبر یا ناموجود",
-                  fontWeight = FontWeight.Bold,
-                )
-              }
-            },
-            text = {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-              ) {
-                Icon(
-                  Icons.Default.ErrorOutline,
-                  contentDescription = null,
-                  tint = BannedRed,
-                  modifier = Modifier.size(20.dp),
-                )
-                Text(
-                  text = resolveError,
-                  style = MaterialTheme.typography.bodyMedium,
-                )
-              }
-            },
-            confirmButton = {
-              Button(onClick = { mainViewModel.dismissResolveError() }) {
-                Text("متوجه شدم")
-              }
-            },
-          )
+          // Global Read-Only Private Invite Preview Dialog (NEVER blind auto-join)
+          val invitePreview = mainState.invitePreview
+          if (invitePreview != null) {
+            InvitePreviewDialog(
+              preview = invitePreview,
+              onDismiss = { mainViewModel.dismissInvitePreview() },
+              onJoin = {
+                val code = invitePreview.inviteCode.orEmpty()
+                if (code.isNotBlank()) {
+                  mainViewModel.joinFromInvitePreview(code) { chatId ->
+                    pendingDeepLink.value = "open_chat:$chatId"
+                  }
+                } else if (invitePreview.chat != null) {
+                  mainViewModel.dismissInvitePreview()
+                  pendingDeepLink.value = "open_chat:${invitePreview.chat.id}"
+                }
+              },
+              onOpenExisting = { chatId ->
+                mainViewModel.dismissInvitePreview()
+                pendingDeepLink.value = "open_chat:$chatId"
+              },
+            )
+          }
+
+          // Global @username Resolve Preview Dialog
+          val resolved = mainState.resolvedEntity
+          val jumpPostId = mainState.resolvedJumpPostId
+          if (resolved != null) {
+            ResolveResultDialog(
+              resolved = resolved,
+              onDismiss = { mainViewModel.dismissResolvedEntity() },
+              onOpenPendingPeer = { userId ->
+                mainViewModel.dismissResolvedEntity()
+                pendingDeepLink.value = "open_pending_peer:$userId"
+              },
+              onJoinPublicChat = { chatId ->
+                mainViewModel.dismissResolvedEntity()
+                pendingDeepLink.value =
+                  if (jumpPostId != null && jumpPostId > 0L) "open_preview_jump:$chatId:$jumpPostId"
+                  else "open_preview:$chatId"
+              },
+              onNavigateToChat = { chatId ->
+                mainViewModel.dismissResolvedEntity()
+                pendingDeepLink.value =
+                  if (jumpPostId != null && jumpPostId > 0L) "open_chat_jump:$chatId:$jumpPostId"
+                  else "open_chat:$chatId"
+              },
+            )
+          }
+
+          // Global Invalid / Not Found @username Dialog
+          val resolveError = mainState.resolveErrorMessage
+          if (!resolveError.isNullOrBlank()) {
+            CardinalAlertDialog(
+              onDismissRequest = { mainViewModel.dismissResolveError() },
+              title = {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Icon(
+                    imageVector = Icons.Default.AlternateEmail,
+                    contentDescription = null,
+                    tint = BannedRed,
+                    modifier = Modifier.size(22.dp),
+                  )
+                  Text(
+                    text = "آیدی نامعتبر یا ناموجود",
+                    fontWeight = FontWeight.Bold,
+                  )
+                }
+              },
+              text = {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Icon(
+                    Icons.Default.ErrorOutline,
+                    contentDescription = null,
+                    tint = BannedRed,
+                    modifier = Modifier.size(20.dp),
+                  )
+                  Text(
+                    text = resolveError,
+                    style = MaterialTheme.typography.bodyMedium,
+                  )
+                }
+              },
+              confirmButton = {
+                Button(onClick = { mainViewModel.dismissResolveError() }) {
+                  Text("متوجه شدم")
+                }
+              },
+            )
+          }
         }
       }
     }
@@ -237,15 +315,38 @@ private fun CardinalMainNav(
   onConsumeDeepLink: () -> Unit,
 ) {
   val navController = rememberNavController()
+  val context = LocalContext.current
   var skipNextPopTransition by remember { mutableStateOf(false) }
 
   LaunchedEffect(deepLink) {
     if (!deepLink.isNullOrBlank()) {
       when {
+        deepLink.startsWith("open_chat_jump:") -> {
+          val parts = deepLink.removePrefix("open_chat_jump:").split(':')
+          val id = parts.getOrNull(0)?.toLongOrNull()
+          val postId = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+          if (id != null && id > 0L) {
+            navController.navigate("chat/$id?jumpTo=$postId") { launchSingleTop = true }
+          }
+        }
+        deepLink.startsWith("open_preview_jump:") -> {
+          val parts = deepLink.removePrefix("open_preview_jump:").split(':')
+          val id = parts.getOrNull(0)?.toLongOrNull()
+          val postId = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+          if (id != null && id > 0L) {
+            navController.navigate("chat/$id?jumpTo=$postId&isPreview=true") { launchSingleTop = true }
+          }
+        }
         deepLink.startsWith("open_chat:") -> {
           val id = deepLink.removePrefix("open_chat:").toLongOrNull()
           if (id != null && id > 0L) {
             navController.navigate("chat/$id") { launchSingleTop = true }
+          }
+        }
+        deepLink.startsWith("open_pending_peer:") -> {
+          val peerId = deepLink.removePrefix("open_pending_peer:").toLongOrNull()
+          if (peerId != null && peerId > 0L) {
+            navController.navigate("chat/0?pendingPeerId=$peerId") { launchSingleTop = true }
           }
         }
         deepLink.startsWith("open_preview:") -> {
@@ -254,17 +355,22 @@ private fun CardinalMainNav(
             navController.navigate("chat/$id?isPreview=true") { launchSingleTop = true }
           }
         }
-        deepLink.contains("#join=") -> {
-          val code = deepLink.substringAfter("#join=").trim()
-          if (code.isNotEmpty()) {
-            mainViewModel.joinByInvite(code) { chatId ->
-              navController.navigate("chat/$chatId") { launchSingleTop = true }
+        else -> {
+          when (val target = AdTargetParser.parseRawUrl(deepLink)) {
+            is ParsedTarget.Invite -> mainViewModel.openInvitePreview(target.code)
+            is ParsedTarget.Mention -> {
+              mainViewModel.resolveUsername(target.handle, target.postId) { chatId, pId, isPreview ->
+                val route =
+                  if (isPreview) "chat/$chatId?jumpTo=$pId&isPreview=true"
+                  else "chat/$chatId?jumpTo=$pId"
+                navController.navigate(route) { launchSingleTop = true }
+              }
             }
+            is ParsedTarget.External -> {
+              runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target.url))) }
+            }
+            null -> Unit
           }
-        }
-        deepLink.contains("#@") -> {
-          val uname = deepLink.substringAfter("#@").trim()
-          if (uname.isNotEmpty()) mainViewModel.resolveUsername(uname)
         }
       }
       onConsumeDeepLink()
@@ -344,7 +450,7 @@ private fun CardinalMainNav(
     }
 
     composable(
-      route = "chat/{chatId}?jumpTo={jumpTo}&isPreview={isPreview}",
+      route = "chat/{chatId}?jumpTo={jumpTo}&isPreview={isPreview}&pendingPeerId={pendingPeerId}",
       arguments = listOf(
         navArgument("chatId") { type = NavType.LongType },
         navArgument("jumpTo") {
@@ -355,15 +461,27 @@ private fun CardinalMainNav(
           type = NavType.BoolType
           defaultValue = false
         },
+        navArgument("pendingPeerId") {
+          type = NavType.LongType
+          defaultValue = 0L
+        },
       ),
     ) { backStackEntry ->
       val chatId = backStackEntry.arguments?.getLong("chatId") ?: return@composable
       val jumpTo = backStackEntry.arguments?.getLong("jumpTo") ?: 0L
       val isPreview = backStackEntry.arguments?.getBoolean("isPreview") ?: false
+      val pendingPeerId = backStackEntry.arguments?.getLong("pendingPeerId") ?: 0L
       val chatViewModel: ChatViewModel =
         viewModel(
-          key = "chat_${chatId}_$isPreview",
-          factory = ChatViewModel.Factory(chatId, repo, isPreview = isPreview),
+          key = "chat_${chatId}_${isPreview}_${pendingPeerId}_$jumpTo",
+          factory =
+            ChatViewModel.Factory(
+              chatId = chatId,
+              repo = repo,
+              isPreview = isPreview,
+              initialJumpMessageId = jumpTo.takeIf { it > 0L },
+              pendingPeerId = pendingPeerId,
+            ),
         )
       ChatDetailScreen(
         chatId = chatId,
@@ -382,6 +500,12 @@ private fun CardinalMainNav(
           navController.navigate("chatInfo/$id?chatType=$chatType") { launchSingleTop = true }
         },
         onOpenChat = { id -> navController.navigate("chat/$id") { launchSingleTop = true } },
+        onOpenChatAtMessage = { id, jumpTo, isPreviewTarget ->
+          val route =
+            if (jumpTo > 0L) "chat/$id?jumpTo=$jumpTo&isPreview=$isPreviewTarget"
+            else "chat/$id?isPreview=$isPreviewTarget"
+          navController.navigate(route) { launchSingleTop = true }
+        },
       )
     }
 
@@ -451,11 +575,244 @@ private fun CardinalMainNav(
 }
 
 @Composable
+private fun UserProfilePreviewDialog(
+  preview: UserProfilePreviewState,
+  onDismiss: () -> Unit,
+  onSendMessage: () -> Unit,
+) {
+  val extColors = LocalCardinalColors.current
+  val u = preview.user
+  val isBot = u.isSupportBot || u.username.equals("support", ignoreCase = true)
+  val yellowActive = Formatters.isYellowBadgeActive(u.isPremiumYellow, u.yellowBadgeExpiresAt)
+  val statusEmoji =
+    if (u.hasVipOrOfficialBadge()) u.statusEmoji?.takeIf { it.isNotBlank() } else null
+
+  CardinalAlertDialog(
+    onDismissRequest = onDismiss,
+    title = null,
+    text = {
+      Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        CardinalAvatar(
+          title = u.fullName,
+          avatarUrl = u.avatarUrl,
+          avatarColor = u.avatarColor,
+          avatarIsHeavy = u.avatarIsHeavy,
+          isOnline = u.isOnline,
+          isSupportBot = isBot,
+          ringStyle = resolveAvatarRingStyle(u.isVerifiedBlue || isBot, yellowActive, isSupportBot = isBot),
+          size = 76.dp,
+        )
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+        ) {
+          Text(
+            text = u.fullName,
+            style = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp),
+            fontWeight = FontWeight.Bold,
+            color = extColors.textPrimary,
+          )
+          VerifiedBadgesRow(u.isVerifiedBlue || isBot, yellowActive, badgeSize = 17.dp)
+          if (statusEmoji != null) {
+            Text(text = statusEmoji, fontSize = 17.sp)
+          }
+          if (isBot) OfficialBotBadge()
+        }
+
+        if (!u.username.isNullOrBlank()) {
+          Surface(
+            color = extColors.accentSoft,
+            shape = RoundedCornerShape(999.dp),
+          ) {
+            Text(
+              text = Formatters.formatHandle(u.username),
+              style = MaterialTheme.typography.labelMedium,
+              color = extColors.accentText,
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            )
+          }
+        }
+
+        val presenceText =
+          when {
+            isBot -> "ربات رسمی پشتیبانی کاردینال"
+            u.isOnline -> "آنلاین"
+            u.lastSeenHidden -> "آخرین بازدید اخیراً"
+            !u.lastSeenAt.isNullOrBlank() -> "آخرین بازدید: ${Formatters.formatShortDateTime(u.lastSeenAt)}"
+            else -> null
+          }
+        if (presenceText != null) {
+          Text(
+            text = presenceText,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (u.isOnline) OnlineEmerald else extColors.textSecondary,
+          )
+        }
+
+        if (!u.bio.isNullOrBlank()) {
+          Surface(
+            color = extColors.groupedBackground.copy(alpha = 0.72f),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+          ) {
+            Text(
+              text = u.bio,
+              style = MaterialTheme.typography.bodyMedium,
+              color = extColors.textPrimary,
+              textAlign = TextAlign.Start,
+              modifier = Modifier.padding(12.dp),
+            )
+          }
+        }
+
+        if (!u.phone.isNullOrBlank()) {
+          Row(
+            modifier =
+              Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(extColors.groupedBackground.copy(alpha = 0.55f))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Default.Phone,
+              contentDescription = null,
+              tint = OnlineEmerald,
+              modifier = Modifier.size(18.dp),
+            )
+            Text(
+              text = Formatters.formatPhone(u.phone),
+              style = MaterialTheme.typography.bodyMedium,
+              color = extColors.textPrimary,
+            )
+          }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+        Button(
+          onClick = onSendMessage,
+          shape = RoundedCornerShape(14.dp),
+          modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("profile_preview_send_msg"),
+        ) {
+          Icon(
+            imageVector = Icons.Default.ChatBubbleOutline,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+          Text("ارسال پیام")
+        }
+      }
+    },
+    confirmButton = {
+      TextButton(onClick = onDismiss) { Text("بستن") }
+    },
+  )
+}
+
+@Composable
+private fun InvitePreviewDialog(
+  preview: PublicChatPreviewResponseDto,
+  onDismiss: () -> Unit,
+  onJoin: () -> Unit,
+  onOpenExisting: (Long) -> Unit,
+) {
+  val extColors = LocalCardinalColors.current
+  val chat = preview.chat
+  val title = chat?.title ?: "گفت‌وگوی خصوصی"
+  val desc = chat?.description
+  val members = chat?.memberCount ?: 0
+  val isChannel = chat?.type == "channel"
+
+  CardinalAlertDialog(
+    onDismissRequest = onDismiss,
+    title = {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Icon(
+          imageVector = Icons.Default.GroupAdd,
+          contentDescription = null,
+          tint = extColors.accentText,
+          modifier = Modifier.size(22.dp),
+        )
+        Text(
+          text = if (isChannel) "دعوت به کانال" else "دعوت به گروه",
+          fontWeight = FontWeight.Bold,
+        )
+      }
+    },
+    text = {
+      Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        CardinalAvatar(
+          title = title,
+          avatarUrl = chat?.avatarUrl,
+          avatarColor = chat?.avatarColor,
+          avatarIsHeavy = chat?.avatarIsHeavy ?: false,
+          ringStyle = resolveAvatarRingStyle(chat?.isVerifiedBlue ?: false, chat?.isPremiumYellow ?: false),
+          size = 72.dp,
+        )
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+          VerifiedBadgesRow(chat?.isVerifiedBlue ?: false, chat?.isPremiumYellow ?: false)
+        }
+        Text(
+          text = "${Formatters.formatInt(members)} ${if (isChannel) "مشترک" else "عضو"}",
+          style = MaterialTheme.typography.bodySmall,
+          color = extColors.textSecondary,
+        )
+        if (!desc.isNullOrBlank()) {
+          Text(
+            text = desc,
+            style = MaterialTheme.typography.bodySmall,
+            color = extColors.textPrimary.copy(alpha = 0.88f),
+            textAlign = TextAlign.Center,
+          )
+        }
+      }
+    },
+    confirmButton = {
+      if (preview.isMember && chat != null) {
+        Button(
+          onClick = { onOpenExisting(chat.id) },
+          modifier = Modifier.testTag("invite_preview_open_btn"),
+        ) {
+          Text(if (isChannel) "مشاهده کانال" else "مشاهده گروه")
+        }
+      } else {
+        Button(
+          onClick = onJoin,
+          modifier = Modifier.testTag("invite_preview_join_btn"),
+        ) {
+          Text(if (isChannel) "عضویت در کانال" else "عضویت در گروه")
+        }
+      }
+    },
+    dismissButton = {
+      TextButton(onClick = onDismiss) { Text("انصراف") }
+    },
+  )
+}
+
+@Composable
 private fun ResolveResultDialog(
   resolved: ResolveResponseDto,
   onDismiss: () -> Unit,
-  onStartPrivateChat: (Long, (Long) -> Unit) -> Unit,
-  onJoinPublicChat: (Long, (Long) -> Unit) -> Unit,
+  onOpenPendingPeer: (Long) -> Unit,
+  onJoinPublicChat: (Long) -> Unit,
   onNavigateToChat: (Long) -> Unit,
 ) {
   CardinalAlertDialog(
@@ -486,7 +843,7 @@ private fun ResolveResultDialog(
             avatarIsHeavy = u.avatarIsHeavy,
             isSupportBot = isBot,
             ringStyle = resolveAvatarRingStyle(u.isVerifiedBlue || isBot, yellowActive, isSupportBot = isBot),
-            size = 64.dp,
+            size = 72.dp,
           )
           Spacer(modifier = Modifier.height(10.dp))
           Row(
@@ -571,20 +928,20 @@ private fun ResolveResultDialog(
         Button(
           onClick = {
             val existing = resolved.existingChatId
-            if (existing != null) {
+            if (existing != null && existing > 0L && (resolved.existingChatHasMessages || resolved.isSelf)) {
               onNavigateToChat(existing)
             } else {
-              onStartPrivateChat(resolved.user.id, onNavigateToChat)
+              onOpenPendingPeer(resolved.user.id)
             }
           }
         ) {
-          Text(if (resolved.isSelf) "پیام‌های ذخیره‌شده" else "شروع گفت‌وگو")
+          Text(if (resolved.isSelf) "پیام‌های ذخیره‌شده" else "ارسال پیام")
         }
       } else if (resolved.isMember && resolved.chat != null) {
         Button(onClick = { onNavigateToChat(resolved.chat.id) }) { Text("باز کردن گفت‌وگو") }
       } else if (resolved.chatPreview != null && !resolved.isBanned) {
         val isChannel = resolved.chatPreview.type == "channel" || resolved.entityType == "channel"
-        Button(onClick = { onJoinPublicChat(resolved.chatPreview.id, onNavigateToChat) }) {
+        Button(onClick = { onJoinPublicChat(resolved.chatPreview.id) }) {
           Text(if (isChannel) "مشاهده کانال" else "مشاهده گروه")
         }
       }

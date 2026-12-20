@@ -81,6 +81,7 @@ object CardinalNotificationHelper {
     context: Context,
     chat: ChatDto?,
     message: MessageDto,
+    overrideText: String? = null,
   ) {
     if (!hasNotificationPermission(context)) return
     ensureChannels(context)
@@ -110,7 +111,7 @@ object CardinalNotificationHelper {
         ""
       }
 
-    val contentText = "$senderPrefix$rawPreview"
+    val contentText = overrideText ?: "$senderPrefix$rawPreview"
 
     val intent =
       Intent(context, MainActivity::class.java).apply {

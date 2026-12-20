@@ -1,5 +1,6 @@
 package com.example.util
 
+import android.util.LruCache
 import androidx.compose.ui.graphics.Color
 import com.example.data.model.ChatDto
 import java.text.SimpleDateFormat
@@ -11,6 +12,31 @@ import kotlin.math.ceil
 
 object Formatters {
   private val persianDigits = charArrayOf('۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹')
+  private val TEHRAN_TZ: TimeZone = TimeZone.getTimeZone("Asia/Tehran")
+  private val UTC_TZ: TimeZone = TimeZone.getTimeZone("UTC")
+  private val isoMillisCache = LruCache<String, Long>(1024)
+
+  private val timeLocalFmt = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue() = SimpleDateFormat("HH:mm", Locale.US)
+  }
+  private val timeTehranFmt = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue() =
+      SimpleDateFormat("HH:mm", Locale.US).apply { timeZone = TEHRAN_TZ }
+  }
+  private val scheduleFmt = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue() = SimpleDateFormat("yyyy/MM/dd • HH:mm", Locale.US)
+  }
+  private val dateSlashFmt = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue() = SimpleDateFormat("yyyy/MM/dd", Locale.US)
+  }
+  private val fallbackIsoFmts = object : ThreadLocal<List<Pair<String, SimpleDateFormat>>>() {
+    override fun initialValue() = listOf(
+      "yyyy-MM-dd'T'HH:mm:ssZZZZZ" to SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZZZZZ", Locale.US),
+      "yyyy-MM-dd'T'HH:mm:ss'Z'" to
+        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply { timeZone = UTC_TZ },
+      "yyyy-MM-dd HH:mm:ss" to SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US),
+    )
+  }
 
   private val isoRegex =
     Regex(
@@ -49,7 +75,17 @@ object Formatters {
 
   fun parseIsoMillis(iso: String?): Long? {
     if (iso.isNullOrBlank()) return null
-    val match = isoRegex.matchEntire(iso.trim())
+    val key = iso.trim()
+    isoMillisCache.get(key)?.let { return it }
+    val parsed = parseIsoMillisUncached(key)
+    if (parsed != null) {
+      isoMillisCache.put(key, parsed)
+    }
+    return parsed
+  }
+
+  private fun parseIsoMillisUncached(iso: String): Long? {
+    val match = isoRegex.matchEntire(iso)
     if (match != null) {
       return try {
         val year = match.groupValues[1].toInt()
@@ -63,7 +99,7 @@ object Formatters {
         val tz =
           when {
             tzRaw.isEmpty() -> TimeZone.getDefault()
-            tzRaw == "Z" -> TimeZone.getTimeZone("UTC")
+            tzRaw == "Z" -> UTC_TZ
             else -> {
               val normalized =
                 if (tzRaw.contains(":")) "GMT$tzRaw"
@@ -86,18 +122,9 @@ object Formatters {
         null
       }
     }
-    val patterns =
-      listOf(
-        "yyyy-MM-dd'T'HH:mm:ssZZZZZ",
-        "yyyy-MM-dd'T'HH:mm:ss'Z'",
-        "yyyy-MM-dd HH:mm:ss",
-      )
-    for (pattern in patterns) {
+    val formats = fallbackIsoFmts.get().orEmpty()
+    for ((_, sdf) in formats) {
       try {
-        val sdf = SimpleDateFormat(pattern, Locale.US)
-        if (pattern.endsWith("'Z'")) {
-          sdf.timeZone = TimeZone.getTimeZone("UTC")
-        }
         val date = sdf.parse(iso)
         if (date != null) return date.time
       } catch (_: Exception) {
@@ -106,9 +133,29 @@ object Formatters {
     return null
   }
 
+  private fun formatJalaliDate(calMsg: Calendar, calNow: Calendar): String {
+    val (jy, jm, jd) = gregorianToJalali(
+      calMsg.get(Calendar.YEAR),
+      calMsg.get(Calendar.MONTH) + 1,
+      calMsg.get(Calendar.DAY_OF_MONTH),
+    )
+    val (nowJy, _, _) = gregorianToJalali(
+      calNow.get(Calendar.YEAR),
+      calNow.get(Calendar.MONTH) + 1,
+      calNow.get(Calendar.DAY_OF_MONTH),
+    )
+    val monthName = persianMonths.getOrElse(jm - 1) { "" }
+    return if (jy == nowJy) {
+      "${formatInt(jd)} $monthName"
+    } else {
+      "${formatInt(jd)} $monthName ${formatInt(jy)}"
+    }
+  }
+
   fun formatMessageTime(iso: String?): String {
     val millis = parseIsoMillis(iso) ?: return ""
-    val fmt = SimpleDateFormat("HH:mm", Locale.US)
+    val fmt = timeLocalFmt.get() ?: return ""
+    fmt.timeZone = TimeZone.getDefault()
     return toPersianDigits(fmt.format(Date(millis)))
   }
 
@@ -122,15 +169,13 @@ object Formatters {
         calNow.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR)
     if (sameDay) return formatMessageTime(iso)
 
-    val calYesterday =
-      Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
+    val calYesterday = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
     val isYesterday =
       calYesterday.get(Calendar.YEAR) == calMsg.get(Calendar.YEAR) &&
         calYesterday.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR)
     if (isYesterday) return "دیروز"
 
-    val fmt = SimpleDateFormat("MM/dd", Locale.US)
-    return toPersianDigits(fmt.format(Date(millis)))
+    return formatJalaliDate(calMsg, calNow)
   }
 
   fun formatDayKey(iso: String?): String {
@@ -156,8 +201,7 @@ object Formatters {
     ) {
       return "دیروز"
     }
-    val fmt = SimpleDateFormat("yyyy/MM/dd", Locale.US)
-    return toPersianDigits(fmt.format(Date(millis)))
+    return formatJalaliDate(calMsg, calNow)
   }
 
   fun resolveMediaUrl(raw: String?): String? {
@@ -299,30 +343,22 @@ object Formatters {
    */
   fun formatSessionDateTime(lastUsedIso: String?, fallbackIso: String? = null): String {
     val millis = parseIsoMillis(lastUsedIso) ?: parseIsoMillis(fallbackIso) ?: return ""
-    val tehranTz = TimeZone.getTimeZone("Asia/Tehran")
-    val calNow = Calendar.getInstance(tehranTz)
-    val calMsg = Calendar.getInstance(tehranTz).apply { timeInMillis = millis }
-    val timeFmt = SimpleDateFormat("HH:mm", Locale.US).apply { timeZone = tehranTz }
-    val timeStr = toPersianDigits(timeFmt.format(Date(millis)))
+    val calNow = Calendar.getInstance(TEHRAN_TZ)
+    val calMsg = Calendar.getInstance(TEHRAN_TZ).apply { timeInMillis = millis }
+    val timeStr = toPersianDigits(timeTehranFmt.get()?.format(Date(millis)).orEmpty())
 
     val sameDay =
       calNow.get(Calendar.YEAR) == calMsg.get(Calendar.YEAR) &&
         calNow.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR)
     if (sameDay) return "امروز، $timeStr"
 
-    val calYesterday = Calendar.getInstance(tehranTz).apply { add(Calendar.DAY_OF_YEAR, -1) }
+    val calYesterday = Calendar.getInstance(TEHRAN_TZ).apply { add(Calendar.DAY_OF_YEAR, -1) }
     val isYesterday =
       calYesterday.get(Calendar.YEAR) == calMsg.get(Calendar.YEAR) &&
         calYesterday.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR)
     if (isYesterday) return "دیروز، $timeStr"
 
-    val (_, jm, jd) = gregorianToJalali(
-      calMsg.get(Calendar.YEAR),
-      calMsg.get(Calendar.MONTH) + 1,
-      calMsg.get(Calendar.DAY_OF_MONTH),
-    )
-    val monthName = persianMonths.getOrElse(jm - 1) { "" }
-    return "${formatInt(jd)} $monthName، $timeStr"
+    return "${formatJalaliDate(calMsg, calNow)}، $timeStr"
   }
 
   /** Forces LTR rendering for handles (@username), phone numbers (+98...), and Latin tokens inside RTL text. */
@@ -414,8 +450,10 @@ object Formatters {
 
   fun formatScheduleDisplay(iso: String?): String {
     val millis = parseIsoMillis(iso) ?: return iso.orEmpty()
-    val fmt = SimpleDateFormat("yyyy/MM/dd • HH:mm", Locale.US)
-    return toPersianDigits(fmt.format(Date(millis)))
+    val calNow = Calendar.getInstance()
+    val calMsg = Calendar.getInstance().apply { timeInMillis = millis }
+    val timeStr = toPersianDigits(timeLocalFmt.get()?.apply { timeZone = TimeZone.getDefault() }?.format(Date(millis)).orEmpty())
+    return "${formatJalaliDate(calMsg, calNow)} • $timeStr"
   }
 
   /**
@@ -485,12 +523,12 @@ object Formatters {
     return when (trimmed.lowercase(Locale.US)) {
       "/shrug" -> "¯\\_(ツ)_/¯"
       "/time" -> {
-        val fmt = SimpleDateFormat("HH:mm", Locale.US)
-        "🕒 ساعت اکنون: ${toPersianDigits(fmt.format(Date()))}"
+        val fmt = timeLocalFmt.get()?.apply { timeZone = TimeZone.getDefault() }
+        "🕒 ساعت اکنون: ${toPersianDigits(fmt?.format(Date()).orEmpty())}"
       }
       "/date" -> {
-        val fmt = SimpleDateFormat("yyyy/MM/dd", Locale.US)
-        "📅 تاریخ امروز: ${toPersianDigits(fmt.format(Date()))}"
+        val calNow = Calendar.getInstance()
+        "📅 تاریخ امروز: ${formatJalaliDate(calNow, calNow)}"
       }
       "/flip" -> if (kotlin.random.Random.nextBoolean()) "🪙 شیر" else "🪙 خط"
       "/roll" -> "🎲 عدد تاس: ${formatInt(kotlin.random.Random.nextInt(1, 7))}"

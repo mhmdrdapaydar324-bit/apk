@@ -193,7 +193,7 @@ object NetworkModule {
           .newBuilder()
           .header("Accept", "application/json")
           .header("Content-Type", "application/json; charset=UTF-8")
-          .header("User-Agent", "CardinalAndroid/3.4.3 (Android)")
+          .header("User-Agent", "CardinalAndroid/3.5.0 (Android)")
           .header("X-Platform", "android")
           .header("X-Device-Name", deviceName)
           .header("Cache-Control", "no-cache, no-store")
@@ -251,10 +251,11 @@ object NetworkModule {
             parsed.errors
               ?.mapNotNull { (k, v) -> if (v is String) k to v else null }
               ?.toMap() ?: emptyMap()
+          val resolvedCode = parsed.errorCode ?: "HTTP_${response.code()}"
           return ApiResult.Error(
             httpCode = response.code(),
-            errorCode = parsed.errorCode ?: "HTTP_${response.code()}",
-            message = parsed.message ?: defaultMessageForCode(response.code()),
+            errorCode = resolvedCode,
+            message = sanitizeServerError(parsed.message, response.code(), resolvedCode),
             fieldErrors = fields,
             waitSeconds = waitSeconds,
           )
@@ -267,8 +268,40 @@ object NetworkModule {
     return ApiResult.Error(
       httpCode = response.code(),
       errorCode = "HTTP_${response.code()}",
-      message = defaultMessageForCode(response.code()),
+      message = sanitizeServerError(null, response.code(), null),
     )
+  }
+
+  fun sanitizeServerError(
+    raw: String?,
+    httpCode: Int,
+    errorCode: String? = null,
+  ): String {
+    if (httpCode == 503 || errorCode.equals("SERVICE_BUSY", ignoreCase = true)) {
+      return "سرور لحظه‌ای شلوغ است؛ لطفاً چند ثانیه بعد دوباره تلاش کنید."
+    }
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return defaultMessageForCode(httpCode)
+    val leakIndicators = listOf(
+      "/home/",
+      ".php",
+      "SQLSTATE",
+      "PDOException",
+      "Fatal error",
+      "Stack trace",
+      "Uncaught Exception",
+      "Warning:",
+      "Notice:",
+      "Deprecated:",
+    )
+    if (leakIndicators.any { trimmed.contains(it, ignoreCase = true) }) {
+      return if (httpCode in 500..599) {
+        "خطای موقت در سرور کاردینال رخ داد."
+      } else {
+        defaultMessageForCode(httpCode)
+      }
+    }
+    return trimmed
   }
 
   private fun defaultMessageForCode(code: Int): String =
@@ -277,6 +310,7 @@ object NetworkModule {
       403 -> "شما دسترسی لازم برای این عملیات را ندارید."
       404 -> "مورد درخواستی یافت نشد."
       429 -> "تعداد درخواست‌ها بیش از حد مجاز است. کمی صبر کنید."
+      503 -> "سرور لحظه‌ای شلوغ است؛ لطفاً چند ثانیه بعد دوباره تلاش کنید."
       in 500..599 -> "خطای موقت در سرور کاردینال رخ داد."
       else -> "خطا در برقراری ارتباط با سرور (کد $code)."
     }

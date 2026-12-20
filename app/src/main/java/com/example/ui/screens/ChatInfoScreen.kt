@@ -96,6 +96,7 @@ fun ChatInfoScreen(
   var showAddMemberDialog by remember { mutableStateOf(false) }
   var showThemeSheet by remember { mutableStateOf(false) }
   var showAutoDeleteDialog by remember { mutableStateOf(false) }
+  var showLeaveConfirmDialog by remember { mutableStateOf(false) }
   var adminTargetMember by remember { mutableStateOf<UserDto?>(null) }
   var transferOwnerCandidate by remember { mutableStateOf<UserDto?>(null) }
   var banCandidate by remember { mutableStateOf<UserDto?>(null) }
@@ -322,20 +323,22 @@ fun ChatInfoScreen(
                 color = extColors.accentText,
               )
             } else if (currentChat.type == "private" && peerProfile != null) {
-              val p = peerProfile!!
-              Spacer(modifier = Modifier.height(4.dp))
-              Text(
-                text =
-                  when {
-                    p.isOnline -> "آنلاین"
-                    p.lastSeenHidden -> "آخرین بازدید اخیراً"
-                    !p.lastSeenAt.isNullOrBlank() ->
-                      "آخرین بازدید: ${Formatters.formatShortDateTime(p.lastSeenAt)}"
-                    else -> ""
-                  },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (p.isOnline) OnlineEmerald else extColors.textSecondary,
-              )
+              val p = peerProfile
+              if (p != null) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                  text =
+                    when {
+                      p.isOnline -> "آنلاین"
+                      p.lastSeenHidden -> "آخرین بازدید اخیراً"
+                      !p.lastSeenAt.isNullOrBlank() ->
+                        "آخرین بازدید: ${Formatters.formatShortDateTime(p.lastSeenAt)}"
+                      else -> ""
+                    },
+                  style = MaterialTheme.typography.bodySmall,
+                  color = if (p.isOnline) OnlineEmerald else extColors.textSecondary,
+                )
+              }
             } else {
               Spacer(modifier = Modifier.height(4.dp))
               Text(
@@ -412,8 +415,8 @@ fun ChatInfoScreen(
                 },
                 modifier = Modifier.weight(1f),
               )
-              if (currentChat.type == "private" && !currentChat.isSupportBotChat() && peerProfile != null) {
-                val p = peerProfile!!
+              val p = peerProfile
+              if (currentChat.type == "private" && !currentChat.isSupportBotChat() && p != null) {
                 HeroQuickActionButton(
                   icon = if (p.isContact) Icons.Default.PersonRemove else Icons.Default.PersonAdd,
                   label = if (p.isContact) "حذف" else "مخاطب",
@@ -464,7 +467,7 @@ fun ChatInfoScreen(
                 )
               }
             }
-            if (!currentChat.isSupportBotChat()) {
+            if (!currentChat.isSupportBotChat() && currentChat.canChangeChatSettings()) {
               Spacer(modifier = Modifier.height(10.dp))
               Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -493,6 +496,24 @@ fun ChatInfoScreen(
                     maxLines = 1,
                   )
                 }
+              }
+            }
+            if (currentChat.type != "private" && !currentChat.isSavedChat() && !currentChat.isSupportBotChat() && !currentChat.isMandatory) {
+              Spacer(modifier = Modifier.height(10.dp))
+              OutlinedButton(
+                onClick = { showLeaveConfirmDialog = true },
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = BannedRed),
+                border = BorderStroke(1.dp, BannedRed.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("chat_info_top_leave_btn"),
+              ) {
+                Icon(Icons.Default.ExitToApp, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                  text = if (currentChat.type == "channel") "خروج از کانال" else "خروج از گروه",
+                  fontWeight = FontWeight.SemiBold,
+                  maxLines = 1,
+                )
               }
             }
           }
@@ -561,7 +582,7 @@ fun ChatInfoScreen(
                       textColor = MaterialTheme.colorScheme.onSurface,
                       linkColor = MaterialTheme.colorScheme.primary,
                       onUsernameClick = { uname -> mainViewModel.resolveUsername(uname) },
-                      onInviteCodeClick = { code -> mainViewModel.joinByInvite(code, onOpenChat) },
+                      onInviteCodeClick = { code -> mainViewModel.openInvitePreview(code) },
                       onUrlClick = { url ->
                         val safeUrl = Formatters.resolveMediaUrl(url) ?: url
                         runCatching {
@@ -571,8 +592,8 @@ fun ChatInfoScreen(
                     )
                   }
                 }
-                if (hasPublicPhone) {
-                  val phoneValue = peerProfile!!.phone!!
+                val phoneValue = peerProfile?.phone?.takeIf { it.isNotBlank() }
+                if (currentChat.type == "private" && phoneValue != null) {
                   if (hasPrevRow) {
                     HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.45f))
                   }
@@ -592,8 +613,8 @@ fun ChatInfoScreen(
                     }
                   }
                 }
-                if (hasBirthDate) {
-                  val birthValue = peerProfile!!.birthDate!!
+                val birthValue = peerProfile?.birthDate?.takeIf { it.isNotBlank() }
+                if (currentChat.type == "private" && birthValue != null) {
                   if (hasPrevRow) {
                     HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.45f))
                   }
@@ -766,7 +787,7 @@ fun ChatInfoScreen(
                         .combinedClickable(
                           onClick = {
                             if (member.id != currentUserId) {
-                              mainViewModel.startPrivateChat(peerUserId = member.id, onOpened = onOpenChat)
+                              mainViewModel.openUserProfilePreview(member.id)
                             }
                           },
                           onLongClick = {
@@ -895,11 +916,11 @@ fun ChatInfoScreen(
               )
             }
           } else {
-            items(mediaMessages, key = { "med_${it.id}" }) { m ->
+            items(mediaMessages, key = { "media_${mediaFilter}_${it.id}" }) { m ->
               if (m.media != null) {
                 LinkMediaCard(
                   media = m.media,
-                  modifier = Modifier.padding(horizontal = 16.dp).animateItem(),
+                  modifier = Modifier.padding(horizontal = 16.dp),
                 )
               }
             }
@@ -953,41 +974,24 @@ fun ChatInfoScreen(
           }
         }
 
-        if (currentChat.type != "private" && !currentChat.isSavedChat() && !currentChat.isSupportBotChat()) {
-          item(key = "leave_btn", contentType = "action") {
+        if (currentChat.type != "private" && !currentChat.isSavedChat() && !currentChat.isSupportBotChat() && currentChat.isMandatory) {
+          item(key = "leave_btn_mandatory", contentType = "action") {
             CardinalGroupedSection {
               Row(
-                modifier =
-                  Modifier.fillMaxWidth()
-                    .heightIn(min = 52.dp)
-                    .clickable(enabled = !currentChat.isMandatory) {
-                      scope.launch {
-                        when (val res = repo.leaveChat(chatId)) {
-                          is ApiResult.Success -> {
-                            mainViewModel.refreshInitialData()
-                            onLeftOrDeleted()
-                          }
-                          is ApiResult.Error -> viewModel.setStatusMessage(res.message)
-                        }
-                      }
-                    }
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
               ) {
                 Icon(
                   Icons.Default.ExitToApp,
                   contentDescription = null,
-                  tint = if (currentChat.isMandatory) extColors.textDim else BannedRed,
+                  tint = extColors.textDim,
                   modifier = Modifier.size(22.dp),
                 )
                 Text(
-                  text =
-                    if (currentChat.isMandatory) "کانال/گروه رسمی و اجباری (خروج غیرمجاز)"
-                    else if (currentChat.type == "channel") "خروج از کانال"
-                    else "خروج از گروه",
+                  text = "کانال/گروه رسمی و اجباری (خروج غیرمجاز)",
                   style = MaterialTheme.typography.bodyLarge,
-                  color = if (currentChat.isMandatory) extColors.textDim else BannedRed,
+                  color = extColors.textDim,
                   fontWeight = FontWeight.Medium,
                 )
               }
@@ -997,6 +1001,42 @@ fun ChatInfoScreen(
         }
       }
     }
+  }
+
+  if (showLeaveConfirmDialog && currentChat != null) {
+    val isChannel = currentChat.type == "channel"
+    CardinalAlertDialog(
+      onDismissRequest = { showLeaveConfirmDialog = false },
+      title = { Text(if (isChannel) "خروج از کانال" else "خروج از گروه") },
+      text = {
+        Text(
+          if (isChannel) "آیا مطمئن هستید که می‌خواهید از کانال «${currentChat.title}» خارج شوید؟"
+          else "آیا مطمئن هستید که می‌خواهید از گروه «${currentChat.title}» خارج شوید؟"
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            showLeaveConfirmDialog = false
+            scope.launch {
+              when (val res = repo.leaveChat(chatId)) {
+                is ApiResult.Success -> {
+                  mainViewModel.refreshInitialData()
+                  onLeftOrDeleted()
+                }
+                is ApiResult.Error -> viewModel.setStatusMessage(res.message)
+              }
+            }
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = BannedRed),
+        ) {
+          Text("خروج")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showLeaveConfirmDialog = false }) { Text("انصراف") }
+      },
+    )
   }
 
   if (showEditChatDialog && currentChat != null) {
@@ -1231,7 +1271,7 @@ fun ChatInfoScreen(
           modifier =
             Modifier.clickable {
               memberActionTarget = null
-              mainViewModel.startPrivateChat(peerUserId = actionMember.id, onOpened = onOpenChat)
+              mainViewModel.openUserProfilePreview(actionMember.id)
             },
         )
 

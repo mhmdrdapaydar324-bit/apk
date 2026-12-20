@@ -30,6 +30,9 @@ class SessionPreferences(private val context: Context) {
   private val wallpaperKey = stringPreferencesKey("chat_wallpaper")
   private val messageFontSizeKey = floatPreferencesKey("message_font_size")
   private val recentEmojisKey = stringPreferencesKey("recent_emojis_v1")
+  private val downloadedHeavyAvatarsKey = stringSetPreferencesKey("downloaded_heavy_avatars_v1")
+  private val backgroundSyncEnabledKey = booleanPreferencesKey("background_sync_enabled_v1")
+  private val imeHeightPxKey = intPreferencesKey("ime_height_px_v1")
 
   private val userAdapter = NetworkModule.moshi.adapter(UserDto::class.java)
 
@@ -72,6 +75,21 @@ class SessionPreferences(private val context: Context) {
         if (raw.isBlank()) emptyList()
         else raw.split("\u001F").filter { it.isNotBlank() }.take(24)
       }
+      .distinctUntilChanged()
+
+  val downloadedHeavyAvatarsFlow: Flow<Set<String>> =
+    context.dataStore.data
+      .map { prefs -> prefs[downloadedHeavyAvatarsKey] ?: emptySet() }
+      .distinctUntilChanged()
+
+  val backgroundSyncEnabledFlow: Flow<Boolean> =
+    context.dataStore.data
+      .map { prefs -> prefs[backgroundSyncEnabledKey] ?: false }
+      .distinctUntilChanged()
+
+  val imeHeightPxFlow: Flow<Int> =
+    context.dataStore.data
+      .map { prefs -> prefs[imeHeightPxKey] ?: 0 }
       .distinctUntilChanged()
 
   suspend fun getToken(): String? = context.dataStore.data.first()[tokenKey]
@@ -134,17 +152,56 @@ class SessionPreferences(private val context: Context) {
     }
   }
 
+  suspend fun markHeavyAvatarDownloaded(url: String) {
+    val clean = url.trim()
+    if (clean.isEmpty()) return
+    context.dataStore.edit { prefs ->
+      val current = prefs[downloadedHeavyAvatarsKey] ?: emptySet()
+      if (clean !in current) {
+        prefs[downloadedHeavyAvatarsKey] = current + clean
+      }
+    }
+  }
+
+  suspend fun clearDownloadedHeavyAvatars() {
+    context.dataStore.edit { prefs ->
+      prefs.remove(downloadedHeavyAvatarsKey)
+    }
+  }
+
+  suspend fun isBackgroundSyncEnabled(): Boolean =
+    context.dataStore.data.first()[backgroundSyncEnabledKey] ?: false
+
+  suspend fun setBackgroundSyncEnabled(enabled: Boolean) {
+    context.dataStore.edit { prefs ->
+      prefs[backgroundSyncEnabledKey] = enabled
+    }
+  }
+
+  suspend fun saveImeHeightPx(heightPx: Int) {
+    if (heightPx <= 0) return
+    context.dataStore.edit { prefs ->
+      if (prefs[imeHeightPxKey] != heightPx) {
+        prefs[imeHeightPxKey] = heightPx
+      }
+    }
+  }
+
   suspend fun clearSession() {
     context.dataStore.edit { prefs ->
       val savedTheme = prefs[themeModeKey]
       val savedWallpaper = prefs[wallpaperKey]
       val savedFontSize = prefs[messageFontSizeKey]
       val savedRecentEmojis = prefs[recentEmojisKey]
+      val savedImeHeight = prefs[imeHeightPxKey]
+      val savedBgSync = prefs[backgroundSyncEnabledKey]
       prefs.clear()
       if (savedTheme != null) prefs[themeModeKey] = savedTheme
       if (savedWallpaper != null) prefs[wallpaperKey] = savedWallpaper
       if (savedFontSize != null) prefs[messageFontSizeKey] = savedFontSize
       if (savedRecentEmojis != null) prefs[recentEmojisKey] = savedRecentEmojis
+      if (savedImeHeight != null) prefs[imeHeightPxKey] = savedImeHeight
+      if (savedBgSync != null) prefs[backgroundSyncEnabledKey] = savedBgSync
     }
   }
 }

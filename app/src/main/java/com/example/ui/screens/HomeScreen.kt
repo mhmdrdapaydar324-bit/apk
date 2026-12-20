@@ -87,11 +87,13 @@ import com.example.ui.components.resolveAvatarRingStyle
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.ChatFilterTab
 import com.example.ui.viewmodel.MainViewModel
+import com.example.util.AdTargetParser
 import com.example.util.Formatters
+import com.example.util.GlassButtonParser
+import com.example.util.ParsedTarget
 import com.example.util.effectiveIsVerifiedBlue
 import com.example.util.hasVipOrOfficialBadge
 import com.example.util.isSavedChat
-import com.example.util.GlassButtonParser
 import com.example.util.isSupportBotChat
 import kotlinx.coroutines.launch
 
@@ -123,10 +125,22 @@ fun HomeScreen(
   var showFoldersSheet by remember { mutableStateOf(false) }
   var chatOptionsTarget by remember { mutableStateOf<ChatDto?>(null) }
   var clearHistoryTarget by remember { mutableStateOf<ChatDto?>(null) }
+  var selectedChatIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+  var showBatchDeleteConfirm by remember { mutableStateOf(false) }
 
   var isSearchOpen by remember { mutableStateOf(false) }
   var searchQuery by remember { mutableStateOf("") }
   val searchFocusRequester = remember { FocusRequester() }
+
+  val isSelectionMode = selectedChatIds.isNotEmpty()
+  val selectedChats = remember(state.chats, selectedChatIds) {
+    state.chats.filter { it.id in selectedChatIds }
+  }
+  val toggleChatSelection: (ChatDto) -> Unit = { chat ->
+    selectedChatIds =
+      if (chat.id in selectedChatIds) selectedChatIds - chat.id
+      else selectedChatIds + chat.id
+  }
 
   fun closeSearch() {
     isSearchOpen = false
@@ -134,8 +148,9 @@ fun HomeScreen(
     viewModel.clearGlobalSearch()
   }
 
-  BackHandler(enabled = isSearchOpen) { closeSearch() }
-  BackHandler(enabled = !isSearchOpen && state.showArchived) { viewModel.setShowArchived(false) }
+  BackHandler(enabled = isSelectionMode) { selectedChatIds = emptySet() }
+  BackHandler(enabled = !isSelectionMode && isSearchOpen) { closeSearch() }
+  BackHandler(enabled = !isSelectionMode && !isSearchOpen && state.showArchived) { viewModel.setShowArchived(false) }
 
   LaunchedEffect(isSearchOpen) {
     if (isSearchOpen) {
@@ -208,8 +223,9 @@ fun HomeScreen(
         drawerContainerColor = extColors.drawerBackground,
         drawerShape = RoundedCornerShape(0.dp),
       ) {
-        val me = state.currentUser
-        val meLiveBadge = state.meBadges
+        val drawerHeader by viewModel.drawerHeaderState.collectAsStateWithLifecycle()
+        val me = drawerHeader.currentUser
+        val meLiveBadge = drawerHeader.meBadges
         val meYellowExpiry = meLiveBadge?.yellowBadgeExpiresAt ?: me?.yellowBadgeExpiresAt
         val meIsVerifiedBlue = (me?.isVerifiedBlue == true) || (meLiveBadge?.isVerifiedBlue == true)
         val meIsPremiumYellowRaw =
@@ -426,7 +442,7 @@ fun HomeScreen(
             modifier = Modifier.size(22.dp).clip(RoundedCornerShape(6.dp)),
           )
           Text(
-            text = "کاردینال — نسخه 3.4.5",
+            text = "کاردینال — نسخه 3.5.0",
             style = MaterialTheme.typography.labelSmall,
             color = extColors.textDim,
           )
@@ -438,11 +454,105 @@ fun HomeScreen(
       containerColor = extColors.listBackground,
       topBar = {
         Surface(
-          color = extColors.topBarBackground,
+          color = if (isSelectionMode) extColors.accentSoft else extColors.topBarBackground,
           shadowElevation = 0.dp,
           tonalElevation = 0.dp,
         ) {
           Column(modifier = Modifier.statusBarsPadding()) {
+            if (isSelectionMode) {
+              val allPinned = selectedChats.isNotEmpty() && selectedChats.all { it.isPinned }
+              val allMuted = selectedChats.isNotEmpty() && selectedChats.all { it.isMuted }
+              val allArchived = selectedChats.isNotEmpty() && selectedChats.all { it.isArchived }
+              val deletableChats = selectedChats.filterNot {
+                it.isSavedChat() || it.isSupportBotChat() || it.isMandatory
+              }
+              Row(
+                modifier = Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                IconButton(
+                  onClick = { selectedChatIds = emptySet() },
+                  modifier = Modifier.testTag("home_selection_close_btn"),
+                ) {
+                  Icon(Icons.Default.Close, contentDescription = "لغو انتخاب", tint = extColors.textPrimary)
+                }
+                Text(
+                  text = Formatters.formatInt(selectedChatIds.size),
+                  style = MaterialTheme.typography.titleLarge,
+                  fontWeight = FontWeight.Bold,
+                  color = extColors.textPrimary,
+                  modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
+                )
+                IconButton(
+                  onClick = {
+                    viewModel.togglePinChatsBatch(selectedChats, !allPinned)
+                    selectedChatIds = emptySet()
+                  },
+                  modifier = Modifier.testTag("home_selection_pin_btn"),
+                ) {
+                  Icon(
+                    if (allPinned) Icons.Default.PushPin else Icons.Outlined.PushPin,
+                    contentDescription = if (allPinned) "برداشتن سنجاق" else "سنجاق",
+                    tint = extColors.textPrimary,
+                  )
+                }
+                IconButton(
+                  onClick = {
+                    viewModel.toggleMuteChatsBatch(selectedChats, !allMuted)
+                    selectedChatIds = emptySet()
+                  },
+                  modifier = Modifier.testTag("home_selection_mute_btn"),
+                ) {
+                  Icon(
+                    if (allMuted) Icons.Outlined.NotificationsActive else Icons.Outlined.NotificationsOff,
+                    contentDescription = if (allMuted) "باصدا" else "بی‌صدا",
+                    tint = extColors.textPrimary,
+                  )
+                }
+                IconButton(
+                  onClick = {
+                    viewModel.toggleArchiveChatsBatch(selectedChats, !allArchived)
+                    selectedChatIds = emptySet()
+                  },
+                  modifier = Modifier.testTag("home_selection_archive_btn"),
+                ) {
+                  Icon(
+                    if (allArchived) Icons.Outlined.Unarchive else Icons.Outlined.Archive,
+                    contentDescription = if (allArchived) "خروج از بایگانی" else "بایگانی",
+                    tint = extColors.textPrimary,
+                  )
+                }
+                IconButton(
+                  onClick = {
+                    viewModel.markChatsReadBatch(selectedChats)
+                    selectedChatIds = emptySet()
+                  },
+                  modifier = Modifier.testTag("home_selection_read_btn"),
+                ) {
+                  Icon(Icons.Outlined.DoneAll, contentDescription = "خوانده شد", tint = extColors.textPrimary)
+                }
+                if (deletableChats.isNotEmpty()) {
+                  IconButton(
+                    onClick = { showBatchDeleteConfirm = true },
+                    modifier = Modifier.testTag("home_selection_delete_btn"),
+                  ) {
+                    Icon(Icons.Outlined.Delete, contentDescription = "حذف یا خروج", tint = BannedRed)
+                  }
+                }
+                if (selectedChats.size == 1) {
+                  IconButton(
+                    onClick = {
+                      val single = selectedChats.first()
+                      selectedChatIds = emptySet()
+                      chatOptionsTarget = single
+                    },
+                    modifier = Modifier.testTag("home_selection_more_btn"),
+                  ) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "گزینه‌های بیشتر", tint = extColors.textPrimary)
+                  }
+                }
+              }
+            } else {
             AnimatedContent(
               targetState = isSearchOpen,
               transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
@@ -587,8 +697,9 @@ fun HomeScreen(
                 }
               }
             }
+            }
 
-            if (!isSearchOpen && !state.showArchived) {
+            if (!isSelectionMode && !isSearchOpen && !state.showArchived) {
               // Compact tab bar: 5 default tabs + custom user folders + "+ پوشه" button
               Row(
                 modifier =
@@ -781,7 +892,7 @@ fun HomeScreen(
             },
             onStartPrivate = { userId ->
               closeSearch()
-              viewModel.startPrivateChat(peerUserId = userId, onOpened = onOpenChat)
+              viewModel.openUserProfilePreview(userId)
             },
             onJoinPublic = { chatId ->
               closeSearch()
@@ -831,8 +942,12 @@ fun HomeScreen(
                     peerMaxReadId = peerMaxRead,
                     peerMaxDeliveredId = peerMaxDelivered,
                     liveBadge = liveChatBadge,
-                    onClick = { onOpenChat(chat.id) },
-                    onLongClick = { chatOptionsTarget = chat },
+                    isSelected = chat.id in selectedChatIds,
+                    onClick = {
+                      if (isSelectionMode) toggleChatSelection(chat)
+                      else onOpenChat(chat.id)
+                    },
+                    onLongClick = { toggleChatSelection(chat) },
                   )
                   CardinalRowDivider(startIndent = 81.dp)
                 }
@@ -886,8 +1001,12 @@ fun HomeScreen(
                     peerMaxReadId = peerMaxRead,
                     peerMaxDeliveredId = peerMaxDelivered,
                     liveBadge = liveChatBadge,
-                    onClick = { onOpenChat(chat.id) },
-                    onLongClick = { chatOptionsTarget = chat },
+                    isSelected = chat.id in selectedChatIds,
+                    onClick = {
+                      if (isSelectionMode) toggleChatSelection(chat)
+                      else onOpenChat(chat.id)
+                    },
+                    onLongClick = { toggleChatSelection(chat) },
                   )
                   CardinalRowDivider(startIndent = 81.dp)
                 }
@@ -979,10 +1098,25 @@ fun HomeScreen(
                         ad = ad,
                         onClick = {
                           viewModel.trackAdClick(ad.id)
-                          val url =
-                            Formatters.resolveMediaUrl(ad.targetUrl) ?: return@SponsoredAdBanner
-                          runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                          when (val target = AdTargetParser.parseAd(ad)) {
+                            is ParsedTarget.Mention -> {
+                              viewModel.resolveUsername(target.handle, target.postId) { chatId, pId, isPreview ->
+                                if (pId != null && pId > 0L) {
+                                  if (isPreview) onPreviewChat(chatId) else onOpenChat(chatId)
+                                } else if (isPreview) {
+                                  onPreviewChat(chatId)
+                                } else {
+                                  onOpenChat(chatId)
+                                }
+                              }
+                            }
+                            is ParsedTarget.Invite -> viewModel.openInvitePreview(target.code)
+                            is ParsedTarget.External -> {
+                              runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target.url)))
+                              }
+                            }
+                            null -> Unit
                           }
                         },
                       )
@@ -1031,8 +1165,12 @@ fun HomeScreen(
                         peerMaxReadId = peerMaxRead,
                         peerMaxDeliveredId = peerMaxDelivered,
                         liveBadge = liveChatBadge,
-                        onClick = { onOpenChat(chat.id) },
-                        onLongClick = { chatOptionsTarget = chat },
+                        isSelected = chat.id in selectedChatIds,
+                        onClick = {
+                          if (isSelectionMode) toggleChatSelection(chat)
+                          else onOpenChat(chat.id)
+                        },
+                        onLongClick = { toggleChatSelection(chat) },
                       )
                       CardinalRowDivider(startIndent = 81.dp)
                     }
@@ -1362,10 +1500,38 @@ fun HomeScreen(
         showNewPrivateDialog = false
         val trimmed = input.trim()
         if (trimmed.startsWith("@") || trimmed.any { it.isLetter() }) {
-          viewModel.startPrivateChat(username = trimmed.removePrefix("@"), onOpened = onOpenChat)
+          viewModel.resolveUsername(trimmed.removePrefix("@"))
         } else {
           viewModel.startPrivateChat(phone = trimmed, onOpened = onOpenChat)
         }
+      },
+    )
+  }
+
+  if (showBatchDeleteConfirm) {
+    val deletable = selectedChats.filterNot { it.isSavedChat() || it.isSupportBotChat() || it.isMandatory }
+    CardinalAlertDialog(
+      onDismissRequest = { showBatchDeleteConfirm = false },
+      title = { Text("حذف / خروج از گفت‌وگوها") },
+      text = {
+        Text(
+          "آیا مطمئن هستید که می‌خواهید ${Formatters.formatInt(deletable.size)} گفت‌وگوی انتخاب‌شده را حذف یا ترک کنید؟"
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            showBatchDeleteConfirm = false
+            viewModel.deleteOrLeaveChatsBatch(deletable)
+            selectedChatIds = emptySet()
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = BannedRed),
+        ) {
+          Text("تأیید و حذف")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showBatchDeleteConfirm = false }) { Text("انصراف") }
       },
     )
   }
@@ -2016,6 +2182,7 @@ private fun ChatListRow(
   peerMaxReadId: Long?,
   peerMaxDeliveredId: Long?,
   liveBadge: BadgeStatusDto? = null,
+  isSelected: Boolean = false,
   onClick: () -> Unit,
   onLongClick: () -> Unit,
 ) {
@@ -2045,6 +2212,7 @@ private fun ChatListRow(
 
   val rowBgColor =
     when {
+      isSelected -> extColors.accent.copy(alpha = if (extColors.isDark) 0.22f else 0.14f)
       chat.isPinned && extColors.isDark -> Color.White.copy(alpha = 0.035f)
       chat.isPinned -> extColors.accent.copy(alpha = 0.038f)
       else -> Color.Transparent
@@ -2061,23 +2229,45 @@ private fun ChatListRow(
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.spacedBy(13.dp),
   ) {
-    CardinalAvatar(
-      title = title,
-      avatarUrl = chat.avatarUrl?.ifBlank { null } ?: chat.peer?.avatarUrl?.ifBlank { null },
-      avatarColor = chat.avatarColor?.ifBlank { null } ?: chat.peer?.avatarColor?.ifBlank { null },
-      avatarIsHeavy = chat.avatarIsHeavy || (chat.peer?.avatarIsHeavy == true),
-      isOnline = chat.type == "private" && !isSupportBot && isPeerOnline,
-      isSavedMessages = isSaved,
-      isSupportBot = isSupportBot,
-      ringStyle = resolveAvatarRingStyle(
-        isVerifiedBlue = isVerifiedBlue,
-        isPremiumYellow = isPremiumYellow,
+    Box(contentAlignment = Alignment.Center) {
+      CardinalAvatar(
+        title = title,
+        avatarUrl = chat.avatarUrl?.ifBlank { null } ?: chat.peer?.avatarUrl?.ifBlank { null },
+        avatarColor = chat.avatarColor?.ifBlank { null } ?: chat.peer?.avatarColor?.ifBlank { null },
+        avatarIsHeavy = chat.avatarIsHeavy || (chat.peer?.avatarIsHeavy == true),
+        isOnline = !isSelected && chat.type == "private" && !isSupportBot && isPeerOnline,
         isSavedMessages = isSaved,
         isSupportBot = isSupportBot,
-      ),
-      size = 54.dp,
-      onlineBorderColor = if (chat.isPinned) extColors.topBarBackground else extColors.listBackground,
-    )
+        ringStyle = resolveAvatarRingStyle(
+          isVerifiedBlue = isVerifiedBlue,
+          isPremiumYellow = isPremiumYellow,
+          isSavedMessages = isSaved,
+          isSupportBot = isSupportBot,
+        ),
+        size = 54.dp,
+        onlineBorderColor = if (chat.isPinned) extColors.topBarBackground else extColors.listBackground,
+      )
+      if (isSelected) {
+        Box(
+          modifier =
+            Modifier.align(Alignment.BottomEnd)
+              .size(22.dp)
+              .clip(CircleShape)
+              .background(extColors.listBackground)
+              .padding(2.dp)
+              .clip(CircleShape)
+              .background(extColors.accent),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            Icons.Default.Check,
+            contentDescription = "انتخاب‌شده",
+            tint = Color.White,
+            modifier = Modifier.size(13.dp),
+          )
+        }
+      }
+    }
 
     Column(
       modifier = Modifier.weight(1f),
@@ -2274,9 +2464,10 @@ private fun ChatListRow(
               modifier = Modifier.weight(1f),
               verticalAlignment = Alignment.CenterVertically,
             ) {
-              if (chat.type == "group" && !lastMsg?.senderName.isNullOrBlank()) {
+              val senderName = lastMsg?.senderName?.trim()?.takeIf { it.isNotEmpty() }
+              if (chat.type == "group" && senderName != null) {
                 Text(
-                  text = "${Formatters.bidiIsolate(lastMsg!!.senderName!!.trim())}: ",
+                  text = "${Formatters.bidiIsolate(senderName)}: ",
                   style = MaterialTheme.typography.bodyMedium,
                   color = extColors.accentText,
                   fontWeight = FontWeight.Medium,

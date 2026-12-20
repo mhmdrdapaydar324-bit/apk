@@ -37,6 +37,21 @@ data class HomeChatsSnapshot(
 )
 
 @Immutable
+data class DrawerHeaderUiState(
+  val currentUser: UserDto? = null,
+  val meBadges: BadgeStatusDto? = null,
+  val ownedCount: Int = 0,
+  val maxOwnedCount: Int = 20,
+)
+
+@Immutable
+data class UserProfilePreviewState(
+  val user: UserDto,
+  val existingChatId: Long? = null,
+  val existingChatHasMessages: Boolean = false,
+)
+
+@Immutable
 data class MainUiState(
   val currentUser: UserDto? = null,
   val ownedCount: Int = 0,
@@ -69,6 +84,10 @@ data class MainUiState(
   val unreadMentionsByChat: Map<Long, UnreadMentionInfoDto> = emptyMap(),
   val bannerMessage: String? = null,
   val resolvedEntity: ResolveResponseDto? = null,
+  val resolvedJumpPostId: Long? = null,
+  val userProfilePreview: UserProfilePreviewState? = null,
+  val invitePreview: PublicChatPreviewResponseDto? = null,
+  val isLoadingInvitePreview: Boolean = false,
   val resolveErrorMessage: String? = null,
   val isResolving: Boolean = false,
   val globalSearchResults: GlobalSearchResponseDto? = null,
@@ -103,6 +122,36 @@ class MainViewModel(
 
   val recentEmojis: StateFlow<List<String>> =
     repo.prefs.recentEmojisFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val downloadedHeavyAvatars: StateFlow<Set<String>> =
+    repo.prefs.downloadedHeavyAvatarsFlow.stateIn(
+      viewModelScope,
+      SharingStarted.WhileSubscribed(5000),
+      emptySet(),
+    )
+
+  val backgroundSyncEnabled: StateFlow<Boolean> =
+    repo.prefs.backgroundSyncEnabledFlow.stateIn(
+      viewModelScope,
+      SharingStarted.WhileSubscribed(5000),
+      false,
+    )
+
+  val imeHeightPx: StateFlow<Int> =
+    repo.prefs.imeHeightPxFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+  val drawerHeaderState: StateFlow<DrawerHeaderUiState> =
+    _uiState
+      .map { st ->
+        DrawerHeaderUiState(
+          currentUser = st.currentUser,
+          meBadges = st.meBadges,
+          ownedCount = st.ownedCount,
+          maxOwnedCount = st.maxOwnedCount,
+        )
+      }
+      .distinctUntilChanged()
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DrawerHeaderUiState())
 
   val homeChatsSnapshot: StateFlow<HomeChatsSnapshot> =
     _uiState
@@ -564,7 +613,7 @@ class MainViewModel(
     viewModelScope.launch { repo.trackAdClick(adId) }
   }
 
-  fun resolveUsername(username: String) {
+  fun resolveUsername(username: String, postId: Long? = null, onDirectPostOpen: ((Long, Long, Boolean) -> Unit)? = null) {
     val clean = username.trim().removePrefix("@")
     val validSyntax = Regex("""^[A-Za-z][A-Za-z0-9_]{1,31}$""").matches(clean)
     if (!validSyntax) {
@@ -580,8 +629,22 @@ class MainViewModel(
     viewModelScope.launch {
       _uiState.update { it.copy(isResolving = true, resolveErrorMessage = null) }
       when (val res = repo.resolveUsername(clean)) {
-        is ApiResult.Success ->
-          _uiState.update { it.copy(isResolving = false, resolvedEntity = res.data) }
+        is ApiResult.Success -> {
+          val data = res.data
+          val targetChatId = data.chat?.id ?: data.chatPreview?.id ?: data.existingChatId
+          if (postId != null && postId > 0L && targetChatId != null && data.entityType != "user" && onDirectPostOpen != null) {
+            _uiState.update { it.copy(isResolving = false) }
+            onDirectPostOpen(targetChatId, postId, !data.isMember)
+          } else {
+            _uiState.update {
+              it.copy(
+                isResolving = false,
+                resolvedEntity = data,
+                resolvedJumpPostId = postId,
+              )
+            }
+          }
+        }
         is ApiResult.Error ->
           _uiState.update {
             it.copy(
@@ -595,11 +658,96 @@ class MainViewModel(
   }
 
   fun dismissResolvedEntity() {
-    _uiState.update { it.copy(resolvedEntity = null) }
+    _uiState.update { it.copy(resolvedEntity = null, resolvedJumpPostId = null) }
   }
 
   fun dismissResolveError() {
     _uiState.update { it.copy(resolveErrorMessage = null) }
+  }
+
+  fun openUserProfilePreview(userId: Long) {
+    if (userId <= 0L) return
+    val meId = _uiState.value.currentUser?.id
+    if (meId != null && userId == meId) {
+      return
+    }
+    viewModelScope.launch {
+      when (val res = repo.getUser(userId)) {
+        is ApiResult.Success -> {
+          _uiState.update {
+            it.copy(
+              userProfilePreview = UserProfilePreviewState(
+                user = res.data.user,
+                existingChatId = res.data.existingChatId,
+                existingChatHasMessages = res.data.existingChatHasMessages,
+              )
+            )
+          }
+        }
+        is ApiResult.Error -> showBanner(res.message)
+      }
+    }
+  }
+
+  fun dismissUserProfilePreview() {
+    _uiState.update { it.copy(userProfilePreview = null) }
+  }
+
+  fun openInvitePreview(code: String) {
+    val cleanCode = code.substringAfter("#join=").trim()
+    if (cleanCode.isEmpty()) return
+    viewModelScope.launch {
+      _uiState.update { it.copy(isLoadingInvitePreview = true) }
+      when (val res = repo.previewByInvite(cleanCode)) {
+        is ApiResult.Success -> {
+          _uiState.update {
+            it.copy(
+              isLoadingInvitePreview = false,
+              invitePreview = res.data.copy(inviteCode = res.data.inviteCode ?: cleanCode),
+            )
+          }
+        }
+        is ApiResult.Error -> {
+          _uiState.update { it.copy(isLoadingInvitePreview = false) }
+          showBanner(res.message)
+        }
+      }
+    }
+  }
+
+  fun dismissInvitePreview() {
+    _uiState.update { it.copy(invitePreview = null) }
+  }
+
+  fun joinFromInvitePreview(code: String, onJoined: (Long) -> Unit) {
+    val cleanCode = code.substringAfter("#join=").trim()
+    if (cleanCode.isEmpty()) return
+    viewModelScope.launch {
+      when (val res = repo.joinByInvite(cleanCode)) {
+        is ApiResult.Success -> {
+          dismissInvitePreview()
+          repo.refreshChats()
+          onJoined(res.data.chat.id)
+        }
+        is ApiResult.Error -> showBanner(res.message)
+      }
+    }
+  }
+
+  fun markHeavyAvatarDownloaded(url: String) {
+    viewModelScope.launch { repo.prefs.markHeavyAvatarDownloaded(url) }
+  }
+
+  fun clearHeavyAvatarsRecord() {
+    viewModelScope.launch { repo.prefs.clearDownloadedHeavyAvatars() }
+  }
+
+  fun setBackgroundSyncEnabled(enabled: Boolean) {
+    viewModelScope.launch { repo.prefs.setBackgroundSyncEnabled(enabled) }
+  }
+
+  fun saveImeHeightPx(heightPx: Int) {
+    viewModelScope.launch { repo.prefs.saveImeHeightPx(heightPx) }
   }
 
   fun searchGlobal(query: String) {
@@ -803,7 +951,7 @@ class MainViewModel(
     val chatFallback = _uiState.value.chats.firstOrNull { it.id == chatId }
     val currentIds =
       (currentLive?.messageIds ?: chatFallback?.unreadMentionMessageIds.orEmpty())
-        .filter { it != messageId }
+        .filter { it > messageId }
     val nextCount = currentIds.size
     syncEngine.applyMentionReadUpdate(chatId, nextCount, currentIds)
     _uiState.update { st ->
@@ -814,11 +962,11 @@ class MainViewModel(
           } else c
         }
       val nextMap = st.unreadMentionsByChat.toMutableMap()
-      if (nextCount == 0) nextMap.remove(chatId)
-      else nextMap[chatId] = UnreadMentionInfoDto(count = nextCount, messageIds = currentIds)
+      nextMap[chatId] = UnreadMentionInfoDto(count = nextCount, messageIds = currentIds)
       st.copy(chats = updatedChats, unreadMentionsByChat = nextMap)
     }
     viewModelScope.launch {
+      repo.patchLocalChatMentions(chatId, currentIds)
       val res = repo.markMentionRead(chatId, messageId)
       if (res is ApiResult.Success) {
         syncEngine.applyMentionReadUpdate(
@@ -826,6 +974,7 @@ class MainViewModel(
           res.data.unreadMentionsCount,
           res.data.unreadMentionMessageIds,
         )
+        repo.patchLocalChatMentions(chatId, res.data.unreadMentionMessageIds)
       }
     }
   }
@@ -838,6 +987,56 @@ class MainViewModel(
         is ApiResult.Success -> repo.refreshChats()
         is ApiResult.Error -> showBanner(res.message)
       }
+    }
+  }
+
+  fun deleteOrLeaveChatsBatch(chats: List<ChatDto>) {
+    if (chats.isEmpty()) return
+    viewModelScope.launch {
+      repo.deleteOrLeaveChatsBatch(chats)
+      showBanner("${Formatters.formatInt(chats.size)} گفت‌وگو حذف / ترک شد.")
+    }
+  }
+
+  fun toggleMuteChatsBatch(chats: List<ChatDto>, targetMuted: Boolean) {
+    viewModelScope.launch {
+      chats.forEach { repo.toggleMute(it.id, targetMuted) }
+      repo.refreshChats()
+    }
+  }
+
+  fun toggleArchiveChatsBatch(chats: List<ChatDto>, targetArchived: Boolean) {
+    viewModelScope.launch {
+      chats.forEach { repo.archiveChat(it.id, targetArchived) }
+      repo.refreshChats()
+    }
+  }
+
+  fun togglePinChatsBatch(chats: List<ChatDto>, targetPinned: Boolean) {
+    viewModelScope.launch {
+      var hitLimit = false
+      for (c in chats) {
+        val res = repo.togglePinChat(c.id, targetPinned)
+        if (res is ApiResult.Error && res.errorCode == "PIN_LIMIT_REACHED") {
+          hitLimit = true
+          break
+        }
+      }
+      repo.refreshChats()
+      if (hitLimit) showBanner("حداکثر ۵ گفت‌وگو را می‌توانید سنجاق کنید.")
+    }
+  }
+
+  fun markChatsReadBatch(chats: List<ChatDto>) {
+    viewModelScope.launch {
+      chats.forEach { c ->
+        val lastId = c.lastMessage?.id
+        repo.markRead(c.id, lastId)
+        if (c.isMarkedUnread || c.id in _uiState.value.manualUnreadChats) {
+          repo.markChatUnread(c.id, false)
+        }
+      }
+      repo.refreshChats()
     }
   }
 

@@ -180,13 +180,19 @@ fun CardinalEmojiPanel(
 ) {
   val extColors = LocalCardinalColors.current
   var selectedCategoryId by remember {
-    mutableStateOf(if (recentEmojis.isNotEmpty()) "recent" else "smileys")
+    mutableStateOf(if (recentEmojis.size >= 8) "recent" else "smileys")
   }
   val activeCategory = remember(selectedCategoryId) {
     EMOJI_CATEGORIES.firstOrNull { it.id == selectedCategoryId } ?: EMOJI_CATEGORIES[1]
   }
   val activeEmojis = remember(activeCategory, recentEmojis) {
     if (activeCategory.id == "recent") recentEmojis else activeCategory.emojis
+  }
+  val emojiTextStyle = remember {
+    androidx.compose.ui.text.TextStyle(
+      fontSize = 25.sp,
+      textAlign = TextAlign.Center,
+    )
   }
 
   Column(
@@ -256,18 +262,22 @@ fun CardinalEmojiPanel(
         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
         modifier = Modifier.fillMaxSize(),
       ) {
-        items(items = activeEmojis, key = { "${activeCategory.id}_$it" }) { emoji ->
+        items(
+          items = activeEmojis,
+          key = { "${activeCategory.id}_$it" },
+          contentType = { "emoji" },
+        ) { emoji ->
           Box(
             modifier =
-              Modifier.aspectRatio(1f)
+              Modifier.height(44.dp)
+                .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
                 .clickable { onEmojiSelected(emoji) },
             contentAlignment = Alignment.Center,
           ) {
             Text(
               text = emoji,
-              fontSize = 26.sp,
-              textAlign = TextAlign.Center,
+              style = emojiTextStyle,
             )
           }
         }

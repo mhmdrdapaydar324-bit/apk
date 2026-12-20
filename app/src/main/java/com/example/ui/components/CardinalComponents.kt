@@ -256,6 +256,9 @@ private val RING_DUAL_BRUSH = Brush.sweepGradient(
   ),
 )
 
+val LocalDownloadedHeavyAvatars = staticCompositionLocalOf<Set<String>> { emptySet() }
+val LocalOnMarkHeavyAvatarDownloaded = staticCompositionLocalOf<(String) -> Unit> { {} }
+
 @Composable
 fun CardinalAvatar(
   title: String,
@@ -272,9 +275,13 @@ fun CardinalAvatar(
   onClick: (() -> Unit)? = null,
 ) {
   val extColors = LocalCardinalColors.current
+  val downloadedHeavy = LocalDownloadedHeavyAvatars.current
+  val onMarkHeavyDownloaded = LocalOnMarkHeavyAvatarDownloaded.current
   val resolvedUrl = remember(avatarUrl) { Formatters.resolveMediaUrl(avatarUrl) }
   val dataBitmap = remember(resolvedUrl) { decodeDataUriImageBitmap(resolvedUrl) }
-  var userRequestedHeavyLoad by remember(resolvedUrl) { mutableStateOf(false) }
+  var sessionRequestedHeavyLoad by remember(resolvedUrl) { mutableStateOf(false) }
+  val userRequestedHeavyLoad =
+    sessionRequestedHeavyLoad || (!resolvedUrl.isNullOrBlank() && resolvedUrl in downloadedHeavy)
   var isImageLoading by remember(resolvedUrl) { mutableStateOf(false) }
   var isImageLoaded by remember(resolvedUrl) { mutableStateOf(false) }
   val bgColor = remember(avatarColor) { Formatters.parseHexColor(avatarColor, fallback = VerifiedBlue) }
@@ -350,7 +357,10 @@ fun CardinalAvatar(
             isImageLoading = isImageLoading,
             isImageLoaded = isImageLoaded,
             size = size - innerRingPad * 2,
-            onRequestHeavy = { userRequestedHeavyLoad = true },
+            onRequestHeavy = {
+              sessionRequestedHeavyLoad = true
+              if (!resolvedUrl.isNullOrBlank()) onMarkHeavyDownloaded(resolvedUrl)
+            },
             onImageState = { loading, loaded ->
               isImageLoading = loading
               isImageLoaded = loaded
@@ -383,7 +393,10 @@ fun CardinalAvatar(
         isImageLoading = isImageLoading,
         isImageLoaded = isImageLoaded,
         size = size,
-        onRequestHeavy = { userRequestedHeavyLoad = true },
+        onRequestHeavy = {
+          sessionRequestedHeavyLoad = true
+          if (!resolvedUrl.isNullOrBlank()) onMarkHeavyDownloaded(resolvedUrl)
+        },
         onImageState = { loading, loaded ->
           isImageLoading = loading
           isImageLoaded = loaded
@@ -1160,14 +1173,34 @@ fun LinkMediaCard(
           )
         }
         Column(modifier = Modifier.weight(1f)) {
-          Text(
-            text =
-              media.filename
-                ?: when {
+          val displayTitle =
+            remember(media.filename, safeMediaUrl, isImage, isVideo) {
+              val rawName = media.filename?.trim().orEmpty()
+              val baseName = rawName.substringBeforeLast('.').lowercase()
+              val genericNames =
+                setOf("", "file", "download", "dl", "view", "get", "open", "uc", "index", "index.php", "attachment")
+              val isGeneric = rawName.isBlank() || baseName in genericNames || rawName.lowercase() in genericNames
+              if (!isGeneric) {
+                rawName
+              } else {
+                val parsedUri = runCatching { Uri.parse(safeMediaUrl) }.getOrNull()
+                val queryFile =
+                  listOf("filename", "file", "name", "download")
+                    .firstNotNullOfOrNull { key ->
+                      parsedUri?.getQueryParameter(key)?.trim()?.takeIf { it.isNotBlank() }
+                    }
+                val host = parsedUri?.host?.removePrefix("www.")?.takeIf { it.isNotBlank() }
+                when {
+                  queryFile != null -> queryFile
                   isImage -> "تصویر • برای نمایش لمس کنید"
                   isVideo -> "ویدیو • برای نمایش لمس کنید"
+                  host != null -> "فایل پیوست (${Formatters.ltrIsolate(host)})"
                   else -> "فایل پیوست"
-                },
+                }
+              }
+            }
+          Text(
+            text = displayTitle,
             style = MaterialTheme.typography.titleSmall,
             color = contentTint,
             maxLines = 1,
@@ -1176,7 +1209,7 @@ fun LinkMediaCard(
           Spacer(modifier = Modifier.height(2.dp))
           val metaParts =
             listOfNotNull(
-              media.format?.uppercase(),
+              media.format?.uppercase()?.takeIf { it.isNotBlank() },
               Formatters.formatBytes(media.sizeBytes).ifBlank { null },
               if (isImage || isVideo) "برای نمایش لمس کنید" else "باز کردن / دانلود",
             )
@@ -1411,6 +1444,7 @@ fun RichMessageText(
   onInviteCodeClick: (String) -> Unit,
   onUrlClick: (String) -> Unit,
   onHashtagClick: (String) -> Unit = {},
+  onPermalinkClick: ((handle: String, postId: Long) -> Unit)? = null,
   onPlainTextClick: () -> Unit = {},
   onLongPress: () -> Unit = {},
   highlightUsername: String? = null,
@@ -1474,6 +1508,16 @@ fun RichMessageText(
                     else revealedSpoilers + idx
                 }
               }
+              "PERMALINK" -> {
+                val parts = ann.item.split('/')
+                val handle = parts.getOrNull(0)
+                val postId = parts.getOrNull(1)?.toLongOrNull()
+                if (!handle.isNullOrBlank() && postId != null && postId > 0L && onPermalinkClick != null) {
+                  onPermalinkClick(handle, postId)
+                } else if (!handle.isNullOrBlank()) {
+                  onUsernameClick(handle)
+                }
+              }
               "USERNAME" -> onUsernameClick(ann.item)
               "INVITE" -> onInviteCodeClick(ann.item)
               "HASHTAG" -> onHashtagClick(ann.item)
@@ -1487,13 +1531,14 @@ fun RichMessageText(
   )
 }
 
-// Supports 2..32 char @mentions (@ai, @vip, @support), *italic*, __underline__, ~~strike~~, `code`, ```block```, ||spoiler||, #hashtag, and > quote
+// Supports 2..32 char @mentions, ZWNJ-aware #hashtags, *italic*, __underline__, ~~strike~~, `code`, ```block```, ||spoiler||, and > quote
 private val RICH_TOKEN_REGEX =
   Regex(
-    """```(?:[a-zA-Z0-9_+-]*\n)?([\s\S]*?)```|`([^`\n]{1,300})`|https?://[^\s<]+|\|\|([^\n|]{1,400})\|\||\*\*([^\n*]{1,500})\*\*|(?<!\*)\*([^\s*\n][^\n*]{0,498})\*(?!\*)|__([^\n_]{1,500})__|~~([^\n~]{1,500})~~|(?<![a-zA-Z0-9._%+-])@([a-zA-Z][a-zA-Z0-9_]{1,31})(?![a-zA-Z0-9_])|(?<![\p{L}\p{N}_])#([\p{L}\p{N}_]{2,40})"""
+    """```(?:[a-zA-Z0-9_+-]*\n)?([\s\S]*?)```|`([^`\n]{1,300})`|https?://[^\s<]+|\|\|([^\n|]{1,400})\|\||\*\*([^\n*]{1,500})\*\*|(?<!\*)\*([^\s*\n][^\n*]{0,498})\*(?!\*)|__([^\n_]{1,500})__|~~([^\n~]{1,500})~~|(?<![a-zA-Z0-9._%+-])@([a-zA-Z][a-zA-Z0-9_]{1,31})(?![a-zA-Z0-9_])|(?<![\p{L}\p{N}_\u200C])#([\p{L}\p{N}_\u200C]{2,80})"""
   )
 
-private val HASH_USERNAME_REGEX = Regex("""#@([a-zA-Z][a-zA-Z0-9_]{1,31})""")
+private val HASH_USERNAME_REGEX = Regex("""#@([a-zA-Z][a-zA-Z0-9_]{1,31})(?:/(\d+))?""")
+private val ASCII_ONLY_REGEX = Regex("""^[A-Za-z0-9_]+$""")
 
 private fun buildRichMessageAnnotatedString(
   raw: String,
@@ -1558,9 +1603,12 @@ private fun buildRichMessageAnnotatedString(
           )
           val joinMatch = INVITE_CODE_REGEX.find(cleanUrl)
           val userMatch = HASH_USERNAME_REGEX.find(cleanUrl)
+          val postId = userMatch?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
           when {
             joinMatch != null ->
               addStringAnnotation("INVITE", joinMatch.groupValues[1], start, length)
+            userMatch != null && postId != null ->
+              addStringAnnotation("PERMALINK", "${userMatch.groupValues[1]}/$postId", start, length)
             userMatch != null ->
               addStringAnnotation("USERNAME", userMatch.groupValues[1], start, length)
             else -> addStringAnnotation("URL", cleanUrl, start, length)
@@ -1610,7 +1658,7 @@ private fun buildRichMessageAnnotatedString(
           val start = length
           val isSelfMention =
             highlightUsername != null && mentionUsername.equals(highlightUsername, ignoreCase = true)
-          append("@$mentionUsername")
+          append(Formatters.ltrIsolate("@$mentionUsername"))
           addStyle(
             if (isSelfMention) {
               SpanStyle(
@@ -1627,10 +1675,14 @@ private fun buildRichMessageAnnotatedString(
           addStringAnnotation("USERNAME", mentionUsername, start, length)
         }
         hashtag != null -> {
+          val cleanedTag = hashtag.trimEnd('\u200C')
           val start = length
-          append("#$hashtag")
+          val display =
+            if (ASCII_ONLY_REGEX.matches(cleanedTag)) Formatters.ltrIsolate("#$cleanedTag")
+            else "#$cleanedTag"
+          append(display)
           addStyle(SpanStyle(color = linkColor, fontWeight = FontWeight.Medium), start, length)
-          addStringAnnotation("HASHTAG", "#$hashtag", start, length)
+          addStringAnnotation("HASHTAG", "#$cleanedTag", start, length)
         }
         else -> append(token)
       }

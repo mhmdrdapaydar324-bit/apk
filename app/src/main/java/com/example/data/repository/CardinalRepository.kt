@@ -9,6 +9,7 @@ import java.io.IOException
 import java.util.Collections
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.withContext
 import retrofit2.Response
@@ -56,6 +57,7 @@ class CardinalRepository(context: Context) {
       .map { entities ->
         entities
           .mapNotNull { runCatching { chatAdapter.fromJson(it.chatJson) }.getOrNull() }
+          .filterNot { it.type == "private" && it.lastMessage == null }
           .distinctBy { it.id }
           .sortedWith(
             compareByDescending<ChatDto> { it.isPinned }
@@ -471,10 +473,22 @@ class CardinalRepository(context: Context) {
   suspend fun previewPublicChat(
     id: Long,
     limit: Int = 25,
-  ): ApiResult<PublicChatPreviewResponseDto> = safeCall { api.previewPublicChat(id, limit) }
+    aroundId: Long? = null,
+  ): ApiResult<PublicChatPreviewResponseDto> = safeCall {
+    api.previewPublicChat(id, limit, aroundId)
+  }
+
+  suspend fun previewByInvite(code: String): ApiResult<PublicChatPreviewResponseDto> {
+    val cleanCode = code.substringAfter("#join=").trim()
+    return safeCall { api.previewByInvite(cleanCode) }
+  }
 
   suspend fun joinChat(id: Long): ApiResult<ChatWrapperDto> {
-    val res = safeCall { api.joinChat(id) }
+    var res = safeCall { api.joinChat(id) }
+    if (res is ApiResult.Error && (res.httpCode == 503 || res.errorCode.equals("SERVICE_BUSY", ignoreCase = true))) {
+      delay(500L)
+      res = safeCall { api.joinChat(id) }
+    }
     if (res is ApiResult.Success) cacheSingleChat(res.data.chat)
     return res
   }
@@ -536,9 +550,30 @@ class CardinalRepository(context: Context) {
 
   suspend fun joinByInvite(code: String): ApiResult<ChatWrapperDto> {
     val cleanCode = code.substringAfter("#join=").trim()
-    val res = safeCall { api.joinByInvite(cleanCode) }
+    var res = safeCall { api.joinByInvite(cleanCode) }
+    if (res is ApiResult.Error && (res.httpCode == 503 || res.errorCode.equals("SERVICE_BUSY", ignoreCase = true))) {
+      delay(500L)
+      res = safeCall { api.joinByInvite(cleanCode) }
+    }
     if (res is ApiResult.Success) cacheSingleChat(res.data.chat)
     return res
+  }
+
+  suspend fun deleteOrLeaveChatsBatch(chats: List<ChatDto>) {
+    val uid = prefs.getUserId()
+    withContext(Dispatchers.IO) {
+      for (chat in chats) {
+        if (chat.type == "saved" || chat.isSupportBot || chat.isMandatory) continue
+        val res =
+          if (chat.type == "private") safeCall { api.deleteChat(chat.id) }
+          else safeCall { api.leaveChat(chat.id) }
+        if (res is ApiResult.Success && uid != null) {
+          chatDao.deleteChat(uid, chat.id)
+          messageDao.deleteMessagesForChat(uid, chat.id)
+        }
+      }
+    }
+    refreshChats()
   }
 
   suspend fun getChatBans(id: Long): ApiResult<ChatBansWrapperDto> = safeCall {
@@ -608,6 +643,16 @@ class CardinalRepository(context: Context) {
       patchCachedChat(uid, id) { chat -> chat.copy(isMarkedUnread = res.data.isMarkedUnread) }
     }
     return res
+  }
+
+  suspend fun patchLocalChatMentions(chatId: Long, remainingIds: List<Long>) {
+    val uid = prefs.getUserId() ?: return
+    patchCachedChat(uid, chatId) { chat ->
+      chat.copy(
+        unreadMentionsCount = remainingIds.size,
+        unreadMentionMessageIds = remainingIds,
+      )
+    }
   }
 
   suspend fun markMentionRead(
@@ -830,6 +875,11 @@ class CardinalRepository(context: Context) {
     return res
   }
 
+  suspend fun getCachedMessageCount(chatId: Long): Int {
+    val uid = prefs.getUserId() ?: return 0
+    return withContext(Dispatchers.IO) { messageDao.getMessageCount(uid, chatId) }
+  }
+
   suspend fun loadOlderMessages(chatId: Long, beforeId: Long): ApiResult<MessagesResponseDto> {
     val uid = prefs.getUserId()
     val res = safeCall { api.getMessages(id = chatId, limit = 40, beforeId = beforeId) }
@@ -837,6 +887,22 @@ class CardinalRepository(context: Context) {
       cacheMessages(uid, chatId, res.data.messages, trimToLimit = false)
     }
     return res
+  }
+
+  suspend fun loadMessagesAround(
+    chatId: Long,
+    aroundId: Long,
+    limit: Int = 40,
+  ): ApiResult<MessagesResponseDto> = safeCall {
+    api.getMessages(id = chatId, limit = limit, aroundId = aroundId)
+  }
+
+  suspend fun loadNewerMessages(
+    chatId: Long,
+    afterId: Long,
+    limit: Int = 40,
+  ): ApiResult<MessagesResponseDto> = safeCall {
+    api.getMessages(id = chatId, limit = limit, afterId = afterId)
   }
 
   /**

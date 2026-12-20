@@ -349,7 +349,17 @@ data class ReplyPreviewDto(
 @JsonClass(generateAdapter = true)
 data class ForwardInfoDto(
   @Json(name = "user_id") val userId: Long? = null,
+  val username: String? = null,
   val name: String? = null,
+  @Json(name = "chat_id") val chatId: Long? = null,
+  @Json(name = "chat_type") val chatType: String? = null,         // "channel" | "group" | null
+  @Json(name = "chat_title") val chatTitle: String? = null,
+  @Json(name = "chat_username") val chatUsername: String? = null,
+  @Json(name = "is_public") val isPublic: Boolean = false,
+  @Json(name = "is_member") val isMember: Boolean = false,
+  @Json(name = "message_id") val messageId: Long? = null,
+  @Json(name = "can_open") val canOpen: Boolean = false,
+  @Json(name = "target_kind") val targetKind: String = "none",    // "channel_post" | "group_post" | "user" | "none"
 )
 
 @JsonClass(generateAdapter = true)
@@ -422,6 +432,9 @@ data class AdDto(
   val description: String? = null,
   @Json(name = "image_url") val imageUrl: String? = null,
   @Json(name = "target_url") val targetUrl: String = "",
+  @Json(name = "target_kind") val targetKind: String? = null,       // "mention" | "invite" | "external"
+  @Json(name = "target_handle") val targetHandle: String? = null,
+  @Json(name = "target_invite_code") val targetInviteCode: String? = null,
   @Json(name = "max_views") val maxViews: Int? = null,
   @Json(name = "views_count") val viewsCount: Int = 0,
   @Json(name = "clicks_count") val clicksCount: Int = 0,
@@ -538,6 +551,11 @@ data class MessagesResponseDto(
   @Json(name = "sender_badges") val senderBadges: Map<String, BadgeStatusDto> = emptyMap(),
   @Json(name = "cleared_before_message_id") val clearedBeforeMessageId: Long = 0L,
   @Json(name = "has_more") val hasMore: Boolean = false,
+  @Json(name = "is_around") val isAround: Boolean = false,
+  @Json(name = "around_id") val aroundId: Long? = null,
+  @Json(name = "target_found") val targetFound: Boolean? = null,
+  @Json(name = "has_more_before") val hasMoreBefore: Boolean? = null,
+  @Json(name = "has_more_after") val hasMoreAfter: Boolean? = null,
   @Json(name = "earliest_message_id") val earliestMessageId: Long? = null,
   @Json(name = "oldest_id") val oldestId: Long? = null,
   @Json(name = "newest_id") val newestId: Long? = null,
@@ -574,6 +592,11 @@ data class PublicChatPreviewResponseDto(
   val chat: ChatDto? = null,
   val messages: List<MessageDto> = emptyList(),
   @Json(name = "has_more") val hasMore: Boolean = false,
+  @Json(name = "invite_code") val inviteCode: String? = null,
+  @Json(name = "around_id") val aroundId: Long? = null,
+  @Json(name = "target_found") val targetFound: Boolean? = null,
+  @Json(name = "has_more_before") val hasMoreBefore: Boolean? = null,
+  @Json(name = "has_more_after") val hasMoreAfter: Boolean? = null,
   @Json(name = "oldest_id") val oldestId: Long? = null,
   @Json(name = "newest_id") val newestId: Long? = null,
 )
@@ -585,6 +608,7 @@ data class ResolveResponseDto(
   @Json(name = "is_self") val isSelf: Boolean = false,
   val user: UserDto? = null,
   @Json(name = "existing_chat_id") val existingChatId: Long? = null,
+  @Json(name = "existing_chat_has_messages") val existingChatHasMessages: Boolean = false,
   @Json(name = "is_member") val isMember: Boolean = false,
   @Json(name = "is_banned") val isBanned: Boolean = false,
   val chat: ChatDto? = null,
@@ -592,7 +616,15 @@ data class ResolveResponseDto(
 )
 
 // Wrapper Data Payloads
-@JsonClass(generateAdapter = true) data class UserWrapperDto(val user: UserDto)
+@JsonClass(generateAdapter = true)
+data class UserWrapperDto(
+  val user: UserDto,
+  @Json(name = "existing_chat_id") val existingChatId: Long? = null,
+  @Json(name = "existing_chat_has_messages") val existingChatHasMessages: Boolean = false,
+)
+
+fun ChatDto.canChangeChatSettings(): Boolean =
+  type == "private" || type == "saved" || myRole == "owner" || (myPermissions?.get("can_change_info") == true)
 
 @JsonClass(generateAdapter = true)
 data class MeResponseDto(

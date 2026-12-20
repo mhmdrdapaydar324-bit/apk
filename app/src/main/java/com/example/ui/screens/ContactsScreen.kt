@@ -31,6 +31,8 @@ import com.example.ui.components.*
 import com.example.ui.theme.LocalCardinalColors
 import com.example.ui.viewmodel.MainViewModel
 import com.example.util.Formatters
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -49,20 +51,24 @@ fun ContactsScreen(
   var statusMessage by remember { mutableStateOf<String?>(null) }
   var showAddDialog by remember { mutableStateOf(false) }
   var editingContact by remember { mutableStateOf<UserDto?>(null) }
+  var searchJob by remember { mutableStateOf<Job?>(null) }
 
-  fun loadContacts(q: String = query) {
-    scope.launch {
-      if (contacts.isEmpty()) isLoading = true
-      when (val res = repo.getContacts(q)) {
-        is ApiResult.Success -> {
-          val distinct = res.data.contacts.distinctBy { it.id }
-          contacts = distinct
-          if (q.isBlank()) mainViewModel.updateContactsCache(distinct)
+  fun loadContacts(q: String = query, debounceMs: Long = 0L) {
+    searchJob?.cancel()
+    searchJob =
+      scope.launch {
+        if (debounceMs > 0L) delay(debounceMs)
+        if (contacts.isEmpty()) isLoading = true
+        when (val res = repo.getContacts(q)) {
+          is ApiResult.Success -> {
+            val distinct = res.data.contacts.distinctBy { it.id }
+            contacts = distinct
+            if (q.isBlank()) mainViewModel.updateContactsCache(distinct)
+          }
+          is ApiResult.Error -> statusMessage = res.message
         }
-        is ApiResult.Error -> statusMessage = res.message
+        isLoading = false
       }
-      isLoading = false
-    }
   }
 
   LaunchedEffect(Unit) { loadContacts() }
@@ -112,7 +118,7 @@ fun ContactsScreen(
         value = query,
         onValueChange = {
           query = it
-          loadContacts(it)
+          loadContacts(it, debounceMs = 220L)
         },
         placeholder = "جست‌وجوی مخاطب...",
         leadingIcon = Icons.Default.Search,
@@ -200,13 +206,13 @@ fun ContactsScreen(
             key = { _, c -> c.id },
             contentType = { _, _ -> "contact_row" },
           ) { idx, contact ->
-            Column(modifier = Modifier.animateItem()) {
+            Column {
               Row(
                 modifier =
                   Modifier.fillMaxWidth()
                     .heightIn(min = 68.dp)
                     .clickable {
-                      mainViewModel.startPrivateChat(peerUserId = contact.id, onOpened = onOpenChat)
+                      mainViewModel.openUserProfilePreview(contact.id)
                     }
                     .padding(horizontal = 14.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,

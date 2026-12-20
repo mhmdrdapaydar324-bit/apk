@@ -1,6 +1,7 @@
 package com.example
 
 import android.app.Application
+import android.os.Build
 import android.util.Log
 import coil.Coil
 import coil.EventListener
@@ -61,17 +62,17 @@ class CardinalApplication : Application(), ImageLoaderFactory {
 
     return ImageLoader.Builder(this)
       .okHttpClient(okHttpClient)
-      .allowHardware(false)
+      .allowHardware(Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
       .allowRgb565(true)
       .memoryCache {
         MemoryCache.Builder(this)
-          .maxSizePercent(0.20)
+          .maxSizePercent(0.25)
           .build()
       }
       .diskCache {
         DiskCache.Builder()
-          .directory(cacheDir.resolve("cardinal_image_cache_v2"))
-          .maxSizeBytes(50L * 1024L * 1024L)
+          .directory(cacheDir.resolve("cardinal_image_cache_v3"))
+          .maxSizeBytes(150L * 1024L * 1024L)
           .build()
       }
       .eventListener(
@@ -84,7 +85,6 @@ class CardinalApplication : Application(), ImageLoaderFactory {
           }
         }
       )
-      .crossfade(200)
       .respectCacheHeaders(false)
       .build()
   }

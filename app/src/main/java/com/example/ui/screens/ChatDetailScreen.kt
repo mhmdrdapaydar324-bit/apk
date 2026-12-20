@@ -42,6 +42,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
@@ -65,10 +66,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -94,6 +97,7 @@ import com.example.data.model.CardinalConstants
 import com.example.data.model.MessageDto
 import com.example.data.model.ReactionDto
 import com.example.data.model.UserDto
+import com.example.data.model.canChangeChatSettings
 import com.example.ui.components.*
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.ChatViewModel
@@ -108,10 +112,18 @@ import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
+@OptIn(
+  ExperimentalMaterial3Api::class,
+  ExperimentalLayoutApi::class,
+  ExperimentalFoundationApi::class,
+  FlowPreview::class,
+)
 @Composable
 fun ChatDetailScreen(
   chatId: Long,
@@ -121,24 +133,27 @@ fun ChatDetailScreen(
   onSwipeBackExit: (() -> Unit)? = null,
   onOpenChatInfo: (Long, String) -> Unit,
   onOpenChat: (Long) -> Unit,
+  onOpenChatAtMessage: ((chatId: Long, jumpTo: Long, isPreview: Boolean) -> Unit)? = null,
   initialJumpMessageId: Long? = null,
 ) {
   val state by viewModel.uiState.collectAsStateWithLifecycle()
   val mainState by mainViewModel.uiState.collectAsStateWithLifecycle()
   val wallpaperKey by mainViewModel.wallpaper.collectAsStateWithLifecycle()
   val messageFontSize by mainViewModel.messageFontSize.collectAsStateWithLifecycle()
+  val savedImeHeightPx by mainViewModel.imeHeightPx.collectAsStateWithLifecycle()
   val extColors = LocalCardinalColors.current
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
   @Suppress("DEPRECATION")
   val clipboard = LocalClipboardManager.current
 
-  val chat = state.chat ?: mainState.chats.firstOrNull { it.id == chatId }
+  val effectiveChatId = state.activeChatId.takeIf { it > 0L } ?: chatId
+  val chat = state.chat ?: mainState.chats.firstOrNull { it.id == effectiveChatId }
   val isSupportBot = chat?.isSupportBotChat() == true
   val isSaved = chat?.isSavedChat() == true
-  val activeThemeKey = mainState.chatThemes[chatId] ?: chat?.themeColor ?: "default"
+  val activeThemeKey = mainState.chatThemes[effectiveChatId] ?: chat?.themeColor ?: "default"
   val activeThemeSpec = remember(activeThemeKey) { CardinalChatThemes.forKey(activeThemeKey) }
-  val effectiveAutoDelete = mainState.chatAutoDelete[chatId] ?: chat?.autoDeleteSeconds ?: 0
+  val effectiveAutoDelete = mainState.chatAutoDelete[effectiveChatId] ?: chat?.autoDeleteSeconds ?: 0
   val listState = rememberLazyListState()
 
   var showTopMenu by remember { mutableStateOf(false) }
@@ -150,6 +165,7 @@ fun ChatDetailScreen(
   var showFormattingBar by remember { mutableStateOf(false) }
   var showContactPickerDialog by remember { mutableStateOf(false) }
   var showClearHistoryDialog by remember { mutableStateOf(false) }
+  var showLeaveChatDialog by remember(chatId) { mutableStateOf(false) }
   var showThemeSheet by remember { mutableStateOf(false) }
   var showAutoDeleteDialog by remember { mutableStateOf(false) }
   var showScheduledSheet by remember { mutableStateOf(false) }
@@ -158,6 +174,7 @@ fun ChatDetailScreen(
   var showSeenBySheet by remember { mutableStateOf(false) }
   var showPollVotersDialog by remember { mutableStateOf(false) }
   var selectedMessageForMenu by remember { mutableStateOf<MessageDto?>(null) }
+  var singleDeleteTarget by remember(chatId) { mutableStateOf<MessageDto?>(null) }
   var forwardMessageIds by remember { mutableStateOf<List<Long>?>(null) }
   var reportTarget by remember { mutableStateOf<Pair<String, Long>?>(null) }
   var isSelectionMode by remember(chatId) { mutableStateOf(false) }
@@ -172,9 +189,9 @@ fun ChatDetailScreen(
   var showPreviewInfoSheet by remember(chatId) { mutableStateOf(false) }
 
   val recentEmojis by mainViewModel.recentEmojis.collectAsStateWithLifecycle()
-  var isEmojiOpen by remember(chatId) { mutableStateOf(false) }
+  var trayMode by remember(chatId) { mutableStateOf(InputTrayMode.NONE) }
+  var holdingHeightForImeOpen by remember(chatId) { mutableStateOf(false) }
   var showSendOptionsMenu by remember(chatId) { mutableStateOf(false) }
-  var lastKnownKeyboardHeightDp by remember { mutableStateOf(290.dp) }
   val composerFocusRequester = remember { FocusRequester() }
 
   LaunchedEffect(chatId) {
@@ -182,11 +199,27 @@ fun ChatDetailScreen(
     showSearchBar = false
     searchQuery = ""
     searchMatchIndex = 0
-    isEmojiOpen = false
+    trayMode = InputTrayMode.NONE
+    holdingHeightForImeOpen = false
     showSendOptionsMenu = false
   }
 
-  BackHandler(enabled = isEmojiOpen) { isEmojiOpen = false }
+  BackHandler(enabled = trayMode == InputTrayMode.EMOJI) {
+    trayMode = InputTrayMode.NONE
+    holdingHeightForImeOpen = false
+  }
+
+  val keyboardControllerForReply = LocalSoftwareKeyboardController.current
+  LaunchedEffect(state.replyTo?.id) {
+    if (state.replyTo != null && !state.isPreview && !isSupportBot) {
+      if (trayMode == InputTrayMode.EMOJI) {
+        holdingHeightForImeOpen = true
+      }
+      trayMode = InputTrayMode.KEYBOARD
+      composerFocusRequester.requestFocus()
+      keyboardControllerForReply?.show()
+    }
+  }
 
   val searchMatches = state.searchResults.orEmpty()
   LaunchedEffect(state.searchResults) {
@@ -301,6 +334,7 @@ fun ChatDetailScreen(
           scope.launch {
             listState.animateScrollToItem(idx)
             highlightedMessageId = foundId
+            viewModel.consumePendingScroll()
           }
         }
       }
@@ -385,8 +419,10 @@ fun ChatDetailScreen(
     }
   }
 
-  DisposableEffect(chatId) {
-    mainViewModel.setActiveChatId(chatId)
+  DisposableEffect(effectiveChatId) {
+    if (effectiveChatId > 0L) {
+      mainViewModel.setActiveChatId(effectiveChatId)
+    }
     onDispose { mainViewModel.setActiveChatId(null) }
   }
 
@@ -413,36 +449,89 @@ fun ChatDetailScreen(
     if (shouldLoadOlder) viewModel.loadOlderMessages()
   }
 
+  val shouldLoadNewer by remember {
+    derivedStateOf {
+      state.isDetachedWindow &&
+        state.hasMoreNewer &&
+        !state.isLoadingNewer &&
+        listState.firstVisibleItemIndex <= 3 &&
+        state.messages.isNotEmpty()
+    }
+  }
+  LaunchedEffect(shouldLoadNewer) {
+    if (shouldLoadNewer) viewModel.loadNewerMessages()
+  }
+
   val isNearBottom by remember {
     derivedStateOf { listState.firstVisibleItemIndex <= 2 }
   }
   val showScrollToBottom by remember {
-    derivedStateOf { !isNearBottom }
+    derivedStateOf { !isNearBottom || state.isDetachedWindow }
   }
   var pendingNewCount by remember(chatId) { mutableIntStateOf(0) }
   var hasDoneInitialScroll by remember(chatId) { mutableStateOf(false) }
   var lastSeenNewestId by remember(chatId) { mutableStateOf<Long?>(null) }
   var lastSeenTopIds by remember(chatId) { mutableStateOf<Set<Long>>(emptySet()) }
 
+  val unreadDividerMessageId =
+    remember(state.messages, state.sessionUnreadAfterId, state.sessionUnreadCount, state.isPreview) {
+      val afterId = state.sessionUnreadAfterId ?: return@remember null
+      if (state.isPreview || state.sessionUnreadCount <= 0) return@remember null
+      state.messages
+        .distinctBy { it.id }
+        .filter { !it.isMine && it.id > afterId }
+        .minByOrNull { it.id }
+        ?.id
+    }
+
   LaunchedEffect(isNearBottom) {
     if (isNearBottom) pendingNewCount = 0
+  }
+
+  LaunchedEffect(state.pendingScrollToMessageId, state.messages) {
+    val targetId = state.pendingScrollToMessageId ?: return@LaunchedEffect
+    val idx = state.messages.distinctBy { it.id }.indexOfFirst { it.id == targetId }
+    if (idx >= 0) {
+      listState.scrollToItem(idx)
+      highlightedMessageId = targetId
+      hasDoneInitialScroll = true
+      viewModel.consumePendingScroll()
+    }
   }
 
   val newestMessageId = state.messages.firstOrNull()?.id
   val newestMessageIsMine = state.messages.firstOrNull()?.isMine == true
   LaunchedEffect(chatId, state.isLoadingInitial, state.messages.size, newestMessageId, showSearchBar) {
     if (showSearchBar || state.searchResults != null) return@LaunchedEffect
-    val currentMessages = state.messages
+    val currentMessages = state.messages.distinctBy { it.id }
     if (currentMessages.isEmpty()) return@LaunchedEffect
 
     if (!hasDoneInitialScroll && !state.isLoadingInitial) {
-      listState.scrollToItem(0)
+      val pendingId = state.pendingScrollToMessageId
+      val pendingIdx = if (pendingId != null) currentMessages.indexOfFirst { it.id == pendingId } else -1
+      val unreadIdx =
+        if (pendingIdx < 0 && unreadDividerMessageId != null) {
+          currentMessages.indexOfFirst { it.id == unreadDividerMessageId }
+        } else {
+          -1
+        }
+      when {
+        pendingIdx >= 0 -> {
+          listState.scrollToItem(pendingIdx)
+          highlightedMessageId = pendingId
+          viewModel.consumePendingScroll()
+        }
+        unreadIdx >= 0 -> listState.scrollToItem(unreadIdx)
+        else -> listState.scrollToItem(0)
+      }
       lastSeenNewestId = newestMessageId
       lastSeenTopIds = currentMessages.take(40).map { it.id }.toSet()
       hasDoneInitialScroll = true
       pendingNewCount = 0
       return@LaunchedEffect
     }
+
+    if (state.isDetachedWindow) return@LaunchedEffect
 
     val headId = currentMessages.firstOrNull()?.id ?: return@LaunchedEffect
     if (headId != lastSeenNewestId) {
@@ -472,28 +561,21 @@ fun ChatDetailScreen(
     }
   }
 
-  val imeBottomPx = WindowInsets.ime.getBottom(density)
-  val navBarBottomPx = WindowInsets.navigationBars.getBottom(density)
-  val imeOnlyPx = (imeBottomPx - navBarBottomPx).coerceAtLeast(0)
-  val imeOnlyDp = with(density) { imeOnlyPx.toDp() }
-  LaunchedEffect(imeOnlyDp) {
-    if (imeOnlyDp > 100.dp) {
-      lastKnownKeyboardHeightDp = imeOnlyDp
-    }
-  }
-
-  val peerMaxReadId = mainState.readReceipts[chatId] ?: chat?.maxPeerReadId
-  val peerMaxDeliveredId = mainState.deliveryReceipts[chatId] ?: chat?.maxPeerDeliveredId
+  val peerMaxReadId = mainState.readReceipts[effectiveChatId] ?: chat?.maxPeerReadId
+  val peerMaxDeliveredId = mainState.deliveryReceipts[effectiveChatId] ?: chat?.maxPeerDeliveredId
   val typingNames =
-    (mainState.typingByChat[chatId] ?: chat?.typingUsers.orEmpty()).map { it.fullName }
-  val liveMention = mainState.unreadMentionsByChat[chatId]
+    (mainState.typingByChat[effectiveChatId] ?: chat?.typingUsers.orEmpty()).map { it.fullName }
+  val hasLiveMentionEntry = effectiveChatId in mainState.unreadMentionsByChat
+  val liveMention = mainState.unreadMentionsByChat[effectiveChatId]
   val unreadMentionIds =
-    remember(liveMention, chat?.unreadMentionMessageIds) {
-      liveMention?.messageIds ?: chat?.unreadMentionMessageIds.orEmpty()
+    remember(hasLiveMentionEntry, liveMention, chat?.unreadMentionMessageIds) {
+      if (hasLiveMentionEntry) liveMention?.messageIds.orEmpty()
+      else chat?.unreadMentionMessageIds.orEmpty()
     }
   val unreadMentionsCount =
     if (chat?.type == "group" && !state.isPreview) {
-      liveMention?.count ?: chat.unreadMentionsCount ?: unreadMentionIds.size
+      if (hasLiveMentionEntry) liveMention?.count ?: 0
+      else chat.unreadMentionsCount ?: unreadMentionIds.size
     } else {
       0
     }
@@ -565,6 +647,7 @@ fun ChatDetailScreen(
     when {
       state.isPreview -> false
       isSupportBot -> false
+      state.pendingPeerId > 0L -> true
       chat == null -> true
       chat.isBanned -> false
       chat.type == "private" && (chat.isBlockedByMe || chat.hasBlockedMe) -> false
@@ -818,7 +901,7 @@ fun ChatDetailScreen(
                   ) {
                     Icon(
                       Icons.Default.Forward,
-                      contentDescription = "فوروارد پیام‌های انتخاب‌شده",
+                      contentDescription = "بازارسال پیام‌های انتخاب‌شده",
                       tint = extColors.textSecondary,
                     )
                   }
@@ -886,8 +969,8 @@ fun ChatDetailScreen(
                         .clickable {
                           if (state.isPreview && chat != null) {
                             showPreviewInfoSheet = true
-                          } else if (chat != null && chat.type != "saved") {
-                            onOpenChatInfo(chatId, chat.type)
+                          } else if (chat != null && chat.type != "saved" && effectiveChatId > 0L) {
+                            onOpenChatInfo(effectiveChatId, chat.type)
                           }
                         }
                         .padding(horizontal = 4.dp, vertical = 4.dp),
@@ -1015,98 +1098,122 @@ fun ChatDetailScreen(
                         onDismissRequest = { showTopMenu = false },
                         containerColor = extColors.topBarBackground,
                       ) {
-                        if (chat != null && !isSaved) {
+                        if (chat != null && !isSaved && effectiveChatId > 0L) {
                           DropdownMenuItem(
                             text = { Text("پروفایل و رسانه‌ها") },
                             leadingIcon = { Icon(Icons.Default.Info, contentDescription = null) },
                             onClick = {
                               showTopMenu = false
-                              onOpenChatInfo(chatId, chat.type)
+                              onOpenChatInfo(effectiveChatId, chat.type)
                             },
                           )
                         }
-                      if (!isSupportBot) {
+                        if (!isSupportBot && chat?.canChangeChatSettings() == true) {
+                          DropdownMenuItem(
+                            text = { Text("تم رنگی چت") },
+                            leadingIcon = { Icon(Icons.Outlined.Palette, contentDescription = null) },
+                            onClick = {
+                              showTopMenu = false
+                              showThemeSheet = true
+                            },
+                          )
+                          DropdownMenuItem(
+                            text = {
+                              Text(
+                                if (effectiveAutoDelete > 0)
+                                  "حذف خودکار (${Formatters.formatAutoDeleteShort(effectiveAutoDelete)})"
+                                else "تایمر حذف خودکار"
+                              )
+                            },
+                            leadingIcon = { Icon(Icons.Outlined.AutoDelete, contentDescription = null) },
+                            onClick = {
+                              showTopMenu = false
+                              showAutoDeleteDialog = true
+                            },
+                          )
+                        }
+                        if (!isSupportBot && chat?.canPost == true) {
+                          DropdownMenuItem(
+                            text = { Text("پیام‌های زمان‌بندی‌شده") },
+                            leadingIcon = { Icon(Icons.Outlined.ScheduleSend, contentDescription = null) },
+                            onClick = {
+                              showTopMenu = false
+                              viewModel.loadScheduledMessages()
+                              showScheduledSheet = true
+                            },
+                          )
+                        }
                         DropdownMenuItem(
-                          text = { Text("تم رنگی چت") },
-                          leadingIcon = { Icon(Icons.Outlined.Palette, contentDescription = null) },
-                          onClick = {
-                            showTopMenu = false
-                            showThemeSheet = true
-                          },
-                        )
-                        DropdownMenuItem(
-                          text = {
-                            Text(
-                              if (effectiveAutoDelete > 0)
-                                "حذف خودکار (${Formatters.formatAutoDeleteShort(effectiveAutoDelete)})"
-                              else "تایمر حذف خودکار"
+                          text = { Text(if (chat?.isMuted == true) "باصدا کردن" else "بی‌صدا کردن") },
+                          leadingIcon = {
+                            Icon(
+                              if (chat?.isMuted == true) Icons.Default.VolumeUp
+                              else Icons.Default.VolumeOff,
+                              contentDescription = null,
                             )
                           },
-                          leadingIcon = { Icon(Icons.Outlined.AutoDelete, contentDescription = null) },
                           onClick = {
                             showTopMenu = false
-                            showAutoDeleteDialog = true
+                            viewModel.toggleMute()
                           },
                         )
-                        DropdownMenuItem(
-                          text = { Text("پیام‌های زمان‌بندی‌شده") },
-                          leadingIcon = { Icon(Icons.Outlined.ScheduleSend, contentDescription = null) },
-                          onClick = {
-                            showTopMenu = false
-                            viewModel.loadScheduledMessages()
-                            showScheduledSheet = true
-                          },
-                        )
-                      }
-                      DropdownMenuItem(
-                        text = { Text(if (chat?.isMuted == true) "باصدا کردن" else "بی‌صدا کردن") },
-                        leadingIcon = {
-                          Icon(
-                            if (chat?.isMuted == true) Icons.Default.VolumeUp
-                            else Icons.Default.VolumeOff,
-                            contentDescription = null,
+                        if (!isSupportBot) {
+                          DropdownMenuItem(
+                            text = { Text("پاک کردن تاریخچه") },
+                            leadingIcon = {
+                              Icon(Icons.Default.CleaningServices, contentDescription = null)
+                            },
+                            onClick = {
+                              showTopMenu = false
+                              showClearHistoryDialog = true
+                            },
                           )
-                        },
-                        onClick = {
-                          showTopMenu = false
-                          viewModel.toggleMute()
-                        },
-                      )
-                      if (!isSupportBot) {
-                        DropdownMenuItem(
-                          text = { Text("پاک کردن تاریخچه") },
-                          leadingIcon = {
-                            Icon(Icons.Default.CleaningServices, contentDescription = null)
-                          },
-                          onClick = {
-                            showTopMenu = false
-                            showClearHistoryDialog = true
-                          },
-                        )
-                      }
-                      if (chat?.type == "private" && !isSupportBot && chat.peer != null) {
-                        DropdownMenuItem(
-                          text = {
-                            Text(if (chat.isBlockedByMe) "رفع مسدودیت کاربر" else "مسدود کردن کاربر")
-                          },
-                          leadingIcon = { Icon(Icons.Default.Block, contentDescription = null) },
-                          onClick = {
-                            showTopMenu = false
-                            viewModel.blockOrUnblockPeer(chat.peer.id, chat.isBlockedByMe)
-                          },
-                        )
-                      }
-                      if (chat != null && !isSaved && !isSupportBot) {
-                        DropdownMenuItem(
-                          text = { Text("گزارش تخلف") },
-                          leadingIcon = { Icon(Icons.Default.Flag, contentDescription = null) },
-                          onClick = {
-                            showTopMenu = false
-                            val targetType = if (chat.type == "channel") "channel" else "chat"
-                            reportTarget = targetType to chatId
-                          },
-                        )
-                      }
+                        }
+                        if (chat?.type == "private" && !isSupportBot && chat.peer != null) {
+                          DropdownMenuItem(
+                            text = {
+                              Text(if (chat.isBlockedByMe) "رفع مسدودیت کاربر" else "مسدود کردن کاربر")
+                            },
+                            leadingIcon = { Icon(Icons.Default.Block, contentDescription = null) },
+                            onClick = {
+                              showTopMenu = false
+                              viewModel.blockOrUnblockPeer(chat.peer.id, chat.isBlockedByMe)
+                            },
+                          )
+                        }
+                        if (chat != null && !isSaved && !isSupportBot) {
+                          DropdownMenuItem(
+                            text = { Text("گزارش تخلف") },
+                            leadingIcon = { Icon(Icons.Default.Flag, contentDescription = null) },
+                            onClick = {
+                              showTopMenu = false
+                              val targetType = if (chat.type == "channel") "channel" else "chat"
+                              reportTarget = targetType to effectiveChatId
+                            },
+                          )
+                        }
+                        if (chat != null && chat.type != "private" && !isSaved && !isSupportBot && !chat.isMandatory) {
+                          DropdownMenuItem(
+                            text = {
+                              Text(
+                                text = if (chat.type == "channel") "خروج از کانال" else "خروج از گروه",
+                                color = BannedRed,
+                              )
+                            },
+                            leadingIcon = {
+                              Icon(
+                                Icons.AutoMirrored.Filled.ExitToApp,
+                                contentDescription = null,
+                                tint = BannedRed,
+                              )
+                            },
+                            onClick = {
+                              showTopMenu = false
+                              showLeaveChatDialog = true
+                            },
+                            modifier = Modifier.testTag("chat_top_menu_leave_btn"),
+                          )
+                        }
                       }
                     }
                   }
@@ -1256,8 +1363,22 @@ fun ChatDetailScreen(
         modifier =
           Modifier.fillMaxWidth()
             .background(extColors.topBarBackground)
-            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+            .windowInsetsPadding(WindowInsets.navigationBars)
       ) {
+        ImeHeightObserver(
+          holdingHeightForImeOpen = holdingHeightForImeOpen,
+          savedImeHeightPx = savedImeHeightPx,
+          onImeHeightSettled = { heightPx ->
+            if (heightPx != savedImeHeightPx) {
+              mainViewModel.saveImeHeightPx(heightPx)
+            }
+          },
+          onImeOpenedEnough = {
+            if (holdingHeightForImeOpen) {
+              holdingHeightForImeOpen = false
+            }
+          },
+        )
         val feedback = state.errorMessage ?: state.infoMessage
         if (!feedback.isNullOrBlank()) {
           Surface(
@@ -1589,12 +1710,14 @@ fun ChatDetailScreen(
             // 1. Start (Right in RTL): Emoji / Keyboard toggle
             IconButton(
               onClick = {
-                if (isEmojiOpen) {
-                  isEmojiOpen = false
+                if (trayMode == InputTrayMode.EMOJI) {
+                  holdingHeightForImeOpen = true
+                  trayMode = InputTrayMode.KEYBOARD
                   composerFocusRequester.requestFocus()
                   keyboardController?.show()
                 } else {
-                  isEmojiOpen = true
+                  holdingHeightForImeOpen = false
+                  trayMode = InputTrayMode.EMOJI
                   keyboardController?.hide()
                 }
               },
@@ -1602,10 +1725,10 @@ fun ChatDetailScreen(
             ) {
               Icon(
                 imageVector =
-                  if (isEmojiOpen) Icons.Outlined.Keyboard
+                  if (trayMode == InputTrayMode.EMOJI) Icons.Outlined.Keyboard
                   else Icons.Outlined.SentimentSatisfiedAlt,
-                contentDescription = if (isEmojiOpen) "کیبورد" else "ایموجی",
-                tint = if (isEmojiOpen) extColors.accentText else extColors.textSecondary,
+                contentDescription = if (trayMode == InputTrayMode.EMOJI) "کیبورد" else "ایموجی",
+                tint = if (trayMode == InputTrayMode.EMOJI) extColors.accentText else extColors.textSecondary,
                 modifier = Modifier.size(24.dp),
               )
             }
@@ -1616,7 +1739,18 @@ fun ChatDetailScreen(
               color =
                 if (extColors.isDark) Color(0xFF14171D)
                 else extColors.groupedBackground,
-              modifier = Modifier.weight(1f),
+              modifier =
+                Modifier.weight(1f).pointerInput(trayMode) {
+                  awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    if (trayMode == InputTrayMode.EMOJI) {
+                      holdingHeightForImeOpen = true
+                      trayMode = InputTrayMode.KEYBOARD
+                      composerFocusRequester.requestFocus()
+                      keyboardController?.show()
+                    }
+                  }
+                },
             ) {
               Box(
                 modifier =
@@ -1646,11 +1780,6 @@ fun ChatDetailScreen(
                   modifier =
                     Modifier.fillMaxWidth()
                       .focusRequester(composerFocusRequester)
-                      .onFocusChanged { focusState ->
-                        if (focusState.isFocused) {
-                          isEmojiOpen = false
-                        }
-                      }
                       .testTag("chat_message_input"),
                 )
               }
@@ -1660,7 +1789,8 @@ fun ChatDetailScreen(
             if (state.editingMessage == null) {
               IconButton(
                 onClick = {
-                  isEmojiOpen = false
+                  trayMode = InputTrayMode.NONE
+                  holdingHeightForImeOpen = false
                   showAttachSheet = true
                 },
                 modifier = Modifier.size(48.dp).testTag("chat_attach_button"),
@@ -1707,11 +1837,12 @@ fun ChatDetailScreen(
                       onClick = {
                         if (!canTapSend) return@combinedClickable
                         showFormattingBar = false
+                        val textToSend = draftFieldValue.text
                         val shouldClearImmediately = state.editingMessage != null || waitSec == 0
-                        if (shouldClearImmediately && draftFieldValue.text.isNotBlank()) {
+                        if (shouldClearImmediately && textToSend.isNotBlank()) {
                           draftFieldValue = TextFieldValue("")
                         }
-                        viewModel.sendTextOrEdit()
+                        viewModel.sendTextOrEdit(rawBodyOverride = textToSend)
                         if (state.editingMessage == null && state.searchResults == null) {
                           scope.launch { listState.animateScrollToItem(0) }
                         }
@@ -1783,7 +1914,8 @@ fun ChatDetailScreen(
                     },
                     onClick = {
                       showSendOptionsMenu = false
-                      isEmojiOpen = false
+                      trayMode = InputTrayMode.NONE
+                      holdingHeightForImeOpen = false
                       showSchedulePicker = true
                     },
                   )
@@ -1792,28 +1924,25 @@ fun ChatDetailScreen(
             }
           }
 
-          if (isEmojiOpen) {
-            val effectiveEmojiHeight = (lastKnownKeyboardHeightDp - imeOnlyDp).coerceAtLeast(0.dp)
-            if (effectiveEmojiHeight > 0.dp) {
-              CardinalEmojiPanel(
-                recentEmojis = recentEmojis,
-                height = effectiveEmojiHeight,
-                onEmojiSelected = { emoji ->
-                  val updated = insertEmojiAtCursor(draftFieldValue, emoji)
-                  if (updated.text.length <= 4096) {
-                    draftFieldValue = updated
-                    viewModel.onDraftChanged(updated.text)
-                  }
-                  mainViewModel.recordRecentEmoji(emoji)
-                },
-                onBackspace = {
-                  val updated = deleteGraphemeAtCursor(draftFieldValue)
-                  draftFieldValue = updated
-                  viewModel.onDraftChanged(updated.text)
-                },
-              )
-            }
-          }
+          UnifiedInputTray(
+            trayMode = trayMode,
+            holdingHeightForImeOpen = holdingHeightForImeOpen,
+            savedImeHeightPx = savedImeHeightPx,
+            recentEmojis = recentEmojis,
+            onEmojiSelected = { emoji ->
+              val updated = insertEmojiAtCursor(draftFieldValue, emoji)
+              if (updated.text.length <= 4096) {
+                draftFieldValue = updated
+                viewModel.onDraftChanged(updated.text)
+              }
+              mainViewModel.recordRecentEmoji(emoji)
+            },
+            onBackspace = {
+              val updated = deleteGraphemeAtCursor(draftFieldValue)
+              draftFieldValue = updated
+              viewModel.onDraftChanged(updated.text)
+            },
+          )
         } else if (isSupportBot) {
           Column(modifier = Modifier.fillMaxWidth().background(extColors.topBarBackground)) {
             HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
@@ -1877,15 +2006,20 @@ fun ChatDetailScreen(
           state.messages.distinctBy { it.id }
         }
 
-      LaunchedEffect(isNearBottom, displayedMessages, unreadMentionIds) {
-        if (isNearBottom && !state.isPreview && chat?.type == "group" && unreadMentionIds.isNotEmpty()) {
-          val visibleIds = listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? Long }.toSet()
-          val matchedIds = unreadMentionIds.filter { it in visibleIds }
-          val newestVisibleMentionId = matchedIds.maxOrNull()
-          if (newestVisibleMentionId != null) {
-            mainViewModel.markMentionRead(chatId, newestVisibleMentionId)
-          }
+      LaunchedEffect(effectiveChatId, state.isPreview, chat?.type, unreadMentionIds) {
+        if (state.isPreview || chat?.type != "group" || unreadMentionIds.isEmpty()) return@LaunchedEffect
+        snapshotFlow {
+          listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? Long }.toSet()
         }
+          .distinctUntilChanged()
+          .debounce(350L)
+          .collect { visibleIds ->
+            val matchedIds = unreadMentionIds.filter { it in visibleIds }
+            val newestVisibleMentionId = matchedIds.maxOrNull()
+            if (newestVisibleMentionId != null) {
+              mainViewModel.markMentionRead(effectiveChatId, newestVisibleMentionId)
+            }
+          }
       }
 
       if (state.isLoadingInitial && displayedMessages.isEmpty()) {
@@ -1992,6 +2126,37 @@ fun ChatDetailScreen(
                   }
                 }
               }
+              if (unreadDividerMessageId == msg.id && state.sessionUnreadCount > 0) {
+                Row(
+                  modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp, horizontal = 4.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  HorizontalDivider(
+                    modifier = Modifier.weight(1f),
+                    thickness = 0.75.dp,
+                    color = extColors.accent.copy(alpha = 0.4f),
+                  )
+                  Surface(
+                    color = extColors.accentSoft,
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(0.5.dp, extColors.accent.copy(alpha = 0.35f)),
+                  ) {
+                    Text(
+                      text = "${Formatters.formatInt(state.sessionUnreadCount)} پیام جدید",
+                      style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+                      fontWeight = FontWeight.SemiBold,
+                      color = extColors.accentText,
+                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                  }
+                  HorizontalDivider(
+                    modifier = Modifier.weight(1f),
+                    thickness = 0.75.dp,
+                    color = extColors.accent.copy(alpha = 0.4f),
+                  )
+                }
+              }
               val msgSenderId = msg.senderId ?: msg.sender?.id
               val liveSenderBadge =
                 msgSenderId?.let { id ->
@@ -2055,7 +2220,47 @@ fun ChatDetailScreen(
                 onReactionToggle = { emoji ->
                   if (!state.isPreview && msg.id > 0L) viewModel.toggleReaction(msg.id, emoji)
                 },
-                onUsernameClick = { uname -> mainViewModel.resolveUsername(uname) },
+                onUsernameClick = { uname ->
+                  mainViewModel.resolveUsername(uname) { targetChatId, postId, isPreviewTarget ->
+                    if (onOpenChatAtMessage != null) {
+                      onOpenChatAtMessage(targetChatId, postId, isPreviewTarget)
+                    } else {
+                      onOpenChat(targetChatId)
+                    }
+                  }
+                },
+                onPermalinkClick = { handle, postId ->
+                  mainViewModel.resolveUsername(handle, postId) { targetChatId, targetPostId, isPreviewTarget ->
+                    if (onOpenChatAtMessage != null) {
+                      onOpenChatAtMessage(targetChatId, targetPostId, isPreviewTarget)
+                    } else {
+                      onOpenChat(targetChatId)
+                    }
+                  }
+                },
+                onForwardedFromClick = { ff ->
+                  when {
+                    ff.canOpen && ff.chatId != null && ff.chatId > 0L -> {
+                      val targetPostId = ff.messageId ?: 0L
+                      val isPreviewTarget = !ff.isMember && ff.isPublic
+                      if (onOpenChatAtMessage != null) {
+                        onOpenChatAtMessage(ff.chatId, targetPostId, isPreviewTarget)
+                      } else {
+                        onOpenChat(ff.chatId)
+                      }
+                    }
+                    ff.canOpen && ff.targetKind == "user" && ff.userId != null && ff.userId > 0L -> {
+                      mainViewModel.openUserProfilePreview(ff.userId)
+                    }
+                    else -> {
+                      Toast.makeText(
+                        context,
+                        "امکان مشاهده منبع به دلیل تنظیمات حریم خصوصی وجود ندارد.",
+                        Toast.LENGTH_SHORT,
+                      ).show()
+                    }
+                  }
+                },
                 onHashtagClick = { tag ->
                   if (!state.isPreview) {
                     showFormattingBar = false
@@ -2064,21 +2269,21 @@ fun ChatDetailScreen(
                     viewModel.searchMessages(tag)
                   }
                 },
-                onInviteCodeClick = { code -> mainViewModel.joinByInvite(code, onOpenChat) },
+                onInviteCodeClick = { code -> mainViewModel.openInvitePreview(code) },
                 onUrlClick = { url ->
                   val safeUrl = Formatters.resolveMediaUrl(url) ?: url
                   runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))) }
                 },
                 onContactClick = { contactUserId ->
-                  if (!state.isPreview) {
-                    mainViewModel.startPrivateChat(peerUserId = contactUserId, onOpened = onOpenChat)
+                  if (!state.isPreview && contactUserId > 0L) {
+                    mainViewModel.openUserProfilePreview(contactUserId)
                   }
                 },
                 onSenderClick = { senderId ->
                   if (!state.isPreview && senderId > 0L) {
                     focusManager.clearFocus()
                     keyboardController?.hide()
-                    mainViewModel.startPrivateChat(peerUserId = senderId, onOpened = onOpenChat)
+                    mainViewModel.openUserProfilePreview(senderId)
                   }
                 },
                 onSeenByClick = {
@@ -2196,6 +2401,9 @@ fun ChatDetailScreen(
             Surface(
               onClick = {
                 pendingNewCount = 0
+                if (state.isDetachedWindow) {
+                  viewModel.snapBackToLatest()
+                }
                 scope.launch { listState.animateScrollToItem(0) }
               },
               shape = CircleShape,
@@ -2727,6 +2935,22 @@ fun ChatDetailScreen(
                   },
                 )
               }
+              val channelUsernameForLink = chat?.channelUsername?.takeIf { it.isNotBlank() }
+              if (chat?.type == "channel" && channelUsernameForLink != null && menuMsg.id > 0L) {
+                if (hasPrev) HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+                hasPrev = true
+                MessageMenuActionRow(
+                  icon = Icons.Default.Link,
+                  title = "کپی لینک پست",
+                  tint = extColors.textPrimary,
+                  onClick = {
+                    val postUrl = "https://best-zone.ir/messenger/#@${channelUsernameForLink}/${menuMsg.id}"
+                    clipboard.setText(AnnotatedString(postUrl))
+                    Toast.makeText(context, "لینک پست کپی شد.", Toast.LENGTH_SHORT).show()
+                    selectedMessageForMenu = null
+                  },
+                )
+              }
               if (menuMsg.id > 0L) {
                 if (hasPrev) HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
                 hasPrev = true
@@ -2759,7 +2983,7 @@ fun ChatDetailScreen(
                 hasPrev = true
                 MessageMenuActionRow(
                   icon = Icons.Default.Forward,
-                  title = "فوروارد",
+                  title = "بازارسال",
                   tint = extColors.textPrimary,
                   onClick = {
                     selectedMessageForMenu = null
@@ -2831,7 +3055,7 @@ fun ChatDetailScreen(
                   isDestructive = true,
                   onClick = {
                     selectedMessageForMenu = null
-                    viewModel.deleteMessage(menuMsg.id)
+                    singleDeleteTarget = menuMsg
                   },
                 )
               }
@@ -2894,6 +3118,112 @@ fun ChatDetailScreen(
     )
   }
 
+  val delMsg = singleDeleteTarget
+  if (delMsg != null) {
+    CardinalAlertDialog(
+      onDismissRequest = { singleDeleteTarget = null },
+      title = {
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Box(
+            modifier =
+              Modifier.size(48.dp)
+                .clip(CircleShape)
+                .background(BannedRed.copy(alpha = 0.14f)),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(
+              Icons.Default.DeleteOutline,
+              contentDescription = null,
+              tint = BannedRed,
+              modifier = Modifier.size(26.dp),
+            )
+          }
+          Text("حذف پیام")
+        }
+      },
+      text = {
+        Text(
+          text = "آیا از حذف دائمی این پیام مطمئن هستید؟",
+          style = MaterialTheme.typography.bodyMedium,
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            val targetId = delMsg.id
+            singleDeleteTarget = null
+            viewModel.deleteMessage(targetId)
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = BannedRed),
+          modifier = Modifier.testTag("single_delete_confirm_button"),
+        ) {
+          Text("حذف", color = Color.White)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { singleDeleteTarget = null }) { Text("انصراف") }
+      },
+    )
+  }
+
+  if (showLeaveChatDialog && chat != null) {
+    val leaveLabel = if (chat.type == "channel") "خروج از کانال" else "خروج از گروه"
+    CardinalAlertDialog(
+      onDismissRequest = { showLeaveChatDialog = false },
+      title = {
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Box(
+            modifier =
+              Modifier.size(48.dp)
+                .clip(CircleShape)
+                .background(BannedRed.copy(alpha = 0.14f)),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(
+              Icons.AutoMirrored.Filled.ExitToApp,
+              contentDescription = null,
+              tint = BannedRed,
+              modifier = Modifier.size(24.dp),
+            )
+          }
+          Text(leaveLabel)
+        }
+      },
+      text = {
+        Text(
+          text = "آیا می‌خواهید از «${Formatters.chatDisplayTitle(chat)}» خارج شوید؟",
+          style = MaterialTheme.typography.bodyMedium,
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            showLeaveChatDialog = false
+            viewModel.leaveCurrentChat {
+              mainViewModel.refreshChatsSilently()
+              onBack()
+            }
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = BannedRed),
+          modifier = Modifier.testTag("leave_chat_confirm_button"),
+        ) {
+          Text("خروج", color = Color.White)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showLeaveChatDialog = false }) { Text("انصراف") }
+      },
+    )
+  }
+
   if (showBulkDeleteConfirm) {
     val deleteCount = deletableSelectedIds.size
     val skippedEstimate = (selectedMessageIds.size - deleteCount).coerceAtLeast(0)
@@ -2950,8 +3280,8 @@ fun ChatDetailScreen(
       onDismissRequest = { forwardMessageIds = null },
       title = {
         Text(
-          if (fwdIds.size == 1) "هدایت پیام به..."
-          else "هدایت ${Formatters.formatInt(fwdIds.size)} پیام به..."
+          if (fwdIds.size == 1) "بازارسال پیام به..."
+          else "بازارسال ${Formatters.formatInt(fwdIds.size)} پیام به..."
         )
       },
       text = {
@@ -3086,8 +3416,9 @@ fun ChatDetailScreen(
   if (showSchedulePicker) {
     ScheduleTimePickerDialog(
       onConfirmIso = { iso ->
+        val textToSend = draftFieldValue.text
         draftFieldValue = TextFieldValue("")
-        viewModel.sendTextOrEdit(scheduledAtIso = iso)
+        viewModel.sendTextOrEdit(rawBodyOverride = textToSend, scheduledAtIso = iso)
       },
       onDismiss = { showSchedulePicker = false },
     )
@@ -3106,7 +3437,7 @@ fun ChatDetailScreen(
       isLoading = state.isLoadingReaders,
       onReaderClick = { uid ->
         showSeenBySheet = false
-        mainViewModel.startPrivateChat(peerUserId = uid, onOpened = onOpenChat)
+        mainViewModel.openUserProfilePreview(uid)
       },
       onDismiss = { showSeenBySheet = false },
     )
@@ -3193,8 +3524,11 @@ fun ChatDetailScreen(
                     modifier = Modifier.fillMaxWidth()
                       .clip(RoundedCornerShape(8.dp))
                       .clickable {
-                        showPollVotersDialog = false
-                        mainViewModel.startPrivateChat(peerUserId = voter.id, onOpened = onOpenChat)
+                        val voterId = voter.id
+                        if (voterId != null && voterId > 0L) {
+                          showPollVotersDialog = false
+                          mainViewModel.openUserProfilePreview(voterId)
+                        }
                       }
                       .padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -3223,6 +3557,93 @@ fun ChatDetailScreen(
         TextButton(onClick = { showPollVotersDialog = false }) { Text("بستن") }
       },
     )
+  }
+}
+
+private enum class InputTrayMode {
+  NONE,
+  KEYBOARD,
+  EMOJI,
+}
+
+@Composable
+private fun ImeHeightObserver(
+  holdingHeightForImeOpen: Boolean,
+  savedImeHeightPx: Int,
+  onImeHeightSettled: (Int) -> Unit,
+  onImeOpenedEnough: () -> Unit,
+) {
+  val density = LocalDensity.current
+  val imeBottom = WindowInsets.ime.getBottom(density)
+  val navBottom = WindowInsets.navigationBars.getBottom(density)
+  val imeOnly = (imeBottom - navBottom).coerceAtLeast(0)
+  val minImePx = remember(density) { with(density) { 140.dp.roundToPx() } }
+  val defaultImePx = remember(density) { with(density) { 290.dp.roundToPx() } }
+  val thresholdPx = ((if (savedImeHeightPx >= minImePx) savedImeHeightPx else defaultImePx) * 0.85f).roundToInt()
+
+  LaunchedEffect(imeOnly) {
+    if (imeOnly >= minImePx) {
+      delay(120L)
+      onImeHeightSettled(imeOnly)
+    }
+  }
+  LaunchedEffect(holdingHeightForImeOpen, imeOnly, thresholdPx) {
+    if (holdingHeightForImeOpen) {
+      if (imeOnly >= thresholdPx) {
+        onImeOpenedEnough()
+      } else {
+        delay(420L)
+        onImeOpenedEnough()
+      }
+    }
+  }
+}
+
+@Composable
+private fun UnifiedInputTray(
+  trayMode: InputTrayMode,
+  holdingHeightForImeOpen: Boolean,
+  savedImeHeightPx: Int,
+  recentEmojis: List<String>,
+  onEmojiSelected: (String) -> Unit,
+  onBackspace: () -> Unit,
+) {
+  val density = LocalDensity.current
+  val imeInsets = WindowInsets.ime
+  val navInsets = WindowInsets.navigationBars
+  val defaultHeightPx = remember(density) { with(density) { 290.dp.roundToPx() } }
+  val minHeightPx = remember(density) { with(density) { 140.dp.roundToPx() } }
+  val fallbackHeightPx = if (savedImeHeightPx >= minHeightPx) savedImeHeightPx else defaultHeightPx
+  val fallbackHeightDp = with(density) { fallbackHeightPx.toDp() }
+  val showPanel = trayMode == InputTrayMode.EMOJI || holdingHeightForImeOpen
+
+  Box(
+    modifier =
+      Modifier.fillMaxWidth()
+        .layout { measurable, constraints ->
+          val imeOnly = (imeInsets.getBottom(this) - navInsets.getBottom(this)).coerceAtLeast(0)
+          val targetPx =
+            when {
+              trayMode == InputTrayMode.EMOJI -> maxOf(fallbackHeightPx, imeOnly)
+              holdingHeightForImeOpen -> maxOf(fallbackHeightPx, imeOnly)
+              else -> imeOnly
+            }
+          val placeable =
+            measurable.measure(constraints.copy(minHeight = targetPx, maxHeight = targetPx))
+          layout(placeable.width, targetPx) {
+            placeable.placeRelative(0, 0)
+          }
+        }
+  ) {
+    if (showPanel) {
+      CardinalEmojiPanel(
+        recentEmojis = recentEmojis,
+        height = fallbackHeightDp,
+        onEmojiSelected = onEmojiSelected,
+        onBackspace = onBackspace,
+        modifier = Modifier.fillMaxSize(),
+      )
+    }
   }
 }
 
@@ -3264,6 +3685,8 @@ private fun MessageBubbleItem(
   onReplyQuoteClick: (Long) -> Unit,
   onReactionToggle: (String) -> Unit,
   onUsernameClick: (String) -> Unit,
+  onPermalinkClick: ((handle: String, postId: Long) -> Unit)? = null,
+  onForwardedFromClick: ((com.example.data.model.ForwardInfoDto) -> Unit)? = null,
   onHashtagClick: (String) -> Unit = {},
   onInviteCodeClick: (String) -> Unit,
   onUrlClick: (String) -> Unit,
@@ -3336,39 +3759,39 @@ private fun MessageBubbleItem(
   val replyProgress = (-animatedOffsetPx / triggerPx).coerceIn(0f, 1f)
 
   // In RTL: Start is RIGHT (outgoing), End is LEFT (incoming).
-  // Corners 16dp with 4dp tail on the last consecutive message from same sender.
+  // Grouped bubbles tighten adjacent vertical corners to 6dp while preserving 16dp outer corners and 4dp tail.
   val bubbleShape =
-    remember(isMine, isLastInGroup) {
+    remember(isMine, isFirstInGroup, isLastInGroup) {
       if (isMine) {
         RoundedCornerShape(
-          topStart = 16.dp,
+          topStart = if (isFirstInGroup) 16.dp else 6.dp,
           topEnd = 16.dp,
           bottomEnd = 16.dp,
-          bottomStart = if (isLastInGroup) 4.dp else 16.dp,
+          bottomStart = if (isLastInGroup) 4.dp else 6.dp,
         )
       } else {
         RoundedCornerShape(
           topStart = 16.dp,
-          topEnd = 16.dp,
-          bottomEnd = if (isLastInGroup) 4.dp else 16.dp,
+          topEnd = if (isFirstInGroup) 16.dp else 6.dp,
+          bottomEnd = if (isLastInGroup) 4.dp else 6.dp,
           bottomStart = 16.dp,
         )
       }
     }
   val innerBubbleShape =
-    remember(isMine, isLastInGroup) {
+    remember(isMine, isFirstInGroup, isLastInGroup) {
       if (isMine) {
         RoundedCornerShape(
-          topStart = 14.5.dp,
+          topStart = if (isFirstInGroup) 14.5.dp else 5.dp,
           topEnd = 14.5.dp,
           bottomEnd = 14.5.dp,
-          bottomStart = if (isLastInGroup) 3.dp else 14.5.dp,
+          bottomStart = if (isLastInGroup) 3.dp else 5.dp,
         )
       } else {
         RoundedCornerShape(
           topStart = 14.5.dp,
-          topEnd = 14.5.dp,
-          bottomEnd = if (isLastInGroup) 3.dp else 14.5.dp,
+          topEnd = if (isFirstInGroup) 14.5.dp else 5.dp,
+          bottomEnd = if (isLastInGroup) 3.dp else 5.dp,
           bottomStart = 14.5.dp,
         )
       }
@@ -3676,22 +4099,31 @@ private fun MessageBubbleItem(
               }
             }
 
-            if (message.forwardedFrom != null) {
+          if (message.forwardedFrom != null) {
+            val ff = message.forwardedFrom
+            val displaySource = ff.chatTitle?.takeIf { it.isNotBlank() } ?: ff.name ?: "کاربر"
             Row(
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(4.dp),
-              modifier = Modifier.padding(bottom = 4.dp),
+              modifier =
+                Modifier.padding(bottom = 4.dp)
+                  .clip(RoundedCornerShape(6.dp))
+                  .clickable(enabled = onForwardedFromClick != null) {
+                    onForwardedFromClick?.invoke(ff)
+                  }
+                  .padding(horizontal = 2.dp, vertical = 1.dp),
             ) {
               Icon(
                 Icons.Default.Forward,
                 contentDescription = null,
-                tint = linkColor,
+                tint = if (ff.canOpen) linkColor else linkColor.copy(alpha = 0.65f),
                 modifier = Modifier.size(13.dp),
               )
               Text(
-                text = "هدایت‌شده از ${message.forwardedFrom.name ?: "کاربر"}",
+                text = "بازارسال‌شده از $displaySource",
                 style = MaterialTheme.typography.labelSmall,
-                color = linkColor,
+                color = if (ff.canOpen) linkColor else linkColor.copy(alpha = 0.7f),
+                fontWeight = if (ff.canOpen) FontWeight.SemiBold else FontWeight.Normal,
               )
             }
           }
@@ -3860,6 +4292,7 @@ private fun MessageBubbleItem(
                   highlightUsername = highlightUsername,
                   onUsernameClick = onUsernameClick,
                   onHashtagClick = onHashtagClick,
+                  onPermalinkClick = onPermalinkClick,
                   onInviteCodeClick = onInviteCodeClick,
                   onUrlClick = onUrlClick,
                   onPlainTextClick = { if (isSelectionMode) onToggleSelect() else onMenuClick() },

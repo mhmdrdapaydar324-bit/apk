@@ -7,27 +7,37 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.model.*
 import com.example.data.remote.ApiResult
 import com.example.data.repository.CardinalRepository
+import com.example.util.Formatters
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
-import com.example.util.Formatters
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 @Immutable
 data class ChatUiState(
+  val activeChatId: Long = 0L,
+  val createdChatId: Long? = null,
+  val pendingPeerId: Long = 0L,
+  val pendingPeerUser: UserDto? = null,
   val chat: ChatDto? = null,
   val messages: List<MessageDto> = emptyList(),
   val isLoadingInitial: Boolean = false,
   val isLoadingOlder: Boolean = false,
+  val isLoadingNewer: Boolean = false,
   val hasMoreOlder: Boolean = true,
+  val hasMoreNewer: Boolean = false,
+  val isDetachedWindow: Boolean = false,
   val loadOlderError: String? = null,
   val draftText: String = "",
   val replyTo: MessageDto? = null,
@@ -47,40 +57,139 @@ data class ChatUiState(
   val pollVoters: PollVotersWrapperDto? = null,
   val isLoadingPollVoters: Boolean = false,
   val highlightedMessageId: Long? = null,
+  val pendingScrollToMessageId: Long? = null,
+  val sessionUnreadAfterId: Long? = null,
+  val sessionUnreadCount: Int = 0,
   val isPreview: Boolean = false,
   val isJoiningPreview: Boolean = false,
 )
 
 class ChatViewModel(
-  private val chatId: Long,
+  initialChatId: Long,
   private val repo: CardinalRepository,
   initialIsPreview: Boolean = false,
+  private val initialJumpMessageId: Long? = null,
+  private val pendingPeerId: Long = 0L,
 ) : ViewModel() {
-  private val _uiState = MutableStateFlow(ChatUiState(isPreview = initialIsPreview))
+  private var currentChatId: Long = initialChatId
+
+  private val _uiState =
+    MutableStateFlow(
+      ChatUiState(
+        activeChatId = initialChatId,
+        pendingPeerId = pendingPeerId,
+        isPreview = initialIsPreview,
+      )
+    )
   val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
   private var slowModeJob: Job? = null
   private var channelViewRefreshJob: Job? = null
+  private var draftSaveJob: Job? = null
+  private var cacheObserverJob: Job? = null
   private var cacheObserverStarted = false
   private var lastTypingSentAt = 0L
   private var lastMarkedReadId = 0L
+  private var unreadSnapshotCaptured = false
   private val pendingIdCounter = AtomicLong(-1L)
   private val pendingMessagesFlow = MutableStateFlow<List<MessageDto>>(emptyList())
   private val sendMutex = Mutex()
-  private val failedRequests = java.util.concurrent.ConcurrentHashMap<Long, SendMessageRequest>()
+  private val failedRequests = ConcurrentHashMap<Long, SendMessageRequest>()
 
   init {
-    if (initialIsPreview) {
-      loadPreview()
-    } else {
-      observeCacheAndSync()
+    when {
+      initialChatId == 0L && pendingPeerId > 0L -> loadPendingPeer()
+      initialIsPreview -> loadPreview(aroundId = initialJumpMessageId)
+      else -> observeCacheAndSync()
     }
   }
 
-  private fun loadPreview() {
+  private fun loadPendingPeer() {
     viewModelScope.launch {
       _uiState.update { it.copy(isLoadingInitial = true, errorMessage = null) }
-      when (val res = repo.previewPublicChat(chatId, limit = 25)) {
+      when (val res = repo.getUser(pendingPeerId)) {
+        is ApiResult.Success -> {
+          val u = res.data.user
+          val existingId = res.data.existingChatId
+          if (existingId != null && existingId > 0L && res.data.existingChatHasMessages) {
+            currentChatId = existingId
+            _uiState.update {
+              it.copy(
+                activeChatId = existingId,
+                createdChatId = existingId,
+                pendingPeerUser = u,
+                isLoadingInitial = false,
+              )
+            }
+            observeCacheAndSync()
+          } else {
+            val syntheticChat =
+              ChatDto(
+                id = 0L,
+                type = "private",
+                title = u.fullName,
+                avatarUrl = u.avatarUrl,
+                avatarColor = u.avatarColor,
+                avatarIsHeavy = u.avatarIsHeavy,
+                isVerifiedBlue = u.isVerifiedBlue,
+                isPremiumYellow = u.isPremiumYellow,
+                yellowBadgeExpiresAt = u.yellowBadgeExpiresAt,
+                peer = u,
+                canPost = true,
+              )
+            _uiState.update {
+              it.copy(
+                pendingPeerUser = u,
+                chat = syntheticChat,
+                messages = emptyList(),
+                hasMoreOlder = false,
+                hasMoreNewer = false,
+                isLoadingInitial = false,
+              )
+            }
+          }
+        }
+        is ApiResult.Error -> {
+          _uiState.update {
+            it.copy(
+              isLoadingInitial = false,
+              errorMessage = res.message.ifBlank { "خطا در بارگذاری اطلاعات کاربر" },
+            )
+          }
+        }
+      }
+    }
+  }
+
+  private suspend fun ensureRealChatCreated(): Long? {
+    if (currentChatId > 0L) return currentChatId
+    if (pendingPeerId <= 0L) return null
+    return when (val res = repo.startPrivateChat(StartPrivateChatRequest(peerUserId = pendingPeerId))) {
+      is ApiResult.Success -> {
+        val realId = res.data.chat.id
+        currentChatId = realId
+        _uiState.update {
+          it.copy(
+            activeChatId = realId,
+            createdChatId = realId,
+            chat = res.data.chat,
+          )
+        }
+        repo.refreshChats()
+        observeCacheAndSync()
+        realId
+      }
+      is ApiResult.Error -> {
+        _uiState.update { it.copy(errorMessage = res.message) }
+        null
+      }
+    }
+  }
+
+  private fun loadPreview(aroundId: Long? = null) {
+    viewModelScope.launch {
+      _uiState.update { it.copy(isLoadingInitial = true, errorMessage = null) }
+      when (val res = repo.previewPublicChat(currentChatId, limit = 30, aroundId = aroundId)) {
         is ApiResult.Success -> {
           val data = res.data
           if (data.isMember) {
@@ -94,15 +203,22 @@ class ChatViewModel(
             observeCacheAndSync()
           } else {
             val sorted = data.messages.distinctBy { it.id }.sortedByDescending { it.id }
+            val hasMoreBefore = data.hasMoreBefore ?: data.hasMore
+            val hasMoreAfter = data.hasMoreAfter == true
+            val jumpTarget = aroundId?.takeIf { id -> id > 0L && sorted.any { it.id == id } }
             _uiState.update {
               it.copy(
                 isPreview = true,
                 chat = data.chat ?: it.chat,
                 messages = sorted,
-                hasMoreOlder = data.hasMore && sorted.isNotEmpty(),
+                hasMoreOlder = hasMoreBefore && sorted.isNotEmpty(),
+                hasMoreNewer = hasMoreAfter,
+                isDetachedWindow = hasMoreAfter,
+                pendingScrollToMessageId = jumpTarget,
                 isLoadingInitial = false,
               )
             }
+            if (jumpTarget != null) triggerHighlight(jumpTarget)
           }
         }
         is ApiResult.Error -> {
@@ -121,7 +237,7 @@ class ChatViewModel(
     if (_uiState.value.isJoiningPreview) return
     viewModelScope.launch {
       _uiState.update { it.copy(isJoiningPreview = true, errorMessage = null) }
-      when (val res = repo.joinChat(chatId)) {
+      when (val res = repo.joinChat(currentChatId)) {
         is ApiResult.Success -> {
           val joinedChat = res.data.chat
           _uiState.update {
@@ -129,10 +245,12 @@ class ChatViewModel(
               isJoiningPreview = false,
               isPreview = false,
               chat = joinedChat,
-              infoMessage = if (joinedChat.type == "channel") "با موفقیت عضو کانال شدید." else "با موفقیت عضو گروه شدید.",
+              infoMessage =
+                if (joinedChat.type == "channel") "با موفقیت عضو کانال شدید."
+                else "با موفقیت عضو گروه شدید.",
             )
           }
-          observeCacheAndSync()
+          observeCacheAndSync(skipInitialSpinnerIfHasMessages = true)
           onJoined(joinedChat)
         }
         is ApiResult.Error -> {
@@ -147,59 +265,141 @@ class ChatViewModel(
     }
   }
 
-  private fun observeCacheAndSync() {
-    if (cacheObserverStarted) return
-    cacheObserverStarted = true
-    viewModelScope.launch {
-      val uid = repo.prefs.getUserId() ?: return@launch
-      val savedDraft = repo.getDraftText(chatId)
-      if (savedDraft.isNotBlank()) {
-        _uiState.update { if (it.draftText.isEmpty()) it.copy(draftText = savedDraft) else it }
-      }
-      launch {
-        combine(repo.observeCachedMessages(uid, chatId), pendingMessagesFlow) { cached, pending ->
-          if (pending.isEmpty()) cached else pending + cached
-        }.collect { msgs ->
-          if (_uiState.value.isPreview) return@collect
-          _uiState.update { st ->
-            val currentPin = st.chat?.pinnedMessage
-            val updatedChat = if (currentPin != null && msgs.isNotEmpty() && msgs.none { it.id == currentPin.id } && !st.hasMoreOlder) {
-              st.chat.copy(pinnedMessage = null)
-            } else st.chat
-            st.copy(messages = msgs, chat = updatedChat)
-          }
-          val latestId = msgs.firstOrNull { it.id > 0L }?.id
-          if (latestId != null && latestId > lastMarkedReadId) {
-            lastMarkedReadId = latestId
-            repo.markRead(chatId, latestId)
-          }
-        }
-      }
-      _uiState.update { it.copy(isLoadingInitial = true) }
-      val detailRes = repo.getChatDetail(chatId)
-      val loadedChat = if (detailRes is ApiResult.Success) detailRes.data.chat else null
-      if (loadedChat != null) {
-        _uiState.update { it.copy(chat = loadedChat) }
-      }
-      val msgRes =
-        if (loadedChat?.type == "channel") {
-          repo.refreshChannelLatestWindow(chatId)
-        } else {
-          repo.syncChatMessagesDelta(chatId)
-        }
-      if (msgRes is ApiResult.Success) {
-        mergeSenderBadges(msgRes.data.senderBadges)
-        if (!msgRes.data.isDelta) {
-          _uiState.update { it.copy(hasMoreOlder = msgRes.data.hasMore) }
-        }
-      } else if (msgRes is ApiResult.Error) {
-        _uiState.update { it.copy(errorMessage = msgRes.message) }
-      }
-      if (loadedChat?.type == "channel") {
-        startChannelViewsRefreshLoop()
-      }
-      _uiState.update { it.copy(isLoadingInitial = false) }
+  private fun captureUnreadSnapshotOnce(chat: ChatDto?, loadedMessages: List<MessageDto>) {
+    if (unreadSnapshotCaptured || chat == null) return
+    val unreadCount = chat.unreadCount
+    if (unreadCount <= 0) {
+      unreadSnapshotCaptured = true
+      return
     }
+    val explicitCursor = chat.lastReadMessageId?.takeIf { it > 0L }
+    val derivedCursor =
+      if (explicitCursor != null) {
+        explicitCursor
+      } else {
+        val incoming =
+          loadedMessages.filter { !it.isMine && it.id > 0L }.sortedByDescending { it.id }
+        val oldestUnread = incoming.getOrNull(unreadCount - 1) ?: incoming.lastOrNull()
+        oldestUnread?.id?.minus(1L)?.takeIf { it >= 0L }
+      }
+    unreadSnapshotCaptured = true
+    _uiState.update {
+      it.copy(
+        sessionUnreadCount = unreadCount,
+        sessionUnreadAfterId = derivedCursor,
+      )
+    }
+  }
+
+  private fun observeCacheAndSync(skipInitialSpinnerIfHasMessages: Boolean = false) {
+    if (cacheObserverStarted || currentChatId <= 0L) return
+    cacheObserverStarted = true
+    val targetChatId = currentChatId
+    cacheObserverJob =
+      viewModelScope.launch {
+        val uid = repo.prefs.getUserId() ?: return@launch
+
+        // Step 1: Hydrate cached chat metadata & draft immediately on IO.
+        val cachedChat = withContext(Dispatchers.IO) { repo.getCachedChat(uid, targetChatId) }
+        val cachedCount = withContext(Dispatchers.IO) { repo.getCachedMessageCount(targetChatId) }
+        val savedDraft = withContext(Dispatchers.IO) { repo.getDraftText(targetChatId) }
+
+        if (cachedChat != null) {
+          _uiState.update { st ->
+            st.copy(
+              chat = st.chat ?: cachedChat,
+              draftText = if (st.draftText.isEmpty() && savedDraft.isNotBlank()) savedDraft else st.draftText,
+            )
+          }
+        } else if (savedDraft.isNotBlank()) {
+          _uiState.update { st ->
+            if (st.draftText.isEmpty()) st.copy(draftText = savedDraft) else st
+          }
+        }
+
+        val showSpinner =
+          !skipInitialSpinnerIfHasMessages &&
+            cachedCount == 0 &&
+            _uiState.value.messages.isEmpty()
+        if (showSpinner) {
+          _uiState.update { it.copy(isLoadingInitial = true) }
+        }
+
+        // Step 2: Observe Room cache unless in preview or detached around_id window.
+        launch {
+          combine(repo.observeCachedMessages(uid, targetChatId), pendingMessagesFlow) { cached, pending ->
+            if (pending.isEmpty()) cached else pending + cached
+          }.collect { msgs ->
+            val currentSt = _uiState.value
+            if (currentSt.isPreview || currentSt.isDetachedWindow) return@collect
+
+            if (!unreadSnapshotCaptured && msgs.isNotEmpty() && currentSt.chat != null) {
+              captureUnreadSnapshotOnce(currentSt.chat, msgs)
+            }
+
+            _uiState.update { st ->
+              val currentPin = st.chat?.pinnedMessage
+              val updatedChat =
+                if (currentPin != null && msgs.isNotEmpty() && msgs.none { it.id == currentPin.id } && !st.hasMoreOlder) {
+                  st.chat.copy(pinnedMessage = null)
+                } else {
+                  st.chat
+                }
+              st.copy(messages = msgs, chat = updatedChat)
+            }
+
+            val latestId = msgs.firstOrNull { it.id > 0L }?.id
+            if (latestId != null && latestId > lastMarkedReadId && initialJumpMessageId == null) {
+              lastMarkedReadId = latestId
+              repo.markRead(targetChatId, latestId)
+            }
+          }
+        }
+
+        // Step 3: Fetch fresh chat detail & sync delta/around window.
+        val detailRes = repo.getChatDetail(targetChatId)
+        val loadedChat = if (detailRes is ApiResult.Success) detailRes.data.chat else cachedChat
+        if (loadedChat != null) {
+          _uiState.update { it.copy(chat = loadedChat) }
+          if (!unreadSnapshotCaptured && _uiState.value.messages.isNotEmpty()) {
+            captureUnreadSnapshotOnce(loadedChat, _uiState.value.messages)
+          }
+        }
+
+        if (initialJumpMessageId != null && initialJumpMessageId > 0L) {
+          jumpToMessage(initialJumpMessageId)
+        } else {
+          val unreadCount = loadedChat?.unreadCount ?: 0
+          val cursor = loadedChat?.lastReadMessageId
+          if (unreadCount > 40 && cursor != null && cursor > 0L) {
+            captureUnreadSnapshotOnce(loadedChat, _uiState.value.messages)
+            jumpToMessage(cursor + 1L)
+          } else {
+            val msgRes =
+              if (loadedChat?.type == "channel") {
+                repo.refreshChannelLatestWindow(targetChatId)
+              } else {
+                repo.syncChatMessagesDelta(targetChatId)
+              }
+            if (msgRes is ApiResult.Success) {
+              mergeSenderBadges(msgRes.data.senderBadges)
+              if (!msgRes.data.isDelta) {
+                _uiState.update { it.copy(hasMoreOlder = msgRes.data.hasMore) }
+              }
+              if (!unreadSnapshotCaptured && loadedChat != null) {
+                captureUnreadSnapshotOnce(loadedChat, msgRes.data.messages)
+              }
+            } else if (msgRes is ApiResult.Error && _uiState.value.messages.isEmpty()) {
+              _uiState.update { it.copy(errorMessage = msgRes.message) }
+            }
+          }
+        }
+
+        if (loadedChat?.type == "channel") {
+          startChannelViewsRefreshLoop()
+        }
+        _uiState.update { it.copy(isLoadingInitial = false) }
+      }
   }
 
   private fun mergeSenderBadges(rawBadges: Map<String, BadgeStatusDto>) {
@@ -219,8 +419,9 @@ class ChatViewModel(
       viewModelScope.launch {
         while (true) {
           delay(10000L)
-          if (_uiState.value.chat?.type == "channel") {
-            val res = repo.refreshChannelLatestWindow(chatId)
+          val st = _uiState.value
+          if (currentChatId > 0L && !st.isDetachedWindow && st.chat?.type == "channel") {
+            val res = repo.refreshChannelLatestWindow(currentChatId)
             if (res is ApiResult.Success) {
               mergeSenderBadges(res.data.senderBadges)
             }
@@ -230,12 +431,13 @@ class ChatViewModel(
   }
 
   fun refreshDetail() {
+    if (currentChatId <= 0L) return
     if (_uiState.value.isPreview) {
       loadPreview()
       return
     }
     viewModelScope.launch {
-      val res = repo.getChatDetail(chatId)
+      val res = repo.getChatDetail(currentChatId)
       if (res is ApiResult.Success) {
         _uiState.update { it.copy(chat = res.data.chat) }
         if (res.data.chat.type == "channel") {
@@ -247,22 +449,22 @@ class ChatViewModel(
 
   fun loadOlderMessages() {
     val state = _uiState.value
-    if (state.isLoadingOlder || !state.hasMoreOlder) return
+    if (currentChatId <= 0L || state.isLoadingOlder || !state.hasMoreOlder) return
     val oldestId = state.messages.filter { it.id > 0L }.minOfOrNull { it.id } ?: return
     viewModelScope.launch {
       _uiState.update { it.copy(isLoadingOlder = true, loadOlderError = null) }
       val res =
-        if (state.isPreview) {
-          repo.loadPreviewOlderMessages(chatId, oldestId, limit = 30)
+        if (state.isPreview || state.isDetachedWindow) {
+          repo.loadPreviewOlderMessages(currentChatId, oldestId, limit = 40)
         } else {
-          repo.loadOlderMessages(chatId, oldestId)
+          repo.loadOlderMessages(currentChatId, oldestId)
         }
       when (res) {
         is ApiResult.Success -> {
           mergeSenderBadges(res.data.senderBadges)
           _uiState.update { st ->
             val mergedMessages =
-              if (st.isPreview) {
+              if (st.isPreview || st.isDetachedWindow) {
                 (st.messages + res.data.messages).distinctBy { it.id }.sortedByDescending { it.id }
               } else {
                 st.messages
@@ -287,66 +489,192 @@ class ChatViewModel(
     }
   }
 
+  fun loadNewerMessages() {
+    val state = _uiState.value
+    if (currentChatId <= 0L || state.isLoadingNewer || !state.hasMoreNewer) return
+    val newestId = state.messages.filter { it.id > 0L }.maxOfOrNull { it.id } ?: return
+    viewModelScope.launch {
+      _uiState.update { it.copy(isLoadingNewer = true) }
+      when (val res = repo.loadNewerMessages(currentChatId, newestId, limit = 40)) {
+        is ApiResult.Success -> {
+          mergeSenderBadges(res.data.senderBadges)
+          val hasMoreAfter = res.data.hasMoreAfter ?: (res.data.messages.size >= 40 && res.data.hasMore)
+          _uiState.update { st ->
+            val merged =
+              (res.data.messages + st.messages).distinctBy { it.id }.sortedByDescending { it.id }
+            st.copy(
+              messages = merged,
+              isLoadingNewer = false,
+              hasMoreNewer = hasMoreAfter && res.data.messages.isNotEmpty(),
+              isDetachedWindow = hasMoreAfter && res.data.messages.isNotEmpty(),
+            )
+          }
+          if (!hasMoreAfter && !_uiState.value.isPreview) {
+            repo.syncChatMessagesDelta(currentChatId)
+          }
+        }
+        is ApiResult.Error -> {
+          _uiState.update { it.copy(isLoadingNewer = false, errorMessage = res.message) }
+        }
+      }
+    }
+  }
+
+  fun snapBackToLatest() {
+    if (currentChatId <= 0L) return
+    if (_uiState.value.isPreview) {
+      loadPreview(aroundId = null)
+      return
+    }
+    viewModelScope.launch {
+      _uiState.update {
+        it.copy(
+          isDetachedWindow = false,
+          hasMoreNewer = false,
+          isLoadingNewer = false,
+        )
+      }
+      val uid = repo.prefs.getUserId()
+      if (uid != null) {
+        val latestCached = withContext(Dispatchers.IO) { repo.observeCachedMessages(uid, currentChatId).first() }
+        if (latestCached.isNotEmpty()) {
+          _uiState.update { it.copy(messages = latestCached) }
+        }
+      }
+      val res =
+        if (_uiState.value.chat?.type == "channel") {
+          repo.refreshChannelLatestWindow(currentChatId)
+        } else {
+          repo.syncChatMessagesDelta(currentChatId)
+        }
+      if (res is ApiResult.Success) {
+        mergeSenderBadges(res.data.senderBadges)
+      }
+    }
+  }
+
   /**
-   * Auto-pages backwards up to 6 pages (240 msgs) until [targetMsgId] is loaded, then highlights it.
+   * Jumps instantaneously to any [targetMsgId] using the server `around_id` window API.
    */
-  fun jumpToMessage(targetMsgId: Long, onFound: (Long) -> Unit) {
-    if (targetMsgId <= 0L) return
+  fun jumpToMessage(targetMsgId: Long, onFound: (Long) -> Unit = {}) {
+    if (targetMsgId <= 0L || currentChatId <= 0L) return
     if (_uiState.value.messages.any { it.id == targetMsgId }) {
+      _uiState.update { it.copy(pendingScrollToMessageId = targetMsgId) }
       triggerHighlight(targetMsgId)
       onFound(targetMsgId)
       return
     }
     viewModelScope.launch {
-      var pagesFetched = 0
-      while (pagesFetched < 6 && _uiState.value.hasMoreOlder) {
-        val oldestId = _uiState.value.messages.filter { it.id > 0L }.minOfOrNull { it.id } ?: break
-        _uiState.update { it.copy(isLoadingOlder = true, loadOlderError = null) }
-        val res = repo.loadOlderMessages(chatId, oldestId)
-        if (res is ApiResult.Success) {
-          mergeSenderBadges(res.data.senderBadges)
+      _uiState.update { it.copy(isLoadingOlder = true, loadOlderError = null) }
+      val res =
+        if (_uiState.value.isPreview) {
+          repo.previewPublicChat(currentChatId, limit = 40, aroundId = targetMsgId)
+            .let { previewRes ->
+              when (previewRes) {
+                is ApiResult.Success -> {
+                  val d = previewRes.data
+                  ApiResult.Success(
+                    MessagesResponseDto(
+                      chatId = currentChatId,
+                      messages = d.messages,
+                      hasMore = d.hasMore,
+                      isAround = true,
+                      aroundId = d.aroundId ?: targetMsgId,
+                      targetFound = d.targetFound,
+                      hasMoreBefore = d.hasMoreBefore,
+                      hasMoreAfter = d.hasMoreAfter,
+                    )
+                  )
+                }
+                is ApiResult.Error -> previewRes
+              }
+            }
+        } else {
+          repo.loadMessagesAround(currentChatId, targetMsgId, limit = 40)
+        }
+
+      when (res) {
+        is ApiResult.Success -> {
+          val data = res.data
+          mergeSenderBadges(data.senderBadges)
+          val sorted = data.messages.distinctBy { it.id }.sortedByDescending { it.id }
+          val hasMoreAfter = data.hasMoreAfter == true
+          val hasMoreBefore = data.hasMoreBefore ?: data.hasMore
+          val exactFound = sorted.any { it.id == targetMsgId }
+          val scrollTarget =
+            when {
+              exactFound -> targetMsgId
+              sorted.isNotEmpty() -> sorted.minByOrNull { kotlin.math.abs(it.id - targetMsgId) }?.id
+              else -> null
+            }
+          _uiState.update { st ->
+            st.copy(
+              messages = sorted,
+              isLoadingOlder = false,
+              isDetachedWindow = hasMoreAfter,
+              hasMoreOlder = hasMoreBefore && sorted.isNotEmpty(),
+              hasMoreNewer = hasMoreAfter,
+              pendingScrollToMessageId = scrollTarget,
+              errorMessage = if (data.targetFound == false && sorted.isEmpty()) "پیام موردنظر یافت نشد." else st.errorMessage,
+            )
+          }
+          if (scrollTarget != null) {
+            triggerHighlight(scrollTarget)
+            onFound(scrollTarget)
+          }
+        }
+        is ApiResult.Error -> {
           _uiState.update {
             it.copy(
               isLoadingOlder = false,
-              hasMoreOlder = res.data.hasMore && res.data.messages.isNotEmpty(),
+              errorMessage = res.message.ifBlank { "پیام موردنظر یافت نشد." },
             )
           }
-          pagesFetched++
-          if (res.data.messages.any { it.id == targetMsgId } || _uiState.value.messages.any { it.id == targetMsgId }) {
-            delay(80L)
-            triggerHighlight(targetMsgId)
-            onFound(targetMsgId)
-            return@launch
-          }
-        } else {
-          _uiState.update { it.copy(isLoadingOlder = false) }
-          break
         }
       }
-      _uiState.update { it.copy(errorMessage = "پیام موردنظر یافت نشد.") }
     }
+  }
+
+  fun consumePendingScroll() {
+    _uiState.update { if (it.pendingScrollToMessageId == null) it else it.copy(pendingScrollToMessageId = null) }
   }
 
   private fun triggerHighlight(messageId: Long) {
     viewModelScope.launch {
       _uiState.update { it.copy(highlightedMessageId = messageId) }
       delay(2100L)
-      _uiState.update { if (it.highlightedMessageId == messageId) it.copy(highlightedMessageId = null) else it }
+      _uiState.update {
+        if (it.highlightedMessageId == messageId) it.copy(highlightedMessageId = null) else it
+      }
+    }
+  }
+
+  /**
+   * Saves draft to Room on IO with a 400ms debounce without mutating ChatUiState.draftText on every keystroke.
+   */
+  fun saveDraftDebounced(text: String) {
+    if (_uiState.value.isPreview || _uiState.value.editingMessage != null || currentChatId <= 0L) return
+    draftSaveJob?.cancel()
+    draftSaveJob =
+      viewModelScope.launch(Dispatchers.IO) {
+        delay(400L)
+        repo.saveDraft(currentChatId, text)
+      }
+  }
+
+  fun sendTypingThrottled() {
+    if (_uiState.value.isPreview || currentChatId <= 0L) return
+    val now = System.currentTimeMillis()
+    if (now - lastTypingSentAt > 4000L) {
+      lastTypingSentAt = now
+      viewModelScope.launch { repo.sendTyping(currentChatId, true) }
     }
   }
 
   fun onDraftChanged(text: String) {
     if (_uiState.value.isPreview) return
-    _uiState.update { it.copy(draftText = text) }
-    val isEditing = _uiState.value.editingMessage != null
-    if (!isEditing) {
-      viewModelScope.launch { repo.saveDraft(chatId, text) }
-    }
-    val now = System.currentTimeMillis()
-    if (text.isNotBlank() && now - lastTypingSentAt > 4000L) {
-      lastTypingSentAt = now
-      viewModelScope.launch { repo.sendTyping(chatId, true) }
-    }
+    saveDraftDebounced(text)
+    if (text.isNotBlank()) sendTypingThrottled()
   }
 
   fun toggleSilentSend() {
@@ -370,15 +698,15 @@ class ChatViewModel(
     }
   }
 
-  fun sendTextOrEdit(scheduledAtIso: String? = null) {
+  fun sendTextOrEdit(rawBodyOverride: String? = null, scheduledAtIso: String? = null) {
     val state = _uiState.value
-    val rawBody = state.draftText.trim()
+    val rawBody = (rawBodyOverride ?: state.draftText).trim()
     if (rawBody.isEmpty()) return
     val body = if (state.editingMessage == null) Formatters.processSlashCommand(rawBody) else rawBody
 
     val editing = state.editingMessage
     if (editing != null) {
-      val previousDraft = state.draftText
+      val previousDraft = rawBodyOverride ?: state.draftText
       _uiState.update { it.copy(editingMessage = null, draftText = "") }
       viewModelScope.launch {
         when (val res = repo.editMessage(editing.id, body)) {
@@ -399,29 +727,37 @@ class ChatViewModel(
     if (state.slowModeWaitSeconds > 0 && scheduledAtIso.isNullOrBlank()) return
 
     val replyTarget = state.replyTo?.takeIf { it.id > 0L }
-    val previousDraft = state.draftText
+    val previousDraft = rawBodyOverride ?: state.draftText
     val isSilent = state.isSilentSend
+    draftSaveJob?.cancel()
 
     if (!scheduledAtIso.isNullOrBlank()) {
       _uiState.update { it.copy(draftText = "", replyTo = null, isSilentSend = false) }
       viewModelScope.launch {
-        repo.clearDraft(chatId)
-        val req = SendMessageRequest(
-          messageType = "text",
-          body = body,
-          replyToId = replyTarget?.id,
-          isSilent = isSilent,
-          scheduledAt = scheduledAtIso,
-          clientMsgId = nextClientMsgId(),
-        )
-        when (val res = repo.sendMessage(chatId, req)) {
+        val targetId = ensureRealChatCreated() ?: run {
+          _uiState.update { it.copy(draftText = it.draftText.ifEmpty { previousDraft }) }
+          return@launch
+        }
+        repo.clearDraft(targetId)
+        val req =
+          SendMessageRequest(
+            messageType = "text",
+            body = body,
+            replyToId = replyTarget?.id,
+            isSilent = isSilent,
+            scheduledAt = scheduledAtIso,
+            clientMsgId = nextClientMsgId(),
+          )
+        when (val res = repo.sendMessage(targetId, req)) {
           is ApiResult.Success -> {
             _uiState.update { it.copy(infoMessage = "پیام زمان‌بندی شد.") }
             refreshDetail()
             loadScheduledMessages()
           }
           is ApiResult.Error -> {
-            _uiState.update { it.copy(draftText = it.draftText.ifEmpty { previousDraft }, errorMessage = res.message) }
+            _uiState.update {
+              it.copy(draftText = it.draftText.ifEmpty { previousDraft }, errorMessage = res.message)
+            }
           }
         }
       }
@@ -432,7 +768,7 @@ class ChatViewModel(
     val pendingMsg =
       MessageDto(
         id = tempId,
-        chatId = chatId,
+        chatId = currentChatId,
         messageType = "text",
         body = body,
         replyToId = replyTarget?.id,
@@ -453,10 +789,10 @@ class ChatViewModel(
       )
 
     _uiState.update { it.copy(draftText = "", replyTo = null, isSilentSend = false) }
-    pendingMessagesFlow.update { listOf(pendingMsg) + it }
-    viewModelScope.launch {
-      repo.clearDraft(chatId)
-      repo.sendTyping(chatId, false)
+    if (currentChatId > 0L) {
+      pendingMessagesFlow.update { listOf(pendingMsg) + it }
+    } else {
+      _uiState.update { it.copy(messages = listOf(pendingMsg) + it.messages) }
     }
 
     val clientMsgId = nextClientMsgId()
@@ -472,10 +808,24 @@ class ChatViewModel(
 
     viewModelScope.launch {
       sendMutex.withLock {
-        when (val res = repo.sendMessage(chatId, req)) {
+        val targetId = ensureRealChatCreated()
+        if (targetId == null) {
+          _uiState.update { st ->
+            st.copy(
+              messages = st.messages.map { if (it.id == tempId) it.copy(deliveryStatus = "failed") else it }
+            )
+          }
+          return@withLock
+        }
+        repo.clearDraft(targetId)
+        repo.sendTyping(targetId, false)
+        when (val res = repo.sendMessage(targetId, req)) {
           is ApiResult.Success -> {
             failedRequests.remove(tempId)
             pendingMessagesFlow.update { list -> list.filterNot { it.id == tempId } }
+            if (_uiState.value.isDetachedWindow) {
+              snapBackToLatest()
+            }
           }
           is ApiResult.Error -> {
             pendingMessagesFlow.update { list ->
@@ -500,7 +850,7 @@ class ChatViewModel(
     val pendingMsg =
       MessageDto(
         id = tempId,
-        chatId = chatId,
+        chatId = currentChatId,
         messageType = "text",
         body = body,
         replyToId = replyTarget?.id,
@@ -517,10 +867,15 @@ class ChatViewModel(
       )
     failedRequests[tempId] = req
     _uiState.update { it.copy(replyTo = null) }
-    pendingMessagesFlow.update { listOf(pendingMsg) + it }
+    if (currentChatId > 0L) {
+      pendingMessagesFlow.update { listOf(pendingMsg) + it }
+    } else {
+      _uiState.update { it.copy(messages = listOf(pendingMsg) + it.messages) }
+    }
     viewModelScope.launch {
       sendMutex.withLock {
-        when (val res = repo.sendMessage(chatId, req)) {
+        val targetId = ensureRealChatCreated() ?: return@withLock
+        when (val res = repo.sendMessage(targetId, req)) {
           is ApiResult.Success -> {
             failedRequests.remove(tempId)
             pendingMessagesFlow.update { list -> list.filterNot { it.id == tempId } }
@@ -546,7 +901,8 @@ class ChatViewModel(
     }
     viewModelScope.launch {
       sendMutex.withLock {
-        when (val res = repo.sendMessage(chatId, req)) {
+        val targetId = ensureRealChatCreated() ?: return@withLock
+        when (val res = repo.sendMessage(targetId, req)) {
           is ApiResult.Success -> {
             failedRequests.remove(tempId)
             pendingMessagesFlow.update { list -> list.filterNot { it.id == tempId } }
@@ -578,6 +934,7 @@ class ChatViewModel(
   fun sendMediaLink(mediaUrl: String, messageType: String, caption: String?) {
     if (mediaUrl.isBlank()) return
     viewModelScope.launch {
+      val targetId = ensureRealChatCreated() ?: return@launch
       val req =
         SendMessageRequest(
           messageType = messageType,
@@ -586,7 +943,7 @@ class ChatViewModel(
           replyToId = _uiState.value.replyTo?.id,
           clientMsgId = nextClientMsgId(),
         )
-      when (val res = repo.sendMessage(chatId, req)) {
+      when (val res = repo.sendMessage(targetId, req)) {
         is ApiResult.Success -> _uiState.update { it.copy(replyTo = null) }
         is ApiResult.Error -> {
           if (res.errorCode == "SLOW_MODE_ACTIVE" && res.waitSeconds != null) {
@@ -609,6 +966,7 @@ class ChatViewModel(
 
   fun sendContactMessage(contactUserId: Long) {
     viewModelScope.launch {
+      val targetId = ensureRealChatCreated() ?: return@launch
       val req =
         SendMessageRequest(
           messageType = "contact",
@@ -616,7 +974,7 @@ class ChatViewModel(
           replyToId = _uiState.value.replyTo?.id,
           clientMsgId = nextClientMsgId(),
         )
-      when (val res = repo.sendMessage(chatId, req)) {
+      when (val res = repo.sendMessage(targetId, req)) {
         is ApiResult.Success -> _uiState.update { it.copy(replyTo = null) }
         is ApiResult.Error -> _uiState.update { it.copy(errorMessage = res.message) }
       }
@@ -638,26 +996,30 @@ class ChatViewModel(
   }
 
   fun toggleReaction(messageId: Long, emoji: String) {
+    if (currentChatId <= 0L) return
     viewModelScope.launch {
       when (val res = repo.toggleReaction(messageId, emoji)) {
-        is ApiResult.Success -> repo.syncChatMessagesDelta(chatId)
+        is ApiResult.Success -> repo.syncChatMessagesDelta(currentChatId)
         is ApiResult.Error -> _uiState.update { it.copy(errorMessage = res.message) }
       }
     }
   }
 
   fun deleteMessage(messageId: Long) {
+    if (currentChatId <= 0L) return
     viewModelScope.launch {
-      // Optimistically clear pinned bar immediately if this is the pinned message
       _uiState.update { st ->
         val pinned = st.chat?.pinnedMessage
-        if (pinned != null && pinned.id == messageId) {
-          st.copy(chat = st.chat.copy(pinnedMessage = null))
-        } else st
+        val nextMsgs =
+          if (st.isDetachedWindow) st.messages.filterNot { it.id == messageId } else st.messages
+        st.copy(
+          messages = nextMsgs,
+          chat = if (pinned != null && pinned.id == messageId) st.chat.copy(pinnedMessage = null) else st.chat,
+        )
       }
-      when (val res = repo.deleteMessage(messageId, chatId)) {
+      when (val res = repo.deleteMessage(messageId, currentChatId)) {
         is ApiResult.Success -> {
-          repo.syncChatMessagesDelta(chatId)
+          repo.syncChatMessagesDelta(currentChatId)
           refreshDetail()
         }
         is ApiResult.Error -> _uiState.update { it.copy(errorMessage = res.message) }
@@ -669,7 +1031,10 @@ class ChatViewModel(
     val targetStar = !message.isStarred
     if (targetStar && !hasVipAccess) {
       _uiState.update {
-        it.copy(errorMessage = "★ امکان نشان‌کردن پیام‌ها فقط برای دارندگان تیک طلایی ویژه (VIP) یا تیک آبی رسمی فعال است.")
+        it.copy(
+          errorMessage =
+            "★ امکان نشان‌کردن پیام‌ها فقط برای دارندگان تیک طلایی ویژه (VIP) یا تیک آبی رسمی فعال است."
+        )
       }
       return
     }
@@ -678,13 +1043,14 @@ class ChatViewModel(
         is ApiResult.Success -> {
           _uiState.update { st ->
             st.copy(
-              messages = st.messages.map {
-                if (it.id == message.id) it.copy(isStarred = res.data.isStarred) else it
-              },
+              messages =
+                st.messages.map {
+                  if (it.id == message.id) it.copy(isStarred = res.data.isStarred) else it
+                },
               infoMessage = if (res.data.isStarred) "پیام نشان‌دار شد ★" else "نشان ستاره برداشته شد.",
             )
           }
-          repo.syncChatMessagesDelta(chatId)
+          if (currentChatId > 0L) repo.syncChatMessagesDelta(currentChatId)
         }
         is ApiResult.Error -> _uiState.update { it.copy(errorMessage = res.message) }
       }
@@ -695,18 +1061,25 @@ class ChatViewModel(
     viewModelScope.launch {
       _uiState.update { it.copy(isLoadingReaders = true, readers = emptyList()) }
       when (val res = repo.getMessageReaders(messageId)) {
-        is ApiResult.Success -> _uiState.update { it.copy(isLoadingReaders = false, readers = res.data.readers) }
-        is ApiResult.Error -> _uiState.update { it.copy(isLoadingReaders = false, errorMessage = res.message) }
+        is ApiResult.Success ->
+          _uiState.update { it.copy(isLoadingReaders = false, readers = res.data.readers) }
+        is ApiResult.Error ->
+          _uiState.update { it.copy(isLoadingReaders = false, errorMessage = res.message) }
       }
     }
   }
 
   fun loadScheduledMessages() {
+    if (currentChatId <= 0L) return
     viewModelScope.launch {
       _uiState.update { it.copy(isLoadingScheduled = true) }
-      when (val res = repo.getScheduledMessages(chatId)) {
-        is ApiResult.Success -> _uiState.update { it.copy(isLoadingScheduled = false, scheduledMessages = res.data.scheduledMessages) }
-        is ApiResult.Error -> _uiState.update { it.copy(isLoadingScheduled = false, errorMessage = res.message) }
+      when (val res = repo.getScheduledMessages(currentChatId)) {
+        is ApiResult.Success ->
+          _uiState.update {
+            it.copy(isLoadingScheduled = false, scheduledMessages = res.data.scheduledMessages)
+          }
+        is ApiResult.Error ->
+          _uiState.update { it.copy(isLoadingScheduled = false, errorMessage = res.message) }
       }
     }
   }
@@ -744,12 +1117,14 @@ class ChatViewModel(
 
   fun createPoll(request: CreatePollRequest) {
     viewModelScope.launch {
-      val req = request.copy(
-        isSilent = _uiState.value.isSilentSend,
-        replyToId = _uiState.value.replyTo?.id,
-        clientMsgId = nextClientMsgId(),
-      )
-      when (val res = repo.createPoll(chatId, req)) {
+      val targetId = ensureRealChatCreated() ?: return@launch
+      val req =
+        request.copy(
+          isSilent = _uiState.value.isSilentSend,
+          replyToId = _uiState.value.replyTo?.id,
+          clientMsgId = nextClientMsgId(),
+        )
+      when (val res = repo.createPoll(targetId, req)) {
         is ApiResult.Success -> _uiState.update { it.copy(replyTo = null, isSilentSend = false) }
         is ApiResult.Error -> _uiState.update { it.copy(errorMessage = res.message) }
       }
@@ -761,7 +1136,9 @@ class ChatViewModel(
       when (val res = repo.votePoll(messageId, optionIndexes)) {
         is ApiResult.Success -> {
           _uiState.update { st ->
-            st.copy(messages = st.messages.map { if (it.id == messageId) it.copy(poll = res.data.poll) else it })
+            st.copy(
+              messages = st.messages.map { if (it.id == messageId) it.copy(poll = res.data.poll) else it }
+            )
           }
         }
         is ApiResult.Error -> _uiState.update { it.copy(errorMessage = res.message) }
@@ -773,8 +1150,10 @@ class ChatViewModel(
     viewModelScope.launch {
       _uiState.update { it.copy(isLoadingPollVoters = true, pollVoters = null) }
       when (val res = repo.getPollVoters(messageId)) {
-        is ApiResult.Success -> _uiState.update { it.copy(isLoadingPollVoters = false, pollVoters = res.data) }
-        is ApiResult.Error -> _uiState.update { it.copy(isLoadingPollVoters = false, errorMessage = res.message) }
+        is ApiResult.Success ->
+          _uiState.update { it.copy(isLoadingPollVoters = false, pollVoters = res.data) }
+        is ApiResult.Error ->
+          _uiState.update { it.copy(isLoadingPollVoters = false, errorMessage = res.message) }
       }
     }
   }
@@ -784,7 +1163,9 @@ class ChatViewModel(
       when (val res = repo.closePoll(messageId)) {
         is ApiResult.Success -> {
           _uiState.update { st ->
-            st.copy(messages = st.messages.map { if (it.id == messageId) it.copy(poll = res.data.poll) else it })
+            st.copy(
+              messages = st.messages.map { if (it.id == messageId) it.copy(poll = res.data.poll) else it }
+            )
           }
         }
         is ApiResult.Error -> _uiState.update { it.copy(errorMessage = res.message) }
@@ -793,8 +1174,9 @@ class ChatViewModel(
   }
 
   fun setAutoDelete(seconds: Int) {
+    if (currentChatId <= 0L) return
     viewModelScope.launch {
-      when (val res = repo.setChatAutoDelete(chatId, seconds)) {
+      when (val res = repo.setChatAutoDelete(currentChatId, seconds)) {
         is ApiResult.Success -> {
           _uiState.update { st ->
             st.copy(
@@ -809,8 +1191,9 @@ class ChatViewModel(
   }
 
   fun setChatTheme(themeColor: String) {
+    if (currentChatId <= 0L) return
     viewModelScope.launch {
-      when (val res = repo.setChatTheme(chatId, themeColor)) {
+      when (val res = repo.setChatTheme(currentChatId, themeColor)) {
         is ApiResult.Success -> {
           _uiState.update { st -> st.copy(chat = st.chat?.copy(themeColor = res.data.themeColor)) }
         }
@@ -820,8 +1203,9 @@ class ChatViewModel(
   }
 
   fun pinMessage(messageId: Long, pinForBoth: Boolean = false) {
+    if (currentChatId <= 0L) return
     viewModelScope.launch {
-      when (val res = repo.pinMessage(chatId, messageId, pinForBoth)) {
+      when (val res = repo.pinMessage(currentChatId, messageId, pinForBoth)) {
         is ApiResult.Success -> {
           refreshDetail()
           _uiState.update {
@@ -836,8 +1220,9 @@ class ChatViewModel(
   }
 
   fun unpinMessage(unpinForBoth: Boolean = false) {
+    if (currentChatId <= 0L) return
     viewModelScope.launch {
-      when (val res = repo.unpinMessage(chatId, unpinForBoth)) {
+      when (val res = repo.unpinMessage(currentChatId, unpinForBoth)) {
         is ApiResult.Success -> refreshDetail()
         is ApiResult.Error -> _uiState.update { it.copy(errorMessage = res.message) }
       }
@@ -849,18 +1234,21 @@ class ChatViewModel(
     onCompleted: (deletedCount: Int, skippedCount: Int) -> Unit,
   ) {
     val cleanIds = messageIds.filter { it > 0L }.distinct()
-    if (cleanIds.isEmpty()) {
+    if (cleanIds.isEmpty() || currentChatId <= 0L) {
       onCompleted(0, 0)
       return
     }
     viewModelScope.launch {
       _uiState.update { st ->
         val pinned = st.chat?.pinnedMessage
-        if (pinned != null && pinned.id in cleanIds) {
-          st.copy(chat = st.chat.copy(pinnedMessage = null))
-        } else st
+        val nextMsgs =
+          if (st.isDetachedWindow) st.messages.filterNot { it.id in cleanIds } else st.messages
+        st.copy(
+          messages = nextMsgs,
+          chat = if (pinned != null && pinned.id in cleanIds) st.chat.copy(pinnedMessage = null) else st.chat,
+        )
       }
-      when (val res = repo.bulkDeleteMessages(chatId, cleanIds)) {
+      when (val res = repo.bulkDeleteMessages(currentChatId, cleanIds)) {
         is ApiResult.Success -> {
           refreshDetail()
           onCompleted(res.data.deletedMessageIds.size, res.data.skippedMessageIds.size)
@@ -875,7 +1263,7 @@ class ChatViewModel(
   fun forwardMessage(sourceMessageId: Long, targetChatId: Long) {
     viewModelScope.launch {
       when (val res = repo.forwardMessage(targetChatId, sourceMessageId)) {
-        is ApiResult.Success -> _uiState.update { it.copy(infoMessage = "پیام هدایت شد.") }
+        is ApiResult.Success -> _uiState.update { it.copy(infoMessage = "پیام با موفقیت بازارسال شد.") }
         is ApiResult.Error -> _uiState.update { it.copy(errorMessage = res.message) }
       }
     }
@@ -898,9 +1286,15 @@ class ChatViewModel(
         }
       }
       if (successCount > 0 && lastError == null) {
-        _uiState.update { it.copy(infoMessage = "$successCount پیام هدایت شد.") }
+        _uiState.update {
+          it.copy(infoMessage = "${Formatters.formatInt(successCount)} پیام بازارسال شد.")
+        }
       } else if (successCount > 0) {
-        _uiState.update { it.copy(infoMessage = "$successCount پیام هدایت شد؛ برخی ارسال نشدند.") }
+        _uiState.update {
+          it.copy(
+            infoMessage = "${Formatters.formatInt(successCount)} پیام بازارسال شد؛ برخی ارسال نشدند."
+          )
+        }
       } else if (lastError != null) {
         _uiState.update { it.copy(errorMessage = lastError) }
       }
@@ -908,13 +1302,14 @@ class ChatViewModel(
   }
 
   fun searchMessages(query: String) {
+    if (currentChatId <= 0L) return
     if (query.isBlank()) {
       _uiState.update { it.copy(searchResults = null, isSearching = false) }
       return
     }
     viewModelScope.launch {
       _uiState.update { it.copy(isSearching = true) }
-      when (val res = repo.searchChatMessages(chatId, query)) {
+      when (val res = repo.searchChatMessages(currentChatId, query)) {
         is ApiResult.Success ->
           _uiState.update { it.copy(searchResults = res.data.messages, isSearching = false) }
         is ApiResult.Error ->
@@ -928,8 +1323,9 @@ class ChatViewModel(
   }
 
   fun toggleMute() {
+    if (currentChatId <= 0L) return
     viewModelScope.launch {
-      when (val res = repo.toggleMute(chatId)) {
+      when (val res = repo.toggleMute(currentChatId)) {
         is ApiResult.Success -> refreshDetail()
         is ApiResult.Error -> _uiState.update { it.copy(errorMessage = res.message) }
       }
@@ -937,12 +1333,26 @@ class ChatViewModel(
   }
 
   fun clearHistory(forBoth: Boolean) {
+    if (currentChatId <= 0L) return
     viewModelScope.launch {
       _uiState.update { st -> st.copy(chat = st.chat?.copy(pinnedMessage = null)) }
-      when (val res = repo.clearHistory(chatId, forBoth)) {
+      when (val res = repo.clearHistory(currentChatId, forBoth)) {
         is ApiResult.Success -> {
           refreshDetail()
           _uiState.update { it.copy(infoMessage = "تاریخچه پیام‌ها پاک شد.") }
+        }
+        is ApiResult.Error -> _uiState.update { it.copy(errorMessage = res.message) }
+      }
+    }
+  }
+
+  fun leaveCurrentChat(onLeft: () -> Unit) {
+    if (currentChatId <= 0L) return
+    viewModelScope.launch {
+      when (val res = repo.leaveChat(currentChatId)) {
+        is ApiResult.Success -> {
+          repo.refreshChats()
+          onLeft()
         }
         is ApiResult.Error -> _uiState.update { it.copy(errorMessage = res.message) }
       }
@@ -965,7 +1375,7 @@ class ChatViewModel(
         ReportRequest(
           targetType = targetType,
           targetId = targetId,
-          chatId = chatId,
+          chatId = currentChatId.takeIf { it > 0L },
           reason = reason.trim(),
           details = details?.trim()?.ifBlank { null },
         )
@@ -985,9 +1395,17 @@ class ChatViewModel(
     private val chatId: Long,
     private val repo: CardinalRepository,
     private val isPreview: Boolean = false,
+    private val initialJumpMessageId: Long? = null,
+    private val pendingPeerId: Long = 0L,
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T =
-      ChatViewModel(chatId, repo, isPreview) as T
+      ChatViewModel(
+        initialChatId = chatId,
+        repo = repo,
+        initialIsPreview = isPreview,
+        initialJumpMessageId = initialJumpMessageId,
+        pendingPeerId = pendingPeerId,
+      ) as T
   }
 }
