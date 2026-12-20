@@ -44,10 +44,9 @@ fun ContactsScreen(
   onOpenChat: (Long) -> Unit,
 ) {
   val scope = rememberCoroutineScope()
-  val mainState by mainViewModel.uiState.collectAsStateWithLifecycle()
-  var contacts by remember { mutableStateOf<List<UserDto>>(mainState.cachedContacts) }
+  var contacts by remember { mutableStateOf<List<UserDto>>(mainViewModel.uiState.value.cachedContacts) }
   var query by remember { mutableStateOf("") }
-  var isLoading by remember { mutableStateOf(mainState.cachedContacts.isEmpty()) }
+  var isLoading by remember { mutableStateOf(contacts.isEmpty()) }
   var statusMessage by remember { mutableStateOf<String?>(null) }
   var showAddDialog by remember { mutableStateOf(false) }
   var editingContact by remember { mutableStateOf<UserDto?>(null) }

@@ -18,6 +18,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -72,14 +74,21 @@ class ChatViewModel(
   private val initialJumpMessageId: Long? = null,
   private val pendingPeerId: Long = 0L,
   private val syncEngine: CardinalSyncEngine? = null,
+  initialChat: ChatDto? = null,
 ) : ViewModel() {
   private var currentChatId: Long = initialChatId
+
+  private val prehydratedMessages: List<MessageDto> =
+    if (!initialIsPreview && initialChatId > 0L) repo.getMemoryCachedMessages(initialChatId)
+    else emptyList()
 
   private val _uiState =
     MutableStateFlow(
       ChatUiState(
         activeChatId = initialChatId,
         pendingPeerId = pendingPeerId,
+        chat = initialChat,
+        messages = prehydratedMessages,
         isPreview = initialIsPreview,
       )
     )
@@ -371,75 +380,129 @@ class ChatViewModel(
           }
         }
 
-        // Step 3: Fetch fresh chat detail & sync delta/around window BEFORE marking read.
-        val detailRes = repo.getChatDetail(targetChatId)
-        val loadedChat = if (detailRes is ApiResult.Success) detailRes.data.chat else cachedChat
-        if (loadedChat != null) {
-          _uiState.update { it.copy(chat = loadedChat) }
+        // Step 3: Let the 200ms NavHost slide transition finish cleanly when messages are already on screen.
+        if (_uiState.value.messages.isNotEmpty() || cachedCount > 0) {
+          delay(230L)
         }
 
+        // Step 4: Parallelize lean chat detail (membersLimit = 1) + message sync, applying in one update.
+        val knownType = _uiState.value.chat?.type ?: cachedChat?.type
+        val preUnread = _uiState.value.chat?.unreadCount ?: cachedChat?.unreadCount ?: 0
+        val preCursor = _uiState.value.chat?.lastReadMessageId ?: cachedChat?.lastReadMessageId
+        val needsLargeJump = initialJumpMessageId == null && preUnread > 40 && preCursor != null && preCursor > 0L
+
         if (initialJumpMessageId != null && initialJumpMessageId > 0L) {
+          val detailRes = repo.getChatDetail(targetChatId, membersLimit = 1)
+          val loadedChat = if (detailRes is ApiResult.Success) detailRes.data.chat else cachedChat
+          if (loadedChat != null) {
+            _uiState.update { it.copy(chat = loadedChat) }
+          }
           initialServerSyncCompleted = true
           jumpToMessage(initialJumpMessageId)
-        } else {
-          val unreadCount = loadedChat?.unreadCount ?: 0
-          val cursor = loadedChat?.lastReadMessageId
-          if (unreadCount > 40 && cursor != null && cursor > 0L) {
-            captureUnreadSnapshotOnce(
-              chat = loadedChat,
-              loadedMessages = _uiState.value.messages,
-              authoritativeUnreadCount = unreadCount,
-              authoritativeLastReadId = cursor,
-              forceFinalize = true,
-            )
-            initialServerSyncCompleted = true
-            jumpToMessage(cursor + 1L)
-          } else {
-            val msgRes =
-              if (loadedChat?.type == "channel") {
-                repo.refreshChannelLatestWindow(targetChatId)
-              } else {
-                repo.syncChatMessagesDelta(targetChatId)
-              }
-            if (msgRes is ApiResult.Success) {
-              mergeSenderBadges(msgRes.data.senderBadges)
-              if (!msgRes.data.isDelta) {
-                _uiState.update { it.copy(hasMoreOlder = msgRes.data.hasMore) }
-              }
-              val combinedMsgs =
-                if (msgRes.data.messages.isNotEmpty()) msgRes.data.messages else _uiState.value.messages
-              val authUnread = msgRes.data.myUnreadCount ?: loadedChat?.unreadCount
-              val authLastRead = msgRes.data.myLastReadMessageId ?: loadedChat?.lastReadMessageId
-              captureUnreadSnapshotOnce(
-                chat = loadedChat,
-                loadedMessages = combinedMsgs,
-                authoritativeUnreadCount = authUnread,
-                authoritativeLastReadId = authLastRead,
-                forceFinalize = true,
-              )
-            } else {
-              captureUnreadSnapshotOnce(
-                chat = loadedChat,
-                loadedMessages = _uiState.value.messages,
-                forceFinalize = true,
-              )
-              if (msgRes is ApiResult.Error && _uiState.value.messages.isEmpty()) {
-                _uiState.update { it.copy(errorMessage = msgRes.message) }
-              }
-            }
-            initialServerSyncCompleted = true
-            val latestId = _uiState.value.messages.firstOrNull { it.id > 0L }?.id
-            if (latestId != null && latestId > lastMarkedReadId) {
-              lastMarkedReadId = latestId
-              repo.markRead(targetChatId, latestId)
-            }
+          if (loadedChat?.type == "channel") startChannelViewsRefreshLoop()
+          _uiState.update { it.copy(isLoadingInitial = false) }
+          return@launch
+        }
+
+        if (needsLargeJump && preCursor != null) {
+          val detailRes = repo.getChatDetail(targetChatId, membersLimit = 1)
+          val loadedChat = if (detailRes is ApiResult.Success) detailRes.data.chat else cachedChat
+          if (loadedChat != null) {
+            _uiState.update { it.copy(chat = loadedChat) }
           }
+          captureUnreadSnapshotOnce(
+            chat = loadedChat,
+            loadedMessages = _uiState.value.messages,
+            authoritativeUnreadCount = loadedChat?.unreadCount ?: preUnread,
+            authoritativeLastReadId = loadedChat?.lastReadMessageId ?: preCursor,
+            forceFinalize = true,
+          )
+          initialServerSyncCompleted = true
+          jumpToMessage((loadedChat?.lastReadMessageId ?: preCursor) + 1L)
+          if (loadedChat?.type == "channel") startChannelViewsRefreshLoop()
+          _uiState.update { it.copy(isLoadingInitial = false) }
+          return@launch
+        }
+
+        val (detailRes, msgRes) =
+          coroutineScope {
+            val detailDeferred = async { repo.getChatDetail(targetChatId, membersLimit = 1) }
+            val msgDeferred =
+              async {
+                if (knownType == "channel") {
+                  repo.refreshChannelLatestWindow(targetChatId) { viewsDelta ->
+                    syncEngine?.patchActiveChatViews(targetChatId, viewsDelta)
+                  }
+                } else {
+                  repo.syncChatMessagesDelta(targetChatId)
+                }
+              }
+            detailDeferred.await() to msgDeferred.await()
+          }
+
+        val loadedChat = if (detailRes is ApiResult.Success) detailRes.data.chat else cachedChat
+        // If we didn't know this was a channel before detail arrived, register channel views once.
+        val effectiveMsgRes =
+          if (knownType == null && loadedChat?.type == "channel") {
+            repo.refreshChannelLatestWindow(targetChatId) { viewsDelta ->
+              syncEngine?.patchActiveChatViews(targetChatId, viewsDelta)
+            }
+          } else {
+            msgRes
+          }
+
+        _uiState.update { st ->
+          var next = st
+          if (loadedChat != null) {
+            next = next.copy(chat = loadedChat)
+          }
+          if (effectiveMsgRes is ApiResult.Success) {
+            val mappedBadges =
+              effectiveMsgRes.data.senderBadges
+                .mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }
+                .toMap()
+            if (mappedBadges.isNotEmpty()) {
+              next = next.copy(senderBadges = next.senderBadges + mappedBadges)
+            }
+            if (!effectiveMsgRes.data.isDelta) {
+              next = next.copy(hasMoreOlder = effectiveMsgRes.data.hasMore)
+            }
+          } else if (effectiveMsgRes is ApiResult.Error && next.messages.isEmpty()) {
+            next = next.copy(errorMessage = effectiveMsgRes.message)
+          }
+          next.copy(isLoadingInitial = false)
+        }
+
+        if (effectiveMsgRes is ApiResult.Success) {
+          val combinedMsgs =
+            if (effectiveMsgRes.data.messages.isNotEmpty()) effectiveMsgRes.data.messages else _uiState.value.messages
+          val authUnread = effectiveMsgRes.data.myUnreadCount ?: loadedChat?.unreadCount
+          val authLastRead = effectiveMsgRes.data.myLastReadMessageId ?: loadedChat?.lastReadMessageId
+          captureUnreadSnapshotOnce(
+            chat = loadedChat,
+            loadedMessages = combinedMsgs,
+            authoritativeUnreadCount = authUnread,
+            authoritativeLastReadId = authLastRead,
+            forceFinalize = true,
+          )
+        } else {
+          captureUnreadSnapshotOnce(
+            chat = loadedChat,
+            loadedMessages = _uiState.value.messages,
+            forceFinalize = true,
+          )
+        }
+
+        initialServerSyncCompleted = true
+        val latestId = _uiState.value.messages.firstOrNull { it.id > 0L }?.id
+        if (latestId != null && latestId > lastMarkedReadId) {
+          lastMarkedReadId = latestId
+          repo.markRead(targetChatId, latestId)
         }
 
         if (loadedChat?.type == "channel") {
           startChannelViewsRefreshLoop()
         }
-        _uiState.update { it.copy(isLoadingInitial = false) }
       }
   }
 
@@ -462,7 +525,10 @@ class ChatViewModel(
           delay(10000L)
           val st = _uiState.value
           if (currentChatId > 0L && !st.isDetachedWindow && st.chat?.type == "channel") {
-            val res = repo.refreshChannelLatestWindow(currentChatId)
+            val res =
+              repo.refreshChannelLatestWindow(currentChatId) { viewsDelta ->
+                syncEngine?.patchActiveChatViews(currentChatId, viewsDelta)
+              }
             if (res is ApiResult.Success) {
               mergeSenderBadges(res.data.senderBadges)
             }
@@ -1523,6 +1589,7 @@ class ChatViewModel(
     private val initialJumpMessageId: Long? = null,
     private val pendingPeerId: Long = 0L,
     private val syncEngine: CardinalSyncEngine? = null,
+    private val initialChat: ChatDto? = null,
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T =
@@ -1533,6 +1600,7 @@ class ChatViewModel(
         initialJumpMessageId = initialJumpMessageId,
         pendingPeerId = pendingPeerId,
         syncEngine = syncEngine,
+        initialChat = initialChat,
       ) as T
   }
 }

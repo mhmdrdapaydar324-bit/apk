@@ -34,6 +34,7 @@ class SessionPreferences(private val context: Context) {
   private val backgroundSyncEnabledKey = booleanPreferencesKey("background_sync_enabled_v1")
   private val imeHeightPxKey = intPreferencesKey("ime_height_px_v1")
   private val hiddenDefaultTabsKey = stringSetPreferencesKey("hidden_default_tabs_v1")
+  private val homeTabOrderKey = stringPreferencesKey("home_tab_order_v1")
 
   @Volatile private var cachedSinceMessageId: Long = 0L
   @Volatile private var cachedSinceEditedAt: String? = null
@@ -102,6 +103,15 @@ class SessionPreferences(private val context: Context) {
   val hiddenDefaultTabsFlow: Flow<Set<String>> =
     context.dataStore.data
       .map { prefs -> (prefs[hiddenDefaultTabsKey] ?: emptySet()).filterTo(mutableSetOf()) { it != "ALL" } }
+      .distinctUntilChanged()
+
+  val homeTabOrderFlow: Flow<List<String>> =
+    context.dataStore.data
+      .map { prefs ->
+        val raw = prefs[homeTabOrderKey].orEmpty()
+        if (raw.isBlank()) emptyList()
+        else raw.split("\u001F").filter { it.isNotBlank() }.distinct()
+      }
       .distinctUntilChanged()
 
   suspend fun getToken(): String? = context.dataStore.data.first()[tokenKey]
@@ -190,6 +200,14 @@ class SessionPreferences(private val context: Context) {
     }
   }
 
+  suspend fun saveHomeTabOrder(ids: List<String>) {
+    val clean = ids.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    context.dataStore.edit { prefs ->
+      if (clean.isEmpty()) prefs.remove(homeTabOrderKey)
+      else prefs[homeTabOrderKey] = clean.joinToString("\u001F")
+    }
+  }
+
   suspend fun setThemeMode(mode: ThemeMode) {
     context.dataStore.edit { prefs -> prefs[themeModeKey] = mode.name }
   }
@@ -264,6 +282,7 @@ class SessionPreferences(private val context: Context) {
       val savedImeHeight = prefs[imeHeightPxKey]
       val savedBgSync = prefs[backgroundSyncEnabledKey]
       val savedHiddenTabs = prefs[hiddenDefaultTabsKey]
+      val savedTabOrder = prefs[homeTabOrderKey]
       prefs.clear()
       if (savedTheme != null) prefs[themeModeKey] = savedTheme
       if (savedWallpaper != null) prefs[wallpaperKey] = savedWallpaper
@@ -272,6 +291,7 @@ class SessionPreferences(private val context: Context) {
       if (savedImeHeight != null) prefs[imeHeightPxKey] = savedImeHeight
       if (savedBgSync != null) prefs[backgroundSyncEnabledKey] = savedBgSync
       if (savedHiddenTabs != null) prefs[hiddenDefaultTabsKey] = savedHiddenTabs
+      if (savedTabOrder != null) prefs[homeTabOrderKey] = savedTabOrder
     }
   }
 }

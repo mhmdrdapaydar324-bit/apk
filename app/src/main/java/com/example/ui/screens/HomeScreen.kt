@@ -75,6 +75,7 @@ import com.example.ui.components.CardinalAvatar
 import com.example.ui.components.CardinalRowDivider
 import com.example.ui.components.CardinalTextField
 import com.example.ui.components.CardinalTypingDots
+import com.example.ui.components.ChatPeekPreviewDialog
 import com.example.ui.components.DeliveryTicks
 import com.example.ui.components.EmojiStatusSheet
 import com.example.ui.components.FoldersManagerSheet
@@ -86,6 +87,7 @@ import com.example.ui.components.VipChip
 import com.example.ui.components.resolveAvatarRingStyle
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.ChatFilterTab
+import com.example.ui.viewmodel.HomeTabItem
 import com.example.ui.viewmodel.MainViewModel
 import com.example.util.AdTargetParser
 import com.example.util.Formatters
@@ -108,8 +110,14 @@ fun HomeScreen(
   onOpenStarred: () -> Unit = {},
   onPreviewChat: (Long) -> Unit = onOpenChat,
 ) {
-  val state by viewModel.uiState.collectAsStateWithLifecycle()
+  val chats by viewModel.chatsFlow.collectAsStateWithLifecycle()
+  val folders by viewModel.foldersFlow.collectAsStateWithLifecycle()
+  val activeAds by viewModel.activeAdsFlow.collectAsStateWithLifecycle()
+  val uiMeta by viewModel.homeUiMetaFlow.collectAsStateWithLifecycle()
+  val rowMeta by viewModel.homeRowLiveMetaFlow.collectAsStateWithLifecycle()
+  val globalSearchResults by viewModel.globalSearchFlow.collectAsStateWithLifecycle()
   val chatsSnapshot by viewModel.homeChatsSnapshot.collectAsStateWithLifecycle()
+  val drawerHeaderState by viewModel.drawerHeaderState.collectAsStateWithLifecycle()
   val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
   val extColors = LocalCardinalColors.current
   val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -124,6 +132,7 @@ fun HomeScreen(
   var showEmojiStatusSheet by remember { mutableStateOf(false) }
   var showFoldersSheet by remember { mutableStateOf(false) }
   var chatOptionsTarget by remember { mutableStateOf<ChatDto?>(null) }
+  var peekTargetChat by remember { mutableStateOf<ChatDto?>(null) }
   var clearHistoryTarget by remember { mutableStateOf<ChatDto?>(null) }
   var selectedChatIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
   var showBatchDeleteConfirm by remember { mutableStateOf(false) }
@@ -133,8 +142,8 @@ fun HomeScreen(
   val searchFocusRequester = remember { FocusRequester() }
 
   val isSelectionMode = selectedChatIds.isNotEmpty()
-  val selectedChats = remember(state.chats, selectedChatIds) {
-    state.chats.filter { it.id in selectedChatIds }
+  val selectedChats = remember(chats, selectedChatIds) {
+    chats.filter { it.id in selectedChatIds }
   }
   val toggleChatSelection: (ChatDto) -> Unit = { chat ->
     selectedChatIds =
@@ -150,7 +159,7 @@ fun HomeScreen(
 
   BackHandler(enabled = isSelectionMode) { selectedChatIds = emptySet() }
   BackHandler(enabled = !isSelectionMode && isSearchOpen) { closeSearch() }
-  BackHandler(enabled = !isSelectionMode && !isSearchOpen && state.showArchived) { viewModel.setShowArchived(false) }
+  BackHandler(enabled = !isSelectionMode && !isSearchOpen && uiMeta.showArchived) { viewModel.setShowArchived(false) }
 
   LaunchedEffect(isSearchOpen) {
     if (isSearchOpen) {
@@ -159,24 +168,49 @@ fun HomeScreen(
   }
 
   val hiddenDefaultTabs by viewModel.hiddenDefaultTabs.collectAsStateWithLifecycle()
-  val tabs by viewModel.visibleDefaultTabs.collectAsStateWithLifecycle()
+  val orderedTabs by viewModel.orderedHomeTabs.collectAsStateWithLifecycle()
+  val safeTabItems = remember(orderedTabs) {
+    orderedTabs.ifEmpty { listOf(HomeTabItem.Default(ChatFilterTab.ALL)) }
+  }
+  val initialPageIdx =
+    remember(safeTabItems, uiMeta.selectedTab, uiMeta.selectedFolderId) {
+      val fid = uiMeta.selectedFolderId
+      val idx =
+        if (fid != null) safeTabItems.indexOfFirst { it is HomeTabItem.Folder && it.folder.id == fid }
+        else safeTabItems.indexOfFirst { it is HomeTabItem.Default && it.tab == uiMeta.selectedTab }
+      idx.coerceAtLeast(0)
+    }
   val pagerState =
     rememberPagerState(
-      initialPage = tabs.indexOf(state.selectedTab).coerceAtLeast(0),
-      pageCount = { tabs.size },
+      initialPage = initialPageIdx,
+      pageCount = { safeTabItems.size },
     )
 
-  LaunchedEffect(tabs) {
-    if (tabs.isNotEmpty() && pagerState.currentPage >= tabs.size) {
-      pagerState.scrollToPage(0)
-      viewModel.selectTab(tabs.first())
+  LaunchedEffect(safeTabItems.size) {
+    if (pagerState.currentPage >= safeTabItems.size) {
+      val clamped = (safeTabItems.size - 1).coerceAtLeast(0)
+      pagerState.scrollToPage(clamped)
+      when (val item = safeTabItems.getOrNull(clamped)) {
+        is HomeTabItem.Default -> viewModel.selectTab(item.tab)
+        is HomeTabItem.Folder -> viewModel.selectFolder(item.folder.id)
+        null -> viewModel.selectTab(ChatFilterTab.ALL)
+      }
     }
   }
 
-  LaunchedEffect(pagerState.settledPage, tabs) {
-    val tab = tabs.getOrNull(pagerState.settledPage) ?: ChatFilterTab.ALL
-    if (state.selectedTab != tab) {
-      viewModel.selectTab(tab)
+  LaunchedEffect(pagerState.settledPage, safeTabItems) {
+    when (val item = safeTabItems.getOrNull(pagerState.settledPage)) {
+      is HomeTabItem.Default -> {
+        if (uiMeta.selectedFolderId != null || uiMeta.selectedTab != item.tab) {
+          viewModel.selectTab(item.tab)
+        }
+      }
+      is HomeTabItem.Folder -> {
+        if (uiMeta.selectedFolderId != item.folder.id) {
+          viewModel.selectFolder(item.folder.id)
+        }
+      }
+      null -> Unit
     }
   }
 
@@ -199,20 +233,17 @@ fun HomeScreen(
 
   val archivedChats = chatsSnapshot.archivedChats
   val archivedUnreadCount = chatsSnapshot.archivedUnreadCount
-  val activeFolder =
-    remember(state.folders, state.selectedFolderId) {
-      state.selectedFolderId?.let { fid -> state.folders.firstOrNull { it.id == fid } }
-    }
-  val folderChats = chatsSnapshot.folderChats
   val chatsByTab = chatsSnapshot.chatsByTab
   val unreadByTab = chatsSnapshot.unreadByTab
+  val chatsByFolderId = chatsSnapshot.chatsByFolderId
+  val unreadByFolderId = chatsSnapshot.unreadByFolderId
 
   val localSearchMatches =
-    remember(state.chats, searchQuery) {
+    remember(chats, searchQuery) {
       val q = searchQuery.trim().lowercase()
       if (q.isEmpty()) emptyList()
       else {
-        state.chats
+        chats
           .distinctBy { it.id }
           .filter { chat ->
             Formatters.chatDisplayTitle(chat).lowercase().contains(q) ||
@@ -231,9 +262,8 @@ fun HomeScreen(
         drawerContainerColor = extColors.drawerBackground,
         drawerShape = RoundedCornerShape(0.dp),
       ) {
-        val drawerHeader by viewModel.drawerHeaderState.collectAsStateWithLifecycle()
-        val me = drawerHeader.currentUser
-        val meLiveBadge = drawerHeader.meBadges
+        val me = drawerHeaderState.currentUser
+        val meLiveBadge = drawerHeaderState.meBadges
         val meYellowExpiry = meLiveBadge?.yellowBadgeExpiresAt ?: me?.yellowBadgeExpiresAt
         val meIsVerifiedBlue = (me?.isVerifiedBlue == true) || (meLiveBadge?.isVerifiedBlue == true)
         val meIsPremiumYellowRaw =
@@ -253,9 +283,15 @@ fun HomeScreen(
         Box(
           modifier =
             Modifier.fillMaxWidth()
-              .background(extColors.drawerHeaderBackground)
+              .background(
+                Brush.linearGradient(
+                  colors =
+                    if (extColors.isDark) listOf(Color(0xFF1A2233), Color(0xFF121822))
+                    else listOf(extColors.accent, Color(0xFF1882B8))
+                )
+              )
               .statusBarsPadding()
-              .heightIn(min = 156.dp)
+              .heightIn(min = 160.dp)
               .padding(horizontal = 18.dp, vertical = 16.dp)
         ) {
           Column(
@@ -450,7 +486,7 @@ fun HomeScreen(
             modifier = Modifier.size(22.dp).clip(RoundedCornerShape(6.dp)),
           )
           Text(
-            text = "کاردینال — نسخه 3.5.0",
+            text = "کاردینال — نسخه 3.5.3",
             style = MaterialTheme.typography.labelSmall,
             color = extColors.textDim,
           )
@@ -633,7 +669,7 @@ fun HomeScreen(
                     }
                   }
                 }
-              } else if (state.showArchived) {
+              } else if (uiMeta.showArchived) {
                 Row(
                   modifier =
                     Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp),
@@ -661,7 +697,7 @@ fun HomeScreen(
               } else {
                 Row(
                   modifier =
-                    Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp),
+                    Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 4.dp),
                   verticalAlignment = Alignment.CenterVertically,
                 ) {
                   IconButton(
@@ -676,20 +712,32 @@ fun HomeScreen(
                   }
                   Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(9.dp),
+                    modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
                   ) {
                     Image(
                       painter = painterResource(id = R.drawable.cardinal_icon_fg_1797603676319),
                       contentDescription = "نشان کاردینال",
-                      modifier = Modifier.size(28.dp).clip(RoundedCornerShape(8.dp)),
+                      modifier = Modifier.size(29.dp).clip(RoundedCornerShape(9.dp)),
                     )
                     Text(
                       text = "کاردینال",
                       style = MaterialTheme.typography.titleLarge,
+                      fontWeight = FontWeight.Bold,
                       color = extColors.textPrimary,
                       maxLines = 1,
                       overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                  IconButton(
+                    onClick = { showFoldersSheet = true },
+                    modifier = Modifier.testTag("home_manage_tabs_button"),
+                  ) {
+                    Icon(
+                      Icons.Outlined.ViewAgenda,
+                      contentDescription = "مدیریت تب‌ها و پوشه‌ها",
+                      tint = extColors.textSecondary,
+                      modifier = Modifier.size(21.dp),
                     )
                   }
                   IconButton(
@@ -707,44 +755,48 @@ fun HomeScreen(
             }
             }
 
-            if (!isSelectionMode && !isSearchOpen && !state.showArchived) {
-              // Compact tab bar: 5 default tabs + custom user folders + "+ پوشه" button
+            // Auto-hide entire top tab bar when only «همه» is active (< 2 tabs)
+            AnimatedVisibility(
+              visible = !isSelectionMode && !isSearchOpen && !uiMeta.showArchived && safeTabItems.size >= 2,
+            ) {
               Row(
                 modifier =
                   Modifier.fillMaxWidth()
-                    .height(44.dp)
+                    .height(46.dp)
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.Bottom,
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
               ) {
-                tabs.forEachIndexed { index, tab ->
-                  val selected = activeFolder == null && pagerState.currentPage == index
-                  val badgeCount = unreadByTab[tab] ?: 0
-                  Column(
-                    modifier =
-                      Modifier.fillMaxHeight()
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
-                        .clickable {
-                          viewModel.selectFolder(null)
-                          scope.launch {
-                            pagerState.scrollToPage(index)
-                          }
-                        }
-                        .padding(horizontal = 9.dp)
-                        .testTag("filter_tab_${tab.name}"),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.SpaceBetween,
+                safeTabItems.forEachIndexed { index, item ->
+                  val selected = pagerState.currentPage == index
+                  val badgeCount =
+                    when (item) {
+                      is HomeTabItem.Default -> unreadByTab[item.tab] ?: 0
+                      is HomeTabItem.Folder -> unreadByFolderId[item.folder.id] ?: 0
+                    }
+                  val itemTag =
+                    when (item) {
+                      is HomeTabItem.Default -> "filter_tab_${item.tab.name}"
+                      is HomeTabItem.Folder -> "folder_tab_${item.folder.id}"
+                    }
+                  Surface(
+                    onClick = {
+                      scope.launch { pagerState.scrollToPage(index) }
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (selected) extColors.accentSoft else Color.Transparent,
+                    modifier = Modifier.heightIn(min = 38.dp).minimumInteractiveComponentSize().testTag(itemTag),
                   ) {
-                    Spacer(modifier = Modifier.height(3.dp))
                     Row(
+                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                       verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(4.dp),
+                      horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                       Text(
-                        text = tab.label,
+                        text = item.label,
                         fontSize = 12.5.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         color = if (selected) extColors.accentText else extColors.textSecondary,
                         maxLines = 1,
                       )
@@ -766,71 +818,7 @@ fun HomeScreen(
                         }
                       }
                     }
-                    Box(
-                      modifier =
-                        Modifier.width(if (selected) 28.dp else 0.dp)
-                          .height(3.dp)
-                          .clip(RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp))
-                          .background(if (selected) extColors.accent else Color.Transparent)
-                    )
                   }
-                }
-
-                state.folders.forEach { folder ->
-                  val selected = activeFolder?.id == folder.id
-                  Column(
-                    modifier =
-                      Modifier.fillMaxHeight()
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
-                        .clickable { viewModel.selectFolder(folder.id) }
-                        .padding(horizontal = 9.dp)
-                        .testTag("folder_tab_${folder.id}"),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.SpaceBetween,
-                  ) {
-                    Spacer(modifier = Modifier.height(3.dp))
-                    Text(
-                      text = "${folder.icon} ${folder.title}",
-                      fontSize = 12.5.sp,
-                      fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                      color = if (selected) extColors.accentText else extColors.textSecondary,
-                      maxLines = 1,
-                    )
-                    Box(
-                      modifier =
-                        Modifier.width(if (selected) 28.dp else 0.dp)
-                          .height(3.dp)
-                          .clip(RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp))
-                          .background(if (selected) extColors.accent else Color.Transparent)
-                    )
-                  }
-                }
-
-                Row(
-                  modifier =
-                    Modifier.fillMaxHeight()
-                      .minimumInteractiveComponentSize()
-                      .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
-                      .clickable { showFoldersSheet = true }
-                      .padding(horizontal = 9.dp)
-                      .testTag("home_add_folder_button"),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                  Icon(
-                    Icons.Outlined.CreateNewFolder,
-                    contentDescription = "مدیریت پوشه‌ها",
-                    tint = extColors.accentText,
-                    modifier = Modifier.size(16.dp),
-                  )
-                  Text(
-                    text = "+ پوشه",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = extColors.accentText,
-                    maxLines = 1,
-                  )
                 }
               }
             }
@@ -859,7 +847,7 @@ fun HomeScreen(
       },
     ) { innerPadding ->
       Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-        AnimatedVisibility(visible = !state.bannerMessage.isNullOrBlank()) {
+        AnimatedVisibility(visible = !uiMeta.bannerMessage.isNullOrBlank()) {
           Surface(
             color = extColors.accentSoft,
             shape = RoundedCornerShape(10.dp),
@@ -870,7 +858,7 @@ fun HomeScreen(
               verticalAlignment = Alignment.CenterVertically,
             ) {
               Text(
-                text = state.bannerMessage.orEmpty(),
+                text = uiMeta.bannerMessage.orEmpty(),
                 style = MaterialTheme.typography.bodySmall,
                 color = extColors.textPrimary,
                 modifier = Modifier.weight(1f),
@@ -891,9 +879,9 @@ fun HomeScreen(
           UnifiedGlobalSearchList(
             query = searchQuery,
             localChats = localSearchMatches,
-            globalResults = state.globalSearchResults,
-            chatBadges = state.chatBadges,
-            onlineUsers = state.onlineUsers,
+            globalResults = globalSearchResults,
+            chatBadges = rowMeta.chatBadges,
+            onlineUsers = rowMeta.onlineUsers,
             onOpenChat = { id ->
               closeSearch()
               onOpenChat(id)
@@ -912,7 +900,7 @@ fun HomeScreen(
               onOpenSearch()
             },
           )
-        } else if (state.showArchived) {
+        } else if (uiMeta.showArchived) {
           if (archivedChats.isEmpty()) {
             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
               Text(
@@ -927,16 +915,16 @@ fun HomeScreen(
               contentPadding = PaddingValues(bottom = 88.dp),
             ) {
               items(archivedChats, key = { "arch_${it.id}" }, contentType = { it.type }) { chat ->
-                val typing = state.typingByChat[chat.id] ?: chat.typingUsers.orEmpty()
+                val typing = rowMeta.typingByChat[chat.id] ?: chat.typingUsers.orEmpty()
                 val peerOnline =
-                  chat.peer?.id?.let { state.onlineUsers[it]?.isOnline }
+                  chat.peer?.id?.let { rowMeta.onlineUsers[it]?.isOnline }
                     ?: (chat.peer?.isOnline == true)
-                val unreadCount = state.unreadOverrides[chat.id] ?: chat.unreadCount
-                val peerMaxRead = state.readReceipts[chat.id] ?: chat.maxPeerReadId
-                val peerMaxDelivered = state.deliveryReceipts[chat.id] ?: chat.maxPeerDeliveredId
-                val liveChatBadge = state.chatBadges[chat.id]
+                val unreadCount = rowMeta.unreadOverrides[chat.id] ?: chat.unreadCount
+                val peerMaxRead = rowMeta.readReceipts[chat.id] ?: chat.maxPeerReadId
+                val peerMaxDelivered = rowMeta.deliveryReceipts[chat.id] ?: chat.maxPeerDeliveredId
+                val liveChatBadge = rowMeta.chatBadges[chat.id]
                 val unreadMentionsCount =
-                  state.unreadMentionsByChat[chat.id]?.count ?: chat.unreadMentionsCount
+                  rowMeta.unreadMentionsByChat[chat.id]?.count ?: chat.unreadMentionsCount
                 Column {
                   ChatListRow(
                     chat = chat,
@@ -944,9 +932,9 @@ fun HomeScreen(
                     isPeerOnline = peerOnline,
                     unreadCount = unreadCount,
                     unreadMentionsCount = if (chat.type == "group") unreadMentionsCount else 0,
-                    isManualUnread = chat.isMarkedUnread || chat.id in state.manualUnreadChats,
-                    draftText = state.drafts[chat.id],
-                    autoDeleteSeconds = state.chatAutoDelete[chat.id] ?: chat.autoDeleteSeconds,
+                    isManualUnread = chat.isMarkedUnread || chat.id in rowMeta.manualUnreadChats,
+                    draftText = rowMeta.drafts[chat.id],
+                    autoDeleteSeconds = rowMeta.chatAutoDelete[chat.id] ?: chat.autoDeleteSeconds,
                     peerMaxReadId = peerMaxRead,
                     peerMaxDeliveredId = peerMaxDelivered,
                     liveBadge = liveChatBadge,
@@ -956,109 +944,9 @@ fun HomeScreen(
                       else onOpenChat(chat.id)
                     },
                     onLongClick = { toggleChatSelection(chat) },
-                  )
-                  CardinalRowDivider(startIndent = 81.dp)
-                }
-              }
-            }
-          }
-        } else if (activeFolder != null) {
-          val activeAd = state.activeAds.firstOrNull()
-          val handleAdClick: (AdDto) -> Unit = { ad ->
-            viewModel.trackAdClick(ad.id)
-            when (val target = AdTargetParser.parseAd(ad)) {
-              is ParsedTarget.Mention -> {
-                viewModel.resolveUsername(target.handle, target.postId) { chatId, pId, isPreview ->
-                  if (pId != null && pId > 0L) {
-                    if (isPreview) onPreviewChat(chatId) else onOpenChat(chatId)
-                  } else if (isPreview) {
-                    onPreviewChat(chatId)
-                  } else {
-                    onOpenChat(chatId)
-                  }
-                }
-              }
-              is ParsedTarget.Invite -> viewModel.openInvitePreview(target.code)
-              is ParsedTarget.External -> {
-                runCatching {
-                  context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target.url)))
-                }
-              }
-              null -> Unit
-            }
-          }
-          if (folderChats.isEmpty()) {
-            Column(modifier = Modifier.weight(1f).fillMaxWidth()) {
-              if (activeAd != null) {
-                LaunchedEffect("fld_${activeFolder.id}_ad_${activeAd.id}") {
-                  viewModel.trackAdView(activeAd.id)
-                }
-                SponsoredAdBanner(
-                  ad = activeAd,
-                  onClick = { handleAdClick(activeAd) },
-                )
-              }
-              Box(
-                modifier = Modifier.weight(1f).fillMaxWidth().padding(32.dp),
-                contentAlignment = Alignment.Center,
-              ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                  Text(text = activeFolder.icon, fontSize = 40.sp)
-                  Text(
-                    text = "پوشه «${activeFolder.title}» خالی است",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = extColors.textPrimary,
-                  )
-                  OutlinedButton(onClick = { showFoldersSheet = true }) {
-                    Text("ویرایش گفت‌وگوهای پوشه")
-                  }
-                }
-              }
-            }
-          } else {
-            LazyColumn(
-              modifier = Modifier.weight(1f).fillMaxWidth().testTag("home_folder_list"),
-              contentPadding = PaddingValues(bottom = 88.dp),
-            ) {
-              if (activeAd != null) {
-                item(key = "sponsored_ad_folder_${activeFolder.id}_${activeAd.id}", contentType = "ad_banner") {
-                  LaunchedEffect(activeAd.id) { viewModel.trackAdView(activeAd.id) }
-                  SponsoredAdBanner(
-                    ad = activeAd,
-                    onClick = { handleAdClick(activeAd) },
-                  )
-                }
-              }
-              items(folderChats, key = { "fld_${activeFolder.id}_${it.id}" }, contentType = { it.type }) { chat ->
-                val typing = state.typingByChat[chat.id] ?: chat.typingUsers.orEmpty()
-                val peerOnline =
-                  chat.peer?.id?.let { state.onlineUsers[it]?.isOnline }
-                    ?: (chat.peer?.isOnline == true)
-                val unreadCount = state.unreadOverrides[chat.id] ?: chat.unreadCount
-                val peerMaxRead = state.readReceipts[chat.id] ?: chat.maxPeerReadId
-                val peerMaxDelivered = state.deliveryReceipts[chat.id] ?: chat.maxPeerDeliveredId
-                val liveChatBadge = state.chatBadges[chat.id]
-                val unreadMentionsCount =
-                  state.unreadMentionsByChat[chat.id]?.count ?: chat.unreadMentionsCount
-                Column {
-                  ChatListRow(
-                    chat = chat,
-                    typingNames = typing.map { it.fullName },
-                    isPeerOnline = peerOnline,
-                    unreadCount = unreadCount,
-                    unreadMentionsCount = if (chat.type == "group") unreadMentionsCount else 0,
-                    isManualUnread = chat.isMarkedUnread || chat.id in state.manualUnreadChats,
-                    draftText = state.drafts[chat.id],
-                    autoDeleteSeconds = state.chatAutoDelete[chat.id] ?: chat.autoDeleteSeconds,
-                    peerMaxReadId = peerMaxRead,
-                    peerMaxDeliveredId = peerMaxDelivered,
-                    liveBadge = liveChatBadge,
-                    isSelected = chat.id in selectedChatIds,
-                    onClick = {
-                      if (isSelectionMode) toggleChatSelection(chat)
-                      else onOpenChat(chat.id)
+                    onAvatarLongClick = {
+                      if (!isSelectionMode) peekTargetChat = chat
                     },
-                    onLongClick = { toggleChatSelection(chat) },
                   )
                   CardinalRowDivider(startIndent = 81.dp)
                 }
@@ -1066,8 +954,8 @@ fun HomeScreen(
             }
           }
         } else {
-          // Swipeable HorizontalPager for Tabs (lazy viewport for smooth 60/120fps scrolling)
-          val activeAd = state.activeAds.firstOrNull()
+          // Unified swipeable HorizontalPager for both default tabs AND custom folders
+          val activeAd = activeAds.firstOrNull()
           val handleAdClick: (AdDto) -> Unit = { ad ->
             viewModel.trackAdClick(ad.id)
             when (val target = AdTargetParser.parseAd(ad)) {
@@ -1094,18 +982,23 @@ fun HomeScreen(
           HorizontalPager(
             state = pagerState,
             beyondViewportPageCount = 0,
+            key = { idx -> safeTabItems.getOrNull(idx)?.stableId ?: "page_$idx" },
             modifier = Modifier.weight(1f).fillMaxWidth().testTag("home_tabs_pager"),
           ) { pageIndex ->
-            val pageTab = tabs.getOrNull(pageIndex) ?: ChatFilterTab.ALL
-            val pageChats = chatsByTab[pageTab].orEmpty()
+            val pageItem = safeTabItems.getOrNull(pageIndex) ?: HomeTabItem.Default(ChatFilterTab.ALL)
+            val pageTab = (pageItem as? HomeTabItem.Default)?.tab
+            val pageFolder = (pageItem as? HomeTabItem.Folder)?.folder
+            val pageChats =
+              if (pageFolder != null) chatsByFolderId[pageFolder.id].orEmpty()
+              else chatsByTab[pageTab ?: ChatFilterTab.ALL].orEmpty()
 
             Box(modifier = Modifier.fillMaxSize()) {
-              if (state.isRefreshingChats && state.chats.isEmpty()) {
+              if (uiMeta.isRefreshingChats && chats.isEmpty()) {
                 ShimmerChatListPlaceholder()
               } else if (pageChats.isEmpty() && !(pageTab == ChatFilterTab.ALL && archivedChats.isNotEmpty())) {
                 Column(modifier = Modifier.fillMaxSize()) {
                   if (activeAd != null) {
-                    LaunchedEffect("tab_${pageTab.name}_ad_${activeAd.id}") {
+                    LaunchedEffect("${pageItem.stableId}_ad_${activeAd.id}") {
                       viewModel.trackAdView(activeAd.id)
                     }
                     SponsoredAdBanner(
@@ -1121,65 +1014,84 @@ fun HomeScreen(
                         .padding(32.dp),
                     contentAlignment = Alignment.Center,
                   ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                      Box(
-                        modifier =
-                          Modifier.size(78.dp)
-                            .clip(CircleShape)
-                            .background(extColors.accentSoft),
-                        contentAlignment = Alignment.Center,
-                      ) {
-                        Icon(
-                          imageVector =
-                            when (pageTab) {
-                              ChatFilterTab.UNREAD -> Icons.Outlined.MarkChatRead
-                              ChatFilterTab.GROUP -> Icons.Outlined.Groups
-                              ChatFilterTab.CHANNEL -> Icons.Outlined.Campaign
-                              else -> Icons.Outlined.Forum
-                            },
-                          contentDescription = null,
-                          tint = extColors.accentText,
-                          modifier = Modifier.size(36.dp),
+                    if (pageFolder != null) {
+                      Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(text = pageFolder.icon, fontSize = 42.sp)
+                        Text(
+                          text = "پوشه «${pageFolder.title}» خالی است",
+                          style = MaterialTheme.typography.titleMedium,
+                          color = extColors.textPrimary,
                         )
+                        OutlinedButton(onClick = { showFoldersSheet = true }) {
+                          Text("ویرایش گفت‌وگوهای پوشه")
+                        }
                       }
-                      Spacer(modifier = Modifier.height(14.dp))
-                      Text(
-                        text =
-                          when (pageTab) {
-                            ChatFilterTab.UNREAD -> "همه پیام‌ها خوانده شده‌اند"
-                            ChatFilterTab.GROUP -> "هنوز عضو گروهی نیستید"
-                            ChatFilterTab.CHANNEL -> "هنوز عضو کانالی نیستید"
-                            else -> "هنوز گفت‌وگویی در این بخش نیست"
-                          },
-                        style = MaterialTheme.typography.titleMedium,
-                        color = extColors.textPrimary,
-                      )
-                      Spacer(modifier = Modifier.height(6.dp))
-                      Text(
-                        text = "با دکمه قلم پایین صفحه گفت‌وگو بسازید یا کانال‌های عمومی را کشف کنید.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = extColors.textSecondary,
-                      )
-                      Spacer(modifier = Modifier.height(16.dp))
-                      Button(
-                        onClick = onOpenSearch,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = extColors.accent),
-                      ) {
-                        Icon(Icons.Outlined.Explore, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("کاوش گروه‌ها و کانال‌ها")
+                    } else {
+                      Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Box(
+                          modifier =
+                            Modifier.size(78.dp)
+                              .clip(CircleShape)
+                              .background(extColors.accentSoft),
+                          contentAlignment = Alignment.Center,
+                        ) {
+                          Icon(
+                            imageVector =
+                              when (pageTab) {
+                                ChatFilterTab.UNREAD -> Icons.Outlined.MarkChatRead
+                                ChatFilterTab.GROUP -> Icons.Outlined.Groups
+                                ChatFilterTab.CHANNEL -> Icons.Outlined.Campaign
+                                else -> Icons.Outlined.Forum
+                              },
+                            contentDescription = null,
+                            tint = extColors.accentText,
+                            modifier = Modifier.size(36.dp),
+                          )
+                        }
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text(
+                          text =
+                            when (pageTab) {
+                              ChatFilterTab.UNREAD -> "همه پیام‌ها خوانده شده‌اند"
+                              ChatFilterTab.GROUP -> "هنوز عضو گروهی نیستید"
+                              ChatFilterTab.CHANNEL -> "هنوز عضو کانالی نیستید"
+                              else -> "هنوز گفت‌وگویی در این بخش نیست"
+                            },
+                          style = MaterialTheme.typography.titleMedium,
+                          color = extColors.textPrimary,
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                          text = "با دکمه قلم پایین صفحه گفت‌وگو بسازید یا کانال‌های عمومی را کشف کنید.",
+                          style = MaterialTheme.typography.bodySmall,
+                          color = extColors.textSecondary,
+                        )
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Button(
+                          onClick = onOpenSearch,
+                          shape = RoundedCornerShape(12.dp),
+                          colors = ButtonDefaults.buttonColors(containerColor = extColors.accent),
+                        ) {
+                          Icon(Icons.Outlined.Explore, contentDescription = null, modifier = Modifier.size(18.dp))
+                          Spacer(modifier = Modifier.width(6.dp))
+                          Text("کاوش گروه‌ها و کانال‌ها")
+                        }
                       }
                     }
                   }
                 }
               } else {
                 LazyColumn(
-                  modifier = Modifier.fillMaxSize().testTag("home_chat_list_${pageTab.name}"),
+                  modifier =
+                    Modifier.fillMaxSize()
+                      .testTag(
+                        if (pageFolder != null) "home_folder_list_${pageFolder.id}"
+                        else "home_chat_list_${(pageTab ?: ChatFilterTab.ALL).name}"
+                      ),
                   contentPadding = PaddingValues(bottom = 88.dp),
                 ) {
                   if (activeAd != null) {
-                    item(key = "sponsored_ad_${pageTab.name}_${activeAd.id}", contentType = "ad_banner") {
+                    item(key = "sponsored_ad_${pageItem.stableId}_${activeAd.id}", contentType = "ad_banner") {
                       LaunchedEffect(activeAd.id) { viewModel.trackAdView(activeAd.id) }
                       SponsoredAdBanner(
                         ad = activeAd,
@@ -1202,20 +1114,20 @@ fun HomeScreen(
 
                   items(
                     items = pageChats,
-                    key = { "${pageTab.name}_${it.id}" },
+                    key = { "${pageItem.stableId}_${it.id}" },
                     contentType = { it.type },
                   ) { chat ->
-                    val typing = state.typingByChat[chat.id] ?: chat.typingUsers.orEmpty()
+                    val typing = rowMeta.typingByChat[chat.id] ?: chat.typingUsers.orEmpty()
                     val peerOnline =
-                      chat.peer?.id?.let { state.onlineUsers[it]?.isOnline }
+                      chat.peer?.id?.let { rowMeta.onlineUsers[it]?.isOnline }
                         ?: (chat.peer?.isOnline == true)
-                    val unreadCount = state.unreadOverrides[chat.id] ?: chat.unreadCount
-                    val peerMaxRead = state.readReceipts[chat.id] ?: chat.maxPeerReadId
+                    val unreadCount = rowMeta.unreadOverrides[chat.id] ?: chat.unreadCount
+                    val peerMaxRead = rowMeta.readReceipts[chat.id] ?: chat.maxPeerReadId
                     val peerMaxDelivered =
-                      state.deliveryReceipts[chat.id] ?: chat.maxPeerDeliveredId
-                    val liveChatBadge = state.chatBadges[chat.id]
+                      rowMeta.deliveryReceipts[chat.id] ?: chat.maxPeerDeliveredId
+                    val liveChatBadge = rowMeta.chatBadges[chat.id]
                     val unreadMentionsCount =
-                      state.unreadMentionsByChat[chat.id]?.count ?: chat.unreadMentionsCount
+                      rowMeta.unreadMentionsByChat[chat.id]?.count ?: chat.unreadMentionsCount
 
                     Column {
                       ChatListRow(
@@ -1224,9 +1136,9 @@ fun HomeScreen(
                         isPeerOnline = peerOnline,
                         unreadCount = unreadCount,
                         unreadMentionsCount = if (chat.type == "group") unreadMentionsCount else 0,
-                        isManualUnread = chat.isMarkedUnread || chat.id in state.manualUnreadChats,
-                        draftText = state.drafts[chat.id],
-                        autoDeleteSeconds = state.chatAutoDelete[chat.id] ?: chat.autoDeleteSeconds,
+                        isManualUnread = chat.isMarkedUnread || chat.id in rowMeta.manualUnreadChats,
+                        draftText = rowMeta.drafts[chat.id],
+                        autoDeleteSeconds = rowMeta.chatAutoDelete[chat.id] ?: chat.autoDeleteSeconds,
                         peerMaxReadId = peerMaxRead,
                         peerMaxDeliveredId = peerMaxDelivered,
                         liveBadge = liveChatBadge,
@@ -1236,6 +1148,9 @@ fun HomeScreen(
                           else onOpenChat(chat.id)
                         },
                         onLongClick = { toggleChatSelection(chat) },
+                        onAvatarLongClick = {
+                          if (!isSelectionMode) peekTargetChat = chat
+                        },
                       )
                       CardinalRowDivider(startIndent = 81.dp)
                     }
@@ -1249,9 +1164,37 @@ fun HomeScreen(
     }
   }
 
+  val peekChat = peekTargetChat
+  if (peekChat != null) {
+    val peerOnline =
+      peekChat.peer?.id?.let { rowMeta.onlineUsers[it]?.isOnline }
+        ?: (peekChat.peer?.isOnline == true)
+    val unreadHint = rowMeta.unreadOverrides[peekChat.id] ?: peekChat.unreadCount
+    ChatPeekPreviewDialog(
+      chat = peekChat,
+      isPeerOnline = peerOnline,
+      unreadCountHint = unreadHint,
+      loadCachedMessages = { id -> viewModel.getLatestCachedMessages(id, limit = 25) },
+      fetchPeekMessages = { id -> viewModel.peekChatMessages(id, limit = 25) },
+      onOpenChat = {
+        peekTargetChat = null
+        onOpenChat(peekChat.id)
+      },
+      onMarkRead = {
+        peekTargetChat = null
+        viewModel.markChatsReadBatch(listOf(peekChat))
+      },
+      onToggleMute = {
+        peekTargetChat = null
+        viewModel.toggleMuteChatsBatch(listOf(peekChat), !peekChat.isMuted)
+      },
+      onDismiss = { peekTargetChat = null },
+    )
+  }
+
   val optChat = chatOptionsTarget
   if (optChat != null) {
-    val isMarkedUnread = optChat.isMarkedUnread || optChat.id in state.manualUnreadChats
+    val isMarkedUnread = optChat.isMarkedUnread || optChat.id in rowMeta.manualUnreadChats
     val isProtectedChat = optChat.isSavedChat() || optChat.isSupportBotChat() || optChat.isMandatory
     ModalBottomSheet(onDismissRequest = { chatOptionsTarget = null }) {
       Column(modifier = Modifier.navigationBarsPadding().padding(bottom = 20.dp)) {
@@ -1641,8 +1584,8 @@ fun HomeScreen(
   }
 
   if (showEmojiStatusSheet) {
-    val me = state.currentUser
-    val meLiveBadge = state.meBadges
+    val me = drawerHeaderState.currentUser
+    val meLiveBadge = drawerHeaderState.meBadges
     val hasVip =
       (me?.isVerifiedBlue == true) ||
         (meLiveBadge?.isVerifiedBlue == true) ||
@@ -1667,10 +1610,12 @@ fun HomeScreen(
 
   if (showFoldersSheet) {
     FoldersManagerSheet(
-      folders = state.folders,
-      chats = state.chats.distinctBy { it.id },
+      folders = folders,
+      chats = chats.distinctBy { it.id },
       hiddenDefaultTabs = hiddenDefaultTabs,
+      orderedTabs = safeTabItems,
       onToggleDefaultTab = { tab, visible -> viewModel.setDefaultTabVisible(tab, visible) },
+      onMoveTab = { stableId, dir -> viewModel.moveHomeTab(stableId, dir) },
       onSaveFolder = { req -> viewModel.saveFolder(req) },
       onDeleteFolder = { id -> viewModel.deleteFolder(id) },
       onDismiss = { showFoldersSheet = false },
@@ -1760,9 +1705,11 @@ private fun DrawerActionItem(
   Row(
     modifier =
       Modifier.fillMaxWidth()
+        .padding(horizontal = 10.dp, vertical = 2.dp)
         .height(48.dp)
+        .clip(RoundedCornerShape(14.dp))
         .clickable(onClick = onClick)
-        .padding(horizontal = 18.dp),
+        .padding(horizontal = 12.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
     Icon(
@@ -2075,10 +2022,11 @@ private fun SponsoredAdBanner(ad: AdDto, onClick: () -> Unit) {
     Row(
       modifier =
         Modifier.fillMaxWidth()
-          .heightIn(max = 64.dp)
+          .padding(horizontal = 10.dp, vertical = 6.dp)
+          .clip(RoundedCornerShape(14.dp))
+          .background(if (extColors.isDark) Color(0xFF161D2A) else Color(0xFFF3F7FC))
           .clickable(onClick = onClick)
-          .background(if (extColors.isDark) Color(0xFF191D26) else Color(0xFFF6F9FC))
-          .padding(horizontal = 14.dp, vertical = 10.dp),
+          .padding(horizontal = 12.dp, vertical = 9.dp),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -2251,6 +2199,7 @@ private fun ChatListRow(
   isSelected: Boolean = false,
   onClick: () -> Unit,
   onLongClick: () -> Unit,
+  onAvatarLongClick: () -> Unit = onLongClick,
 ) {
   val extColors = LocalCardinalColors.current
   val title = remember(chat) { Formatters.chatDisplayTitle(chat) }
@@ -2279,7 +2228,7 @@ private fun ChatListRow(
   val rowBgColor =
     when {
       isSelected -> extColors.accent.copy(alpha = if (extColors.isDark) 0.22f else 0.14f)
-      chat.isPinned && extColors.isDark -> Color.White.copy(alpha = 0.035f)
+      chat.isPinned && extColors.isDark -> Color.White.copy(alpha = 0.032f)
       chat.isPinned -> extColors.accent.copy(alpha = 0.038f)
       else -> Color.Transparent
     }
@@ -2287,7 +2236,7 @@ private fun ChatListRow(
   Row(
     modifier =
       Modifier.fillMaxWidth()
-        .height(72.dp)
+        .height(74.dp)
         .background(rowBgColor)
         .combinedClickable(onClick = onClick, onLongClick = onLongClick)
         .padding(horizontal = 14.dp)
@@ -2295,7 +2244,17 @@ private fun ChatListRow(
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.spacedBy(13.dp),
   ) {
-    Box(contentAlignment = Alignment.Center) {
+    Box(
+      contentAlignment = Alignment.Center,
+      modifier =
+        Modifier.size(54.dp)
+          .clip(CircleShape)
+          .combinedClickable(
+            onClick = onClick,
+            onLongClick = onAvatarLongClick,
+          )
+          .testTag("chat_avatar_${chat.id}"),
+    ) {
       CardinalAvatar(
         title = title,
         avatarUrl = chat.avatarUrl?.ifBlank { null } ?: chat.peer?.avatarUrl?.ifBlank { null },

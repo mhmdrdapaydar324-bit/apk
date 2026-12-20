@@ -38,6 +38,15 @@ interface MessageCacheDao {
   fun observeMessages(ownerUserId: Long, chatId: Long): Flow<List<CachedMessageEntity>>
 
   @Query(
+    "SELECT * FROM cached_messages WHERE ownerUserId = :ownerUserId AND chatId = :chatId ORDER BY messageId DESC LIMIT :limit"
+  )
+  suspend fun getLatestMessages(
+    ownerUserId: Long,
+    chatId: Long,
+    limit: Int,
+  ): List<CachedMessageEntity>
+
+  @Query(
     "SELECT COALESCE(MAX(messageId), 0) FROM cached_messages WHERE ownerUserId = :ownerUserId AND chatId = :chatId"
   )
   suspend fun getMaxMessageId(ownerUserId: Long, chatId: Long): Long

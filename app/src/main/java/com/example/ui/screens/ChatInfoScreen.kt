@@ -73,14 +73,14 @@ fun ChatInfoScreen(
     factory = ChatInfoViewModel.Factory(
       chatId,
       repo,
-      mainViewModel.uiState.value.chats.firstOrNull { it.id == chatId },
+      mainViewModel.chatsFlow.value.firstOrNull { it.id == chatId },
     ),
   ),
 ) {
   val scope = rememberCoroutineScope()
   val context = LocalContext.current
   val extColors = LocalCardinalColors.current
-  val mainState by mainViewModel.uiState.collectAsStateWithLifecycle()
+  val currentUser by mainViewModel.currentUserFlow.collectAsStateWithLifecycle()
   @Suppress("DEPRECATION")
   val clipboard = LocalClipboardManager.current
 
@@ -117,7 +117,7 @@ fun ChatInfoScreen(
   }
 
   val currentChat = chat
-  val currentUserId = mainState.currentUser?.id
+  val currentUserId = currentUser?.id
   val isOwner = currentChat?.myRole == "owner"
   val isAdmin = currentChat?.myRole == "admin"
   val canChangeInfo =

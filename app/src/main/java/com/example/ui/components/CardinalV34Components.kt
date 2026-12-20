@@ -23,6 +23,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -789,11 +791,14 @@ fun FoldersManagerSheet(
   folders: List<ChatFolderDto>,
   chats: List<ChatDto>,
   hiddenDefaultTabs: Set<String> = emptySet(),
+  orderedTabs: List<com.example.ui.viewmodel.HomeTabItem> = emptyList(),
+  onMoveTab: (String, Int) -> Unit = { _, _ -> },
   onToggleDefaultTab: (com.example.ui.viewmodel.ChatFilterTab, Boolean) -> Unit = { _, _ -> },
   onSaveFolder: (SaveFolderRequest) -> Unit,
   onDeleteFolder: (Long) -> Unit,
   onDismiss: () -> Unit,
 ) {
+  val haptic = LocalHapticFeedback.current
   var editingFolder by remember { mutableStateOf<ChatFolderDto?>(null) }
   var creatingNew by remember { mutableStateOf(false) }
 
@@ -951,6 +956,61 @@ fun FoldersManagerSheet(
                 if (!isAll) onToggleDefaultTab(tab, checked)
               },
             )
+          }
+        }
+      }
+
+      if (orderedTabs.size >= 2) {
+        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+        Text(
+          "ترتیب نمایش تب‌های فعال",
+          style = MaterialTheme.typography.labelLarge,
+          fontWeight = FontWeight.SemiBold,
+          color = MaterialTheme.colorScheme.primary,
+        )
+        Text(
+          "با دکمه‌های بالا و پایین ترتیب تب‌ها و پوشه‌ها را تغییر دهید.",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        orderedTabs.forEachIndexed { idx, tabItem ->
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+            modifier = Modifier.testTag("tab_order_item_${tabItem.stableId}"),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = "${Formatters.formatInt(idx + 1)}. ${tabItem.label}",
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+              )
+              IconButton(
+                enabled = idx > 0,
+                onClick = {
+                  haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                  onMoveTab(tabItem.stableId, -1)
+                },
+                modifier = Modifier.testTag("tab_move_up_${tabItem.stableId}"),
+              ) {
+                Icon(Icons.Default.KeyboardArrowUp, contentDescription = "بالا بردن")
+              }
+              IconButton(
+                enabled = idx < orderedTabs.lastIndex,
+                onClick = {
+                  haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                  onMoveTab(tabItem.stableId, 1)
+                },
+                modifier = Modifier.testTag("tab_move_down_${tabItem.stableId}"),
+              ) {
+                Icon(Icons.Default.KeyboardArrowDown, contentDescription = "پایین آوردن")
+              }
+            }
           }
         }
       }

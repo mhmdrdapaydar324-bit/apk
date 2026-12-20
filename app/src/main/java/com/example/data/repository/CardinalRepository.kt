@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.util.LruCache
 import androidx.room.withTransaction
 import com.example.data.local.*
 import com.example.data.model.*
@@ -10,11 +11,19 @@ import com.example.util.Formatters
 import java.io.IOException
 import java.util.Collections
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.withContext
 import retrofit2.Response
+
+sealed interface AuthSessionState {
+  data object Loading : AuthSessionState
+  data object Unauthenticated : AuthSessionState
+  data class Authenticated(val token: String) : AuthSessionState
+}
 
 class CardinalRepository(context: Context) {
   val appContext: Context = context.applicationContext
@@ -37,7 +46,21 @@ class CardinalRepository(context: Context) {
   private val viewedAdIdsThisSession: MutableSet<Long> =
     Collections.synchronizedSet(mutableSetOf())
 
+  private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val memoryMessagesCache = LruCache<Long, List<MessageDto>>(16)
+  private val parsedChatCache = LruCache<Long, Pair<String, ChatDto>>(200)
+  private val parsedMessageCache = LruCache<Long, Pair<String, MessageDto>>(1200)
+
   val tokenFlow: Flow<String?> = prefs.tokenFlow
+  val authSessionState: StateFlow<AuthSessionState> =
+    prefs.tokenFlow
+      .map { tok ->
+        tokenProvider.token = tok
+        if (tok.isNullOrBlank()) AuthSessionState.Unauthenticated
+        else AuthSessionState.Authenticated(tok)
+      }
+      .stateIn(repoScope, SharingStarted.Eagerly, AuthSessionState.Loading)
+
   val currentUserFlow: Flow<UserDto?> = prefs.currentUserFlow
   val themeModeFlow: Flow<ThemeMode> = prefs.themeModeFlow
   val wallpaperFlow: Flow<String> = prefs.wallpaperFlow
@@ -45,6 +68,42 @@ class CardinalRepository(context: Context) {
 
   suspend fun hydrateTokenFromStorage() {
     tokenProvider.token = prefs.getToken()
+  }
+
+  fun getMemoryCachedMessages(chatId: Long): List<MessageDto> =
+    if (chatId <= 0L) emptyList() else memoryMessagesCache.get(chatId).orEmpty()
+
+  private fun putMemoryCachedMessages(chatId: Long, messages: List<MessageDto>) {
+    if (chatId <= 0L) return
+    memoryMessagesCache.put(chatId, messages.take(80))
+  }
+
+  private fun decodeChatCached(chatId: Long, json: String): ChatDto? {
+    val hit = parsedChatCache.get(chatId)
+    if (hit != null && hit.first == json) return hit.second
+    val parsed = runCatching { chatAdapter.fromJson(json) }.getOrNull() ?: return null
+    parsedChatCache.put(chatId, json to parsed)
+    return parsed
+  }
+
+  private fun decodeMessageCached(messageId: Long, json: String): MessageDto? {
+    val hit = parsedMessageCache.get(messageId)
+    if (hit != null && hit.first == json) return hit.second
+    val parsed = runCatching { messageAdapter.fromJson(json) }.getOrNull() ?: return null
+    parsedMessageCache.put(messageId, json to parsed)
+    return parsed
+  }
+
+  suspend fun getLatestCachedMessages(chatId: Long, limit: Int = 25): List<MessageDto> {
+    val mem = getMemoryCachedMessages(chatId)
+    if (mem.isNotEmpty()) return mem.take(limit)
+    val uid = prefs.getUserId() ?: return emptyList()
+    return withContext(Dispatchers.IO) {
+      messageDao
+        .getLatestMessages(uid, chatId, limit)
+        .mapNotNull { decodeMessageCached(it.messageId, it.messageJson) }
+        .distinctBy { it.id }
+    }
   }
 
   fun observeCachedChats(ownerUserId: Long): Flow<List<ChatDto>> =
@@ -58,7 +117,7 @@ class CardinalRepository(context: Context) {
       }
       .map { entities ->
         entities
-          .mapNotNull { runCatching { chatAdapter.fromJson(it.chatJson) }.getOrNull() }
+          .mapNotNull { decodeChatCached(it.chatId, it.chatJson) }
           .filterNot { it.type == "private" && it.lastMessage == null }
           .distinctBy { it.id }
           .sortedWith(
@@ -80,8 +139,9 @@ class CardinalRepository(context: Context) {
       .distinctUntilChanged()
       .map { entities ->
         entities
-          .mapNotNull { runCatching { messageAdapter.fromJson(it.messageJson) }.getOrNull() }
+          .mapNotNull { decodeMessageCached(it.messageId, it.messageJson) }
           .distinctBy { it.id }
+          .also { putMemoryCachedMessages(chatId, it) }
       }
       .distinctUntilChanged()
       .flowOn(Dispatchers.Default)
@@ -228,6 +288,9 @@ class CardinalRepository(context: Context) {
       runCatching { db.clearAllTables() }
     }
     viewedAdIdsThisSession.clear()
+    memoryMessagesCache.evictAll()
+    parsedChatCache.evictAll()
+    parsedMessageCache.evictAll()
     tokenProvider.token = null
     prefs.clearSession()
   }
@@ -889,13 +952,29 @@ class CardinalRepository(context: Context) {
   }
 
   /**
+   * Silent Ghost Peek: fetches the latest window with `peek=1` so the server does NOT
+   * advance last_read_message_id, last_delivered_message_id, or message_views.
+   * Intentionally does NOT write to Room or mark read.
+   */
+  suspend fun peekChatMessages(
+    chatId: Long,
+    limit: Int = 25,
+  ): ApiResult<MessagesResponseDto> = safeCall {
+    api.getMessages(id = chatId, limit = limit, peek = 1)
+  }
+
+  /**
    * Fetches the latest channel window without `after_id`/`since_edited_at` so the server
    * registers this user's unique view in `message_views` and returns updated `views_count`
    * values (which do not bump `edited_at`).
+   *
+   * If the only difference vs. cached rows is `viewsCount`, notifies [onViewsOnlyDelta]
+   * silently without rewriting Room to eliminate re-open list flicker.
    */
   suspend fun refreshChannelLatestWindow(
     chatId: Long,
     limit: Int = 40,
+    onViewsOnlyDelta: ((Map<Long, Int>) -> Unit)? = null,
   ): ApiResult<MessagesResponseDto> {
     val uid = prefs.getUserId() ?: return ApiResult.Error(401, "UNAUTHORIZED", "نیاز به ورود")
     val res = safeCall { api.getMessages(id = chatId, limit = limit) }
@@ -903,7 +982,45 @@ class CardinalRepository(context: Context) {
       if (res.data.deletedMessageIds.isNotEmpty()) {
         messageDao.deleteMessagesInChatByIds(uid, chatId, res.data.deletedMessageIds)
       }
-      cacheMessages(uid, chatId, res.data.messages)
+      val incoming = res.data.messages
+      if (onViewsOnlyDelta != null && incoming.isNotEmpty()) {
+        val ids = incoming.map { it.id }.distinct()
+        val existingMap =
+          withContext(Dispatchers.IO) {
+            if (ids.size <= 500) {
+              messageDao.getMessagesByIds(uid, chatId, ids).associate { it.messageId to it.messageJson }
+            } else {
+              emptyMap()
+            }
+          }
+        val toPersist = mutableListOf<MessageDto>()
+        val viewsOnly = LinkedHashMap<Long, Int>()
+        for (msg in incoming) {
+          val existingJson = existingMap[msg.id]
+          if (existingJson == null) {
+            toPersist.add(msg)
+          } else {
+            val existingDto = decodeMessageCached(msg.id, existingJson)
+            if (existingDto == null) {
+              toPersist.add(msg)
+            } else if (existingDto != msg) {
+              if (existingDto.copy(viewsCount = msg.viewsCount) == msg) {
+                viewsOnly[msg.id] = msg.viewsCount
+              } else {
+                toPersist.add(msg)
+              }
+            }
+          }
+        }
+        if (viewsOnly.isNotEmpty()) {
+          onViewsOnlyDelta(viewsOnly)
+        }
+        if (toPersist.isNotEmpty()) {
+          cacheMessages(uid, chatId, toPersist)
+        }
+      } else {
+        cacheMessages(uid, chatId, incoming)
+      }
       if (res.data.activeChatReactions.isNotEmpty()) {
         patchCachedChatReactionsMap(uid, chatId, res.data.activeChatReactions)
       }

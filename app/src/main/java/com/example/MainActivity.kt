@@ -50,6 +50,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.data.model.PublicChatPreviewResponseDto
 import com.example.data.model.ResolveResponseDto
+import com.example.data.repository.AuthSessionState
 import com.example.data.repository.CardinalRepository
 import com.example.sync.CardinalSyncEngine
 import com.example.sync.CardinalSyncService
@@ -99,7 +100,8 @@ class MainActivity : ComponentActivity() {
       val themeMode by mainViewModel.themeMode.collectAsStateWithLifecycle()
       val downloadedHeavyAvatars by mainViewModel.downloadedHeavyAvatars.collectAsStateWithLifecycle()
       val backgroundSyncEnabled by mainViewModel.backgroundSyncEnabled.collectAsStateWithLifecycle()
-      val token by repository.tokenFlow.collectAsStateWithLifecycle(initialValue = null)
+      val authState by repository.authSessionState.collectAsStateWithLifecycle()
+      val isAuthenticated = authState is AuthSessionState.Authenticated
       val context = LocalContext.current
 
       val notifLauncher =
@@ -107,8 +109,8 @@ class MainActivity : ComponentActivity() {
 
       LaunchedEffect(Unit) { repository.hydrateTokenFromStorage() }
 
-      LaunchedEffect(token) {
-        if (!token.isNullOrBlank()) {
+      LaunchedEffect(isAuthenticated) {
+        if (isAuthenticated) {
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (!CardinalNotificationHelper.hasNotificationPermission(context)) {
               notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -125,7 +127,7 @@ class MainActivity : ComponentActivity() {
       }
 
       val lifecycleOwner = LocalLifecycleOwner.current
-      DisposableEffect(lifecycleOwner, token, backgroundSyncEnabled) {
+      DisposableEffect(lifecycleOwner, isAuthenticated, backgroundSyncEnabled) {
         val observer = LifecycleEventObserver { _, event ->
           when (event) {
             Lifecycle.Event.ON_RESUME -> {
@@ -137,7 +139,7 @@ class MainActivity : ComponentActivity() {
               if (event == Lifecycle.Event.ON_PAUSE) {
                 mainViewModel.setForeground(false)
               }
-              if (backgroundSyncEnabled && !token.isNullOrBlank()) {
+              if (backgroundSyncEnabled && isAuthenticated) {
                 runCatching {
                   ContextCompat.startForegroundService(
                     context,
@@ -158,16 +160,18 @@ class MainActivity : ComponentActivity() {
         LocalOnMarkHeavyAvatarDownloaded provides { url -> mainViewModel.markHeavyAvatarDownloaded(url) },
       ) {
         CardinalTheme(themeMode = themeMode) {
-          if (token.isNullOrBlank()) {
-            AuthScreen(viewModel = authViewModel)
-          } else {
-            CardinalMainNav(
-              repo = repository,
-              syncEngine = syncEngine,
-              mainViewModel = mainViewModel,
-              deepLink = pendingDeepLink.value,
-              onConsumeDeepLink = { pendingDeepLink.value = null },
-            )
+          when (authState) {
+            is AuthSessionState.Loading -> CardinalBootSplashSurface()
+            is AuthSessionState.Unauthenticated -> AuthScreen(viewModel = authViewModel)
+            is AuthSessionState.Authenticated -> {
+              CardinalMainNav(
+                repo = repository,
+                syncEngine = syncEngine,
+                mainViewModel = mainViewModel,
+                deepLink = pendingDeepLink.value,
+                onConsumeDeepLink = { pendingDeepLink.value = null },
+              )
+            }
           }
 
           // Global User Profile Preview Dialog
@@ -569,9 +573,10 @@ private fun CardinalMainNav(
     }
 
     composable("starred") {
-      val mainState by mainViewModel.uiState.collectAsStateWithLifecycle()
-      val hasVip = mainState.currentUser?.hasVipOrOfficialBadge() == true ||
-        mainState.meBadges?.hasVipOrOfficialBadge() == true
+      val currentUser by mainViewModel.currentUserFlow.collectAsStateWithLifecycle()
+      val meBadges by mainViewModel.meBadgesFlow.collectAsStateWithLifecycle()
+      val hasVip = currentUser?.hasVipOrOfficialBadge() == true ||
+        meBadges?.hasVipOrOfficialBadge() == true
       StarredMessagesScreen(
         repo = repo,
         hasVipAccess = hasVip,
@@ -605,6 +610,11 @@ private fun CardinalMainNav(
       val jumpTo = backStackEntry.arguments?.getLong("jumpTo") ?: 0L
       val isPreview = backStackEntry.arguments?.getBoolean("isPreview") ?: false
       val pendingPeerId = backStackEntry.arguments?.getLong("pendingPeerId") ?: 0L
+      val initialChat =
+        remember(chatId, isPreview) {
+          if (!isPreview && chatId > 0L) mainViewModel.chatsFlow.value.firstOrNull { it.id == chatId }
+          else null
+        }
       val chatViewModel: ChatViewModel =
         viewModel(
           key = "chat_${chatId}_${isPreview}_${pendingPeerId}_$jumpTo",
@@ -616,6 +626,7 @@ private fun CardinalMainNav(
               initialJumpMessageId = jumpTo.takeIf { it > 0L },
               pendingPeerId = pendingPeerId,
               syncEngine = syncEngine,
+              initialChat = initialChat,
             ),
         )
       ChatDetailScreen(
@@ -704,6 +715,31 @@ private fun CardinalMainNav(
         mainViewModel = mainViewModel,
         onBack = { navController.popBackStack() },
         onOpenStarred = { navController.navigate("starred") { launchSingleTop = true } },
+      )
+    }
+  }
+}
+
+@Composable
+private fun CardinalBootSplashSurface() {
+  val extColors = LocalCardinalColors.current
+  Box(
+    modifier = Modifier.fillMaxSize().background(extColors.listBackground),
+    contentAlignment = Alignment.Center,
+  ) {
+    Column(
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+      androidx.compose.foundation.Image(
+        painter = androidx.compose.ui.res.painterResource(id = R.drawable.cardinal_icon_fg_1797603676319),
+        contentDescription = "کاردینال",
+        modifier = Modifier.size(64.dp).clip(RoundedCornerShape(18.dp)),
+      )
+      CircularProgressIndicator(
+        color = extColors.accent,
+        strokeWidth = 2.5.dp,
+        modifier = Modifier.size(22.dp),
       )
     }
   }

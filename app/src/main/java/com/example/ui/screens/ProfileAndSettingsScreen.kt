@@ -58,7 +58,10 @@ fun ProfileAndSettingsScreen(
   onBack: () -> Unit,
   onOpenStarred: () -> Unit = {},
 ) {
-  val mainState by mainViewModel.uiState.collectAsStateWithLifecycle()
+  val meState by mainViewModel.currentUserFlow.collectAsStateWithLifecycle()
+  val me = meState
+  val meLiveBadgeState by mainViewModel.meBadgesFlow.collectAsStateWithLifecycle()
+  val ownedQuota by mainViewModel.ownedQuotaFlow.collectAsStateWithLifecycle()
   val themeMode by mainViewModel.themeMode.collectAsStateWithLifecycle()
   val wallpaperKey by mainViewModel.wallpaper.collectAsStateWithLifecycle()
   val messageFontSize by mainViewModel.messageFontSize.collectAsStateWithLifecycle()
@@ -67,7 +70,6 @@ fun ProfileAndSettingsScreen(
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
 
-  val me = mainState.currentUser
   var sessions by remember { mutableStateOf<List<SessionDto>>(emptyList()) }
   var blockedUsers by remember { mutableStateOf<List<UserDto>>(emptyList()) }
   var statusMessage by remember { mutableStateOf<String?>(null) }
@@ -143,7 +145,7 @@ fun ProfileAndSettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
           ) {
-            val meLiveBadge = mainState.meBadges
+            val meLiveBadge = meLiveBadgeState
             val meYellowExpiry = meLiveBadge?.yellowBadgeExpiresAt ?: me.yellowBadgeExpiresAt
             val meIsVerifiedBlue = me.isVerifiedBlue || (meLiveBadge?.isVerifiedBlue == true)
             val meIsPremiumYellowRaw =
@@ -385,7 +387,7 @@ fun ProfileAndSettingsScreen(
                 color = extColors.textSecondary,
               )
               Text(
-                text = "${Formatters.formatInt(mainState.ownedCount)} از ${Formatters.formatInt(mainState.maxOwnedCount)}",
+                text = "${Formatters.formatInt(ownedQuota.ownedCount)} از ${Formatters.formatInt(ownedQuota.maxOwnedCount)}",
                 style = MaterialTheme.typography.bodyMedium,
                 color = extColors.accentText,
                 fontWeight = FontWeight.SemiBold,
@@ -570,7 +572,7 @@ fun ProfileAndSettingsScreen(
 
               HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.45f))
 
-              val meLiveBadgeInner = mainState.meBadges
+              val meLiveBadgeInner = meLiveBadgeState
               val meHasVipInner =
                 me.isVerifiedBlue ||
                   (meLiveBadgeInner?.isVerifiedBlue == true) ||
@@ -1308,7 +1310,7 @@ fun ProfileAndSettingsScreen(
   }
 
   if (showEmojiStatusSheet && me != null) {
-    val meLiveBadge = mainState.meBadges
+    val meLiveBadge = meLiveBadgeState
     val hasVip =
       me.isVerifiedBlue ||
         (meLiveBadge?.isVerifiedBlue == true) ||

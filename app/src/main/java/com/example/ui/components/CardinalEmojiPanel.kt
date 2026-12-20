@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
@@ -168,6 +169,42 @@ fun deleteGraphemeAtCursor(value: TextFieldValue): TextFieldValue {
   val deleteFrom = if (prevBoundary == BreakIterator.DONE) (selMin - 1).coerceAtLeast(0) else prevBoundary
   val updated = text.removeRange(deleteFrom, selMin)
   return value.copy(text = updated, selection = TextRange(deleteFrom))
+}
+
+fun insertEmojiIntoState(state: TextFieldState, emoji: String, maxLength: Int = 4096): String? {
+  val text = state.text.toString()
+  val start = state.selection.min.coerceIn(0, text.length)
+  val end = state.selection.max.coerceIn(0, text.length)
+  if (text.length - (end - start) + emoji.length > maxLength) return null
+  state.edit {
+    replace(start, end, emoji)
+    selection = TextRange((start + emoji.length).coerceIn(0, length))
+  }
+  return state.text.toString()
+}
+
+fun deleteGraphemeFromState(state: TextFieldState): String {
+  val text = state.text.toString()
+  if (text.isEmpty()) return ""
+  val selMin = state.selection.min.coerceIn(0, text.length)
+  val selMax = state.selection.max.coerceIn(0, text.length)
+  if (selMin != selMax) {
+    state.edit {
+      replace(selMin, selMax, "")
+      selection = TextRange(selMin)
+    }
+    return state.text.toString()
+  }
+  if (selMin == 0) return text
+  val iterator = BreakIterator.getCharacterInstance()
+  iterator.setText(text)
+  val prevBoundary = iterator.preceding(selMin)
+  val deleteFrom = if (prevBoundary == BreakIterator.DONE) (selMin - 1).coerceAtLeast(0) else prevBoundary
+  state.edit {
+    replace(deleteFrom, selMin, "")
+    selection = TextRange(deleteFrom)
+  }
+  return state.text.toString()
 }
 
 @Composable

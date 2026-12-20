@@ -114,6 +114,14 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
     }
   }
 
+  fun patchActiveChatViews(chatId: Long, viewsDelta: Map<Long, Int>) {
+    if (viewsDelta.isEmpty() || activeChatIdFlow.value != chatId) return
+    _liveState.update { st ->
+      val merged = st.activeChatViews + viewsDelta
+      if (merged == st.activeChatViews) st else st.copy(activeChatViews = merged)
+    }
+  }
+
   fun startForegroundLoops() {
     if (foregroundSyncJob?.isActive != true) {
       foregroundSyncJob =

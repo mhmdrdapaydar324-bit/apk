@@ -1629,6 +1629,8 @@ private val ITALIC_SPAN_STYLE =
     textGeometricTransform = TextGeometricTransform(skewX = -0.22f),
   )
 
+private val RICH_MESSAGE_CACHE = android.util.LruCache<String, AnnotatedString>(400)
+
 private fun buildRichMessageAnnotatedString(
   raw: String,
   revealedSpoilers: Set<Int>,
@@ -1636,7 +1638,11 @@ private fun buildRichMessageAnnotatedString(
   linkColor: Color,
   codeBg: Color,
   highlightUsername: String? = null,
-) = buildAnnotatedString {
+): AnnotatedString {
+  val cacheKey =
+    "$raw|${revealedSpoilers.sorted().joinToString(",")}|${baseColor.value}|${linkColor.value}|${codeBg.value}|${highlightUsername.orEmpty()}"
+  RICH_MESSAGE_CACHE.get(cacheKey)?.let { return it }
+  val built = buildAnnotatedString {
   val lines = raw.split('\n')
   var spoilerCounter = 0
 
@@ -1805,6 +1811,9 @@ private fun buildRichMessageAnnotatedString(
     }
     if (lineIdx < lines.lastIndex) append('\n')
   }
+  }
+  RICH_MESSAGE_CACHE.put(cacheKey, built)
+  return built
 }
 
 /**

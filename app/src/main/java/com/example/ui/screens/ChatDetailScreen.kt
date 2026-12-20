@@ -38,7 +38,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.AbsoluteRoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.ComposeFoundationFlags
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.InputTransformation
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.text.input.maxLength
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -4559,77 +4566,58 @@ private fun ChatComposerBar(
   val view = LocalView.current
   val scope = rememberCoroutineScope()
 
-  var draftFieldValue by remember(chatId) { mutableStateOf(TextFieldValue(initialDraft, TextRange(initialDraft.length))) }
+  val textFieldState = key(chatId) { rememberTextFieldState(initialText = initialDraft) }
+  val draftTextSnapshot by remember(textFieldState) { derivedStateOf { textFieldState.text.toString() } }
 
-  LaunchedEffect(initialDraft) {
-    if (initialDraft != draftFieldValue.text && draftFieldValue.text.isEmpty()) {
-      draftFieldValue = TextFieldValue(initialDraft, TextRange(initialDraft.length))
+  LaunchedEffect(textFieldState) {
+    snapshotFlow { textFieldState.text.toString() }
+      .collect { latestText ->
+        onDraftSnapshot(latestText)
+      }
+  }
+  LaunchedEffect(initialDraft, textFieldState) {
+    val cur = textFieldState.text.toString()
+    if (initialDraft != cur && cur.isEmpty()) {
+      textFieldState.setTextAndPlaceCursorAtEnd(initialDraft)
     }
   }
-  LaunchedEffect(clearDraftSignal) {
+  LaunchedEffect(clearDraftSignal, textFieldState) {
     if (clearDraftSignal > 0) {
-      draftFieldValue = TextFieldValue("")
+      textFieldState.clearText()
     }
   }
 
-  fun applyMarkdownFormat(prefix: String, suffix: String, placeholder: String) {
-    val currentText = draftFieldValue.text
-    val sel = draftFieldValue.selection
-    val start = sel.min.coerceIn(0, currentText.length)
-    val end = sel.max.coerceIn(start, currentText.length)
-    val selected = currentText.substring(start, end)
-    val inner = selected.ifEmpty { placeholder }
-    val inserted = "$prefix$inner$suffix"
-    val newText = currentText.substring(0, start) + inserted + currentText.substring(end)
-    if (newText.length <= 4096) {
-      val newSelStart = start + prefix.length
-      val newSelEnd = newSelStart + inner.length
-      draftFieldValue =
-        TextFieldValue(
-          text = newText,
-          selection =
-            if (selected.isEmpty()) TextRange(newSelStart, newSelEnd)
-            else TextRange(start + inserted.length),
-        )
-      onDraftSnapshot(newText)
-    }
-  }
-
-  fun applyQuoteFormat() {
-    val currentText = draftFieldValue.text
-    val sel = draftFieldValue.selection
-    val start = sel.min.coerceIn(0, currentText.length)
-    val end = sel.max.coerceIn(start, currentText.length)
-    val selected = currentText.substring(start, end).ifEmpty { "نقل‌قول" }
-    val quoted = selected.lines().joinToString("\n") { line -> if (line.startsWith("> ")) line else "> $line" }
-    val newText = currentText.substring(0, start) + quoted + currentText.substring(end)
-    if (newText.length <= 4096) {
-      draftFieldValue = TextFieldValue(newText, TextRange(start + quoted.length))
-      onDraftSnapshot(newText)
-    }
-  }
-
-  val latestDraftFieldValue by rememberUpdatedState(draftFieldValue)
-  val latestApplyMarkdown by rememberUpdatedState(
-    { prefix: String, suffix: String, placeholder: String ->
-      applyMarkdownFormat(prefix, suffix, placeholder)
-    }
-  )
-  val latestApplyQuote by rememberUpdatedState({ applyQuoteFormat() })
+  val latestOnDraftSnapshot by rememberUpdatedState(onDraftSnapshot)
+  val useNewContextMenu = ComposeFoundationFlags.isNewContextMenuEnabled
 
   val cardinalTextToolbar =
-    remember(view) {
+    remember(view, textFieldState) {
       CardinalAndroidTextToolbar(
         view = view,
-        hasSelection = { latestDraftFieldValue.selection.length > 0 },
+        hasSelection = { textFieldState.selection.length > 0 },
         formatItemsProvider = {
           listOf(
-            TextFormatMenuItem(101, "پررنگ") { latestApplyMarkdown("**", "**", "متن پررنگ") },
-            TextFormatMenuItem(102, "مورب") { latestApplyMarkdown("*", "*", "متن مورب") },
-            TextFormatMenuItem(103, "خط‌خورده") { latestApplyMarkdown("~~", "~~", "خط‌خورده") },
-            TextFormatMenuItem(104, "تک‌فاصله (کد)") { latestApplyMarkdown("`", "`", "code") },
-            TextFormatMenuItem(105, "اسپویلر") { latestApplyMarkdown("||", "||", "متن مخفی") },
-            TextFormatMenuItem(106, "نقل‌قول") { latestApplyQuote() },
+            TextFormatMenuItem(101, "پررنگ") {
+              applyMarkdownToState(textFieldState, "**", "**", "متن پررنگ")?.let(latestOnDraftSnapshot)
+            },
+            TextFormatMenuItem(102, "مورب") {
+              applyMarkdownToState(textFieldState, "*", "*", "متن مورب")?.let(latestOnDraftSnapshot)
+            },
+            TextFormatMenuItem(103, "خط‌خورده") {
+              applyMarkdownToState(textFieldState, "~~", "~~", "خط‌خورده")?.let(latestOnDraftSnapshot)
+            },
+            TextFormatMenuItem(104, "تک‌فاصله (مونو)") {
+              applyMarkdownToState(textFieldState, "`", "`", "code")?.let(latestOnDraftSnapshot)
+            },
+            TextFormatMenuItem(105, "بلوک کد") {
+              applyMarkdownToState(textFieldState, "```\n", "\n```", "code")?.let(latestOnDraftSnapshot)
+            },
+            TextFormatMenuItem(106, "اسپویلر") {
+              applyMarkdownToState(textFieldState, "||", "||", "متن مخفی")?.let(latestOnDraftSnapshot)
+            },
+            TextFormatMenuItem(107, "نقل‌قول") {
+              applyQuoteToState(textFieldState)?.let(latestOnDraftSnapshot)
+            },
           )
         },
       )
@@ -4689,14 +4677,21 @@ private fun ChatComposerBar(
   // Beside Send: Attach button (40.dp)
   // Center (weight 1f): Rounded pill BasicTextField with Emoji toggle inside Left (End) edge
   val waitSec = slowModeWaitSeconds
-  val canTapSend = draftFieldValue.text.isNotBlank() && waitSec == 0
+  val canTapSend = draftTextSnapshot.isNotBlank() && waitSec == 0
+  var isSendPressed by remember { mutableStateOf(false) }
+  val sendScale by
+    animateFloatAsState(
+      targetValue = if (isSendPressed) 0.90f else 1f,
+      animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
+      label = "sendBtnScale",
+    )
   val sendBgColor by
     animateColorAsState(
       targetValue =
         when {
           canTapSend -> sendFabColor
           waitSec > 0 -> sendFabColor.copy(alpha = 0.72f)
-          extColors.isDark -> Color(0xFF282E3A)
+          extColors.isDark -> Color(0xFF232B3A)
           else -> Color(0xFFDCE3EC)
         },
       animationSpec = tween(durationMillis = 160),
@@ -4712,7 +4707,7 @@ private fun ChatComposerBar(
       label = "sendBtnTint",
     )
   var holdProgress by remember { mutableFloatStateOf(0f) }
-  val latestDraftText by rememberUpdatedState(draftFieldValue.text)
+  val latestDraftText by rememberUpdatedState(draftTextSnapshot)
   val latestCanTapSend by rememberUpdatedState(canTapSend)
 
   Row(
@@ -4733,6 +4728,7 @@ private fun ChatComposerBar(
               awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 down.consume()
+                isSendPressed = true
                 val pressStart = System.currentTimeMillis()
                 var holdJob: kotlinx.coroutines.Job? = null
                 var firedSchedule = false
@@ -4766,13 +4762,14 @@ private fun ChatComposerBar(
                   val change = event.changes.firstOrNull { it.id == down.id } ?: break
                   if (!change.pressed || change.changedToUpIgnoreConsumed()) {
                     holdJob?.cancel()
+                    isSendPressed = false
                     val heldMs = System.currentTimeMillis() - pressStart
                     holdProgress = 0f
                     if (!firedSchedule) {
                       if (heldMs < 450L) {
                         if (latestCanTapSend) {
                           val textToSend = latestDraftText
-                          draftFieldValue = TextFieldValue("")
+                          textFieldState.clearText()
                           onSend(textToSend)
                         }
                       } else if (!isEditing) {
@@ -4783,6 +4780,7 @@ private fun ChatComposerBar(
                     break
                   }
                 }
+                isSendPressed = false
               }
             }
             .testTag("chat_send_button"),
@@ -4810,8 +4808,22 @@ private fun ChatComposerBar(
         Box(
           modifier =
             Modifier.size(44.dp)
+              .graphicsLayer {
+                scaleX = sendScale
+                scaleY = sendScale
+              }
               .clip(CircleShape)
-              .background(sendBgColor),
+              .then(
+                if (canTapSend) {
+                  Modifier.background(
+                    Brush.verticalGradient(
+                      colors = listOf(sendFabColor, extColors.outgoingBubbleEnd.takeIf { extColors.isDark } ?: sendFabColor.copy(alpha = 0.88f))
+                    )
+                  )
+                } else {
+                  Modifier.background(sendBgColor)
+                }
+              ),
           contentAlignment = Alignment.Center,
         ) {
           if (waitSec > 0) {
@@ -4855,7 +4867,7 @@ private fun ChatComposerBar(
             onToggleSilentSend()
           },
         )
-        if (draftFieldValue.text.isNotBlank()) {
+        if (draftTextSnapshot.isNotBlank()) {
           DropdownMenuItem(
             text = { Text("ارسال زمان‌بندی‌شده ⏰") },
             leadingIcon = { Icon(Icons.Outlined.Schedule, contentDescription = null) },
@@ -4888,10 +4900,11 @@ private fun ChatComposerBar(
       }
     }
 
-    // 3. Center (weight 1f): Rounded pill BasicTextField with Emoji toggle inside Left (End) edge
+    // 3. Center (weight 1f): Rounded pill BasicTextField(state) with native 3-dot formatting menu
     Surface(
       shape = RoundedCornerShape(24.dp),
-      color = if (extColors.isDark) Color(0xFF14171D) else extColors.groupedBackground,
+      color = if (extColors.isDark) Color(0xFF0F141D) else extColors.groupedBackground,
+      border = if (extColors.isDark) BorderStroke(0.5.dp, Color.White.copy(alpha = 0.08f)) else null,
       modifier = Modifier.weight(1f),
     ) {
       Row(
@@ -4914,30 +4927,48 @@ private fun ChatComposerBar(
               },
           contentAlignment = Alignment.CenterStart,
         ) {
-          if (draftFieldValue.text.isEmpty()) {
+          if (draftTextSnapshot.isEmpty()) {
             Text(
               text = "پیام...",
               style = MaterialTheme.typography.bodyLarge,
               color = extColors.textDim,
             )
           }
-          CompositionLocalProvider(LocalTextToolbar provides cardinalTextToolbar) {
-            BasicTextField(
-              value = draftFieldValue,
-              onValueChange = { newVal ->
-                if (newVal.text.length <= 4096) {
-                  draftFieldValue = newVal
-                  onDraftSnapshot(newVal.text)
+          val fieldModifier =
+            Modifier.fillMaxWidth()
+              .focusRequester(composerFocusRequester)
+              .then(
+                if (useNewContextMenu) {
+                  Modifier.cardinalTextFormattingMenu(
+                    textFieldState = textFieldState,
+                    onTextChanged = latestOnDraftSnapshot,
+                  )
+                } else {
+                  Modifier
                 }
-              },
-              maxLines = 5,
+              )
+              .testTag("chat_message_input")
+
+          if (useNewContextMenu) {
+            BasicTextField(
+              state = textFieldState,
+              lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 5),
+              inputTransformation = InputTransformation.maxLength(4096),
               textStyle = MaterialTheme.typography.bodyLarge.copy(color = extColors.textPrimary),
               cursorBrush = SolidColor(extColors.accent),
-              modifier =
-                Modifier.fillMaxWidth()
-                  .focusRequester(composerFocusRequester)
-                  .testTag("chat_message_input"),
+              modifier = fieldModifier,
             )
+          } else {
+            CompositionLocalProvider(LocalTextToolbar provides cardinalTextToolbar) {
+              BasicTextField(
+                state = textFieldState,
+                lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 5),
+                inputTransformation = InputTransformation.maxLength(4096),
+                textStyle = MaterialTheme.typography.bodyLarge.copy(color = extColors.textPrimary),
+                cursorBrush = SolidColor(extColors.accent),
+                modifier = fieldModifier,
+              )
+            }
           }
         }
         IconButton(
@@ -4972,17 +5003,12 @@ private fun ChatComposerBar(
     savedImeHeightPx = savedImeHeightPx,
     recentEmojis = recentEmojis,
     onEmojiSelected = { emoji ->
-      val updated = insertEmojiAtCursor(draftFieldValue, emoji)
-      if (updated.text.length <= 4096) {
-        draftFieldValue = updated
-        onDraftSnapshot(updated.text)
-      }
+      insertEmojiIntoState(textFieldState, emoji)?.let(onDraftSnapshot)
       onRecordRecentEmoji(emoji)
     },
     onBackspace = {
-      val updated = deleteGraphemeAtCursor(draftFieldValue)
-      draftFieldValue = updated
-      onDraftSnapshot(updated.text)
+      val updated = deleteGraphemeFromState(textFieldState)
+      onDraftSnapshot(updated)
     },
   )
 }

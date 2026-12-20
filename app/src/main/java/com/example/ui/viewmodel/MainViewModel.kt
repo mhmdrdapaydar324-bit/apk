@@ -28,6 +28,21 @@ enum class ChatFilterTab(val label: String) {
   UNREAD("خوانده‌نشده"),
 }
 
+sealed interface HomeTabItem {
+  val stableId: String
+  val label: String
+
+  data class Default(val tab: ChatFilterTab) : HomeTabItem {
+    override val stableId: String = "TAB:${tab.name}"
+    override val label: String = tab.label
+  }
+
+  data class Folder(val folder: ChatFolderDto) : HomeTabItem {
+    override val stableId: String = "FOLDER:${folder.id}"
+    override val label: String = "${folder.icon} ${folder.title}"
+  }
+}
+
 @Immutable
 data class HomeChatsSnapshot(
   val archivedChats: List<ChatDto> = emptyList(),
@@ -35,6 +50,37 @@ data class HomeChatsSnapshot(
   val chatsByTab: Map<ChatFilterTab, List<ChatDto>> = emptyMap(),
   val unreadByTab: Map<ChatFilterTab, Int> = emptyMap(),
   val folderChats: List<ChatDto> = emptyList(),
+  val chatsByFolderId: Map<Long, List<ChatDto>> = emptyMap(),
+  val unreadByFolderId: Map<Long, Int> = emptyMap(),
+)
+
+@Immutable
+data class HomeRowLiveMeta(
+  val typingByChat: Map<Long, List<TypingUserDto>> = emptyMap(),
+  val onlineUsers: Map<Long, OnlineUserStatusDto> = emptyMap(),
+  val unreadOverrides: Map<Long, Int> = emptyMap(),
+  val readReceipts: Map<Long, Long> = emptyMap(),
+  val deliveryReceipts: Map<Long, Long> = emptyMap(),
+  val chatBadges: Map<Long, BadgeStatusDto> = emptyMap(),
+  val unreadMentionsByChat: Map<Long, UnreadMentionInfoDto> = emptyMap(),
+  val manualUnreadChats: Set<Long> = emptySet(),
+  val drafts: Map<Long, String> = emptyMap(),
+  val chatAutoDelete: Map<Long, Int> = emptyMap(),
+)
+
+@Immutable
+data class HomeUiMeta(
+  val selectedTab: ChatFilterTab = ChatFilterTab.ALL,
+  val selectedFolderId: Long? = null,
+  val showArchived: Boolean = false,
+  val isRefreshingChats: Boolean = false,
+  val bannerMessage: String? = null,
+)
+
+@Immutable
+data class OwnedQuotaSlice(
+  val ownedCount: Int = 0,
+  val maxOwnedCount: Int = 20,
 )
 
 @Immutable
@@ -197,6 +243,69 @@ class MainViewModel(
       .distinctUntilChanged()
       .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ResolveModalState())
 
+  val foldersFlow: StateFlow<List<ChatFolderDto>> =
+    _uiState
+      .map { it.folders }
+      .distinctUntilChanged()
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val currentUserFlow: StateFlow<UserDto?> =
+    _uiState
+      .map { it.currentUser }
+      .distinctUntilChanged()
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+  val meBadgesFlow: StateFlow<BadgeStatusDto?> =
+    _uiState
+      .map { it.meBadges }
+      .distinctUntilChanged()
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+  val ownedQuotaFlow: StateFlow<OwnedQuotaSlice> =
+    _uiState
+      .map { OwnedQuotaSlice(it.ownedCount, it.maxOwnedCount) }
+      .distinctUntilChanged()
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), OwnedQuotaSlice())
+
+  val globalSearchFlow: StateFlow<GlobalSearchResponseDto?> =
+    _uiState
+      .map { it.globalSearchResults }
+      .distinctUntilChanged()
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+  val homeUiMetaFlow: StateFlow<HomeUiMeta> =
+    _uiState
+      .map { st ->
+        HomeUiMeta(
+          selectedTab = st.selectedTab,
+          selectedFolderId = st.selectedFolderId,
+          showArchived = st.showArchived,
+          isRefreshingChats = st.isRefreshingChats,
+          bannerMessage = st.bannerMessage,
+        )
+      }
+      .distinctUntilChanged()
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HomeUiMeta())
+
+  val homeRowLiveMetaFlow: StateFlow<HomeRowLiveMeta> =
+    _uiState
+      .map { st ->
+        HomeRowLiveMeta(
+          typingByChat = st.typingByChat,
+          onlineUsers = st.onlineUsers,
+          unreadOverrides = st.unreadOverrides,
+          readReceipts = st.readReceipts,
+          deliveryReceipts = st.deliveryReceipts,
+          chatBadges = st.chatBadges,
+          unreadMentionsByChat = st.unreadMentionsByChat,
+          manualUnreadChats = st.manualUnreadChats,
+          drafts = st.drafts,
+          chatAutoDelete = st.chatAutoDelete,
+        )
+      }
+      .distinctUntilChanged()
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HomeRowLiveMeta())
+
   val hiddenDefaultTabs: StateFlow<Set<String>> =
     repo.prefs.hiddenDefaultTabsFlow
       .map { it - ChatFilterTab.ALL.name }
@@ -211,6 +320,45 @@ class MainViewModel(
       }
       .distinctUntilChanged()
       .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ChatFilterTab.entries)
+
+  val orderedHomeTabs: StateFlow<List<HomeTabItem>> =
+    combine(visibleDefaultTabs, foldersFlow, repo.prefs.homeTabOrderFlow) { defaults, folders, savedOrder ->
+      val available = mutableListOf<HomeTabItem>()
+      defaults.forEach { available.add(HomeTabItem.Default(it)) }
+      folders.forEach { available.add(HomeTabItem.Folder(it)) }
+      if (savedOrder.isEmpty()) {
+        available
+      } else {
+        val byId = available.associateBy { it.stableId }
+        val ordered = mutableListOf<HomeTabItem>()
+        savedOrder.forEach { id -> byId[id]?.let { ordered.add(it) } }
+        available.forEach { item -> if (item.stableId !in savedOrder) ordered.add(item) }
+        ordered.ifEmpty { listOf(HomeTabItem.Default(ChatFilterTab.ALL)) }
+      }
+    }
+      .distinctUntilChanged()
+      .stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        ChatFilterTab.entries.map { HomeTabItem.Default(it) },
+      )
+
+  fun reorderHomeTabs(ids: List<String>) {
+    viewModelScope.launch {
+      repo.prefs.saveHomeTabOrder(ids)
+    }
+  }
+
+  fun moveHomeTab(stableId: String, direction: Int) {
+    val currentIds = orderedHomeTabs.value.map { it.stableId }.toMutableList()
+    val idx = currentIds.indexOf(stableId)
+    if (idx < 0) return
+    val targetIdx = (idx + direction).coerceIn(0, currentIds.lastIndex)
+    if (targetIdx == idx) return
+    val item = currentIds.removeAt(idx)
+    currentIds.add(targetIdx, item)
+    reorderHomeTabs(currentIds)
+  }
 
   fun observeChatLiveSlice(chatId: Long): Flow<ActiveChatLiveSlice> =
     _uiState
@@ -328,6 +476,14 @@ class MainViewModel(
             val ids = activeFolder.chatIds.toSet()
             nonArchived.filter { it.id in ids }
           }
+        val byFolderId = LinkedHashMap<Long, List<ChatDto>>(folders.size)
+        val unreadByFolder = LinkedHashMap<Long, Int>(folders.size)
+        folders.forEach { fld ->
+          val ids = fld.chatIds.toHashSet()
+          val list = nonArchived.filter { it.id in ids }
+          byFolderId[fld.id] = list
+          unreadByFolder[fld.id] = list.count(::isUnread)
+        }
         HomeChatsSnapshot(
           archivedChats = archived,
           archivedUnreadCount = archived.count(::isUnread),
@@ -346,6 +502,8 @@ class MainViewModel(
             ChatFilterTab.UNREAD to unreadList.size,
           ),
           folderChats = folderList,
+          chatsByFolderId = byFolderId,
+          unreadByFolderId = unreadByFolder,
         )
       }
       .flowOn(Dispatchers.Default)
@@ -1219,6 +1377,12 @@ class MainViewModel(
       repo.refreshChats()
     }
   }
+
+  suspend fun getLatestCachedMessages(chatId: Long, limit: Int = 25): List<MessageDto> =
+    repo.getLatestCachedMessages(chatId, limit)
+
+  suspend fun peekChatMessages(chatId: Long, limit: Int = 25): ApiResult<MessagesResponseDto> =
+    repo.peekChatMessages(chatId, limit)
 
   fun logout() {
     viewModelScope.launch {

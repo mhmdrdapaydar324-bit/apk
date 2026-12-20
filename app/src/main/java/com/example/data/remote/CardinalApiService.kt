@@ -329,6 +329,7 @@ interface CardinalApiService {
     @Query("after_id") afterId: Long? = null,
     @Query("around_id") aroundId: Long? = null,
     @Query("since_edited_at") sinceEditedAt: String? = null,
+    @Query("peek") peek: Int? = null,
   ): Response<ApiEnvelope<MessagesResponseDto>>
 
   @POST("chats/{id}/messages")

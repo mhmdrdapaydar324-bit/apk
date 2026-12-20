@@ -48,13 +48,12 @@ fun SearchAndDiscoverScreen(
   onOpenChat: (Long) -> Unit,
   onPreviewChat: (Long) -> Unit = onOpenChat,
 ) {
-  val mainState by mainViewModel.uiState.collectAsStateWithLifecycle()
   var query by remember { mutableStateOf("") }
   var selectedFilter by remember { mutableStateOf(DiscoverFilter.ALL) }
   var isLoading by remember { mutableStateOf(false) }
-  var users by remember { mutableStateOf<List<UserDto>>(mainState.cachedDiscoverUsers) }
-  var groups by remember { mutableStateOf<List<DiscoverChannelDto>>(mainState.cachedDiscoverGroups) }
-  var channels by remember { mutableStateOf<List<DiscoverChannelDto>>(mainState.cachedDiscoverChannels) }
+  var users by remember { mutableStateOf<List<UserDto>>(mainViewModel.uiState.value.cachedDiscoverUsers) }
+  var groups by remember { mutableStateOf<List<DiscoverChannelDto>>(mainViewModel.uiState.value.cachedDiscoverGroups) }
+  var channels by remember { mutableStateOf<List<DiscoverChannelDto>>(mainViewModel.uiState.value.cachedDiscoverChannels) }
   var errorMsg by remember { mutableStateOf<String?>(null) }
   val scope = rememberCoroutineScope()
   var searchJob by remember { mutableStateOf<Job?>(null) }

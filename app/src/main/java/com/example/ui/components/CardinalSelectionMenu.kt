@@ -5,9 +5,15 @@ import android.view.ActionMode
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.text.contextmenu.builder.item
+import androidx.compose.foundation.text.contextmenu.modifier.appendTextContextMenuComponents
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.TextToolbar
 import androidx.compose.ui.platform.TextToolbarStatus
+import androidx.compose.ui.text.TextRange
 
 data class TextFormatMenuItem(
   val id: Int,
@@ -15,10 +21,107 @@ data class TextFormatMenuItem(
   val onClick: () -> Unit,
 )
 
+private sealed interface CardinalFmtKey {
+  data object Bold : CardinalFmtKey
+  data object Italic : CardinalFmtKey
+  data object Strike : CardinalFmtKey
+  data object Mono : CardinalFmtKey
+  data object CodeBlock : CardinalFmtKey
+  data object Spoiler : CardinalFmtKey
+  data object Quote : CardinalFmtKey
+}
+
+fun applyMarkdownToState(
+  state: TextFieldState,
+  prefix: String,
+  suffix: String,
+  placeholder: String,
+  maxLength: Int = 4096,
+): String? {
+  val currentText = state.text.toString()
+  val sel = state.selection
+  val start = sel.min.coerceIn(0, currentText.length)
+  val end = sel.max.coerceIn(start, currentText.length)
+  val selected = currentText.substring(start, end)
+  val inner = selected.ifEmpty { placeholder }
+  val inserted = "$prefix$inner$suffix"
+  val candidateLength = currentText.length - (end - start) + inserted.length
+  if (candidateLength > maxLength) return null
+  val newSelStart = start + prefix.length
+  val newSelEnd = newSelStart + inner.length
+  state.edit {
+    replace(start, end, inserted)
+    selection =
+      if (selected.isEmpty()) TextRange(newSelStart, newSelEnd)
+      else TextRange(start + inserted.length)
+  }
+  return state.text.toString()
+}
+
+fun applyQuoteToState(
+  state: TextFieldState,
+  maxLength: Int = 4096,
+): String? {
+  val currentText = state.text.toString()
+  val sel = state.selection
+  val start = sel.min.coerceIn(0, currentText.length)
+  val end = sel.max.coerceIn(start, currentText.length)
+  val selected = currentText.substring(start, end).ifEmpty { "نقل‌قول" }
+  val quoted = selected.lines().joinToString("\n") { line -> if (line.startsWith("> ")) line else "> $line" }
+  val candidateLength = currentText.length - (end - start) + quoted.length
+  if (candidateLength > maxLength) return null
+  state.edit {
+    replace(start, end, quoted)
+    selection = TextRange(start + quoted.length)
+  }
+  return state.text.toString()
+}
+
 /**
- * Custom Android [TextToolbar] that preserves native system Copy/Cut/Paste/Select All
- * actions inside a floating [ActionMode] and appends Cardinal Markdown formatting items
- * strictly to the native overflow (⋮) menu using [MenuItem.SHOW_AS_ACTION_NEVER].
+ * Appends Cardinal Markdown formatting actions directly into Compose Foundation 1.11.4's
+ * native floating text selection context menu (`ActionMode` overflow ⋮) when text is selected.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+fun Modifier.cardinalTextFormattingMenu(
+  textFieldState: TextFieldState,
+  onTextChanged: (String) -> Unit,
+): Modifier =
+  this.appendTextContextMenuComponents {
+    if (textFieldState.selection.length <= 0) return@appendTextContextMenuComponents
+    separator()
+    item(key = CardinalFmtKey.Bold, label = "پررنگ") {
+      applyMarkdownToState(textFieldState, "**", "**", "متن پررنگ")?.let(onTextChanged)
+      close()
+    }
+    item(key = CardinalFmtKey.Italic, label = "مورب") {
+      applyMarkdownToState(textFieldState, "*", "*", "متن مورب")?.let(onTextChanged)
+      close()
+    }
+    item(key = CardinalFmtKey.Strike, label = "خط‌خورده") {
+      applyMarkdownToState(textFieldState, "~~", "~~", "خط‌خورده")?.let(onTextChanged)
+      close()
+    }
+    item(key = CardinalFmtKey.Mono, label = "تک‌فاصله (مونو)") {
+      applyMarkdownToState(textFieldState, "`", "`", "code")?.let(onTextChanged)
+      close()
+    }
+    item(key = CardinalFmtKey.CodeBlock, label = "بلوک کد") {
+      applyMarkdownToState(textFieldState, "```\n", "\n```", "code")?.let(onTextChanged)
+      close()
+    }
+    item(key = CardinalFmtKey.Spoiler, label = "اسپویلر") {
+      applyMarkdownToState(textFieldState, "||", "||", "متن مخفی")?.let(onTextChanged)
+      close()
+    }
+    item(key = CardinalFmtKey.Quote, label = "نقل‌قول") {
+      applyQuoteToState(textFieldState)?.let(onTextChanged)
+      close()
+    }
+  }
+
+/**
+ * Custom Android [TextToolbar] fallback used strictly when
+ * `ComposeFoundationFlags.isNewContextMenuEnabled` is false.
  */
 class CardinalAndroidTextToolbar(
   private val view: View,
