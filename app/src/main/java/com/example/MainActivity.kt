@@ -124,6 +124,9 @@ class MainActivity : ComponentActivity() {
               notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
           }
+        } else {
+          runCatching { context.stopService(Intent(context, CardinalSyncService::class.java)) }
+          CardinalNotificationHelper.cancelAllNotifications(context)
         }
       }
 
@@ -466,6 +469,7 @@ class MainActivity : ComponentActivity() {
     val dataStr = intent.data?.toString()
     if (!dataStr.isNullOrBlank()) {
       pendingDeepLink.value = dataStr
+      intent.data = null
     }
   }
 }

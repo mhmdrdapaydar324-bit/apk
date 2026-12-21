@@ -342,7 +342,7 @@ class CardinalRepository(context: Context) {
       safeCall(checkAuthFailure = false) {
         api.register(
           RegisterRequest(
-            phone = phone.trim(),
+            phone = Formatters.normalizePhoneInput(phone),
             fullName = fullName.trim(),
             password = password,
             username = username?.trim()?.ifBlank { null },
@@ -359,7 +359,7 @@ class CardinalRepository(context: Context) {
   suspend fun login(phone: String, password: String): ApiResult<AuthResponseDto> {
     val res =
       safeCall(checkAuthFailure = false) {
-        api.login(LoginRequest(phone = phone.trim(), password = password))
+        api.login(LoginRequest(phone = Formatters.normalizePhoneInput(phone), password = password))
       }
     if (res is ApiResult.Success) {
       tokenProvider.token = res.data.token
@@ -424,7 +424,8 @@ class CardinalRepository(context: Context) {
   }
 
   suspend fun changePhone(request: ChangePhoneRequest): ApiResult<UserWrapperDto> {
-    val res = safeCall { api.changePhone(request) }
+    val normalizedReq = request.copy(newPhone = Formatters.normalizePhoneInput(request.newPhone))
+    val res = safeCall { api.changePhone(normalizedReq) }
     if (res is ApiResult.Success) {
       prefs.updateUser(res.data.user)
     }
@@ -436,7 +437,10 @@ class CardinalRepository(context: Context) {
   }
 
   suspend fun addContact(request: AddContactRequest): ApiResult<ContactWrapperDto> = safeCall {
-    api.addContact(request)
+    val normalizedReq =
+      if (request.phone != null) request.copy(phone = Formatters.normalizePhoneInput(request.phone))
+      else request
+    api.addContact(normalizedReq)
   }
 
   suspend fun deleteContact(id: Long): ApiResult<GenericActionResponseDto> = safeCall {
@@ -558,7 +562,10 @@ class CardinalRepository(context: Context) {
   }
 
   suspend fun startPrivateChat(request: StartPrivateChatRequest): ApiResult<ChatWrapperDto> {
-    val res = safeCall { api.startPrivateChat(request) }
+    val normalizedReq =
+      if (request.phone != null) request.copy(phone = Formatters.normalizePhoneInput(request.phone))
+      else request
+    val res = safeCall { api.startPrivateChat(normalizedReq) }
     if (res is ApiResult.Success) cacheSingleChat(res.data.chat)
     return res
   }
@@ -1126,7 +1133,18 @@ class CardinalRepository(context: Context) {
     val res = safeCall { api.getMessages(id = chatId, limit = limit) }
     if (res is ApiResult.Success) {
       if (res.data.deletedMessageIds.isNotEmpty()) {
-        messageDao.deleteMessagesInChatByIds(uid, chatId, res.data.deletedMessageIds)
+        val delIds = res.data.deletedMessageIds.distinct()
+        val delSet = delIds.toHashSet()
+        withContext(Dispatchers.IO) {
+          db.withTransaction {
+            delIds.chunked(500).forEach { chunk ->
+              messageDao.deleteMessagesInChatByIds(uid, chatId, chunk)
+            }
+          }
+          memoryMessagesCache.get(chatId)?.let { cached ->
+            memoryMessagesCache.put(chatId, cached.filterNot { it.id in delSet })
+          }
+        }
       }
       val incoming = res.data.messages
       if (onViewsOnlyDelta != null && incoming.isNotEmpty()) {

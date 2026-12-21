@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -347,11 +348,12 @@ fun ScheduledMessagesSheet(
           modifier = Modifier.padding(12.dp),
         )
       } else {
+        val uniqueItems = remember(items) { items.distinctBy { it.id } }
         LazyColumn(
           modifier = Modifier.heightIn(max = 360.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          items(items, key = { it.id }) { item ->
+          items(uniqueItems, key = { it.id }) { item ->
             Surface(
               shape = RoundedCornerShape(12.dp),
               color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
@@ -396,16 +398,12 @@ fun ScheduleTimePickerDialog(
   onDismiss: () -> Unit,
 ) {
   val options = remember {
-    val now = System.currentTimeMillis()
-    val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
-      timeZone = java.util.TimeZone.getTimeZone("UTC")
-    }
     listOf(
-      "۱۰ دقیقه دیگر" to fmt.format(Date(now + 10 * 60_000L)),
-      "۳۰ دقیقه دیگر" to fmt.format(Date(now + 30 * 60_000L)),
-      "۱ ساعت دیگر" to fmt.format(Date(now + 60 * 60_000L)),
-      "۳ ساعت دیگر" to fmt.format(Date(now + 3 * 60 * 60_000L)),
-      "فردا همین ساعت" to fmt.format(Date(now + 24 * 60 * 60_000L)),
+      "۱۰ دقیقه دیگر" to 10L * 60_000L,
+      "۳۰ دقیقه دیگر" to 30L * 60_000L,
+      "۱ ساعت دیگر" to 60L * 60_000L,
+      "۳ ساعت دیگر" to 3L * 60 * 60_000L,
+      "فردا همین ساعت" to 24L * 60 * 60_000L,
     )
   }
   CardinalAlertDialog(
@@ -413,10 +411,13 @@ fun ScheduleTimePickerDialog(
     title = { Text("زمان‌بندی ارسال پیام") },
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        options.forEach { (label, iso) ->
+        options.forEach { (label, offsetMs) ->
           Surface(
             onClick = {
-              onConfirmIso(iso)
+              val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = java.util.TimeZone.getTimeZone("UTC")
+              }
+              onConfirmIso(fmt.format(Date(System.currentTimeMillis() + offsetMs)))
               onDismiss()
             },
             shape = RoundedCornerShape(10.dp),
@@ -470,11 +471,15 @@ fun SeenBySheet(
           modifier = Modifier.padding(vertical = 12.dp),
         )
       } else {
+        val uniqueReaders =
+          remember(readers) {
+            readers.distinctBy { if (it.effectiveId > 0L) it.effectiveId else it.hashCode().toLong() }
+          }
         LazyColumn(
           modifier = Modifier.heightIn(max = 360.dp),
           verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-          items(readers, key = { it.effectiveId }) { reader ->
+          itemsIndexed(uniqueReaders, key = { idx, r -> "${r.effectiveId}_$idx" }) { _, reader ->
             val yellowActive = Formatters.isYellowBadgeActive(reader.isPremiumYellow, reader.yellowBadgeExpiresAt)
             Row(
               modifier = Modifier

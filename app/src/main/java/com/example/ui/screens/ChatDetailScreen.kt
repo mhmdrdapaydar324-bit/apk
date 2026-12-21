@@ -150,6 +150,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
+private var secureChatWindowRefCount = 0
+
 @OptIn(
   ExperimentalMaterial3Api::class,
   ExperimentalLayoutApi::class,
@@ -298,12 +300,19 @@ fun ChatDetailScreen(
 
   DisposableEffect(chat?.protectContent, context) {
     val window = (context as? Activity)?.window
-    if (chat?.protectContent == true) {
-      window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    val isProtected = chat?.protectContent == true && window != null
+    if (isProtected) {
+      secureChatWindowRefCount++
+      if (secureChatWindowRefCount == 1) {
+        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+      }
     }
     onDispose {
-      if (chat?.protectContent == true) {
-        window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+      if (isProtected) {
+        secureChatWindowRefCount = (secureChatWindowRefCount - 1).coerceAtLeast(0)
+        if (secureChatWindowRefCount == 0) {
+          window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
       }
     }
   }
@@ -1745,6 +1754,7 @@ fun ChatDetailScreen(
       )
 
       val displayedMessages = uniqueMessages
+      val latestDisplayedMessages by rememberUpdatedState(displayedMessages)
 
       LaunchedEffect(
         effectiveChatId,
@@ -1870,8 +1880,8 @@ fun ChatDetailScreen(
             else -> "❤️"
           }
 
-        val latestDisplayedMessages by rememberUpdatedState(displayedMessages)
         val latestIsPreview by rememberUpdatedState(state.isPreview)
+        val latestIsSupportBot by rememberUpdatedState(isSupportBot)
         val latestQuickReactEmoji by rememberUpdatedState(quickReactEmoji)
         val latestOpenMessageMenu by rememberUpdatedState(::openMessageMenu)
         val latestEnterSelection by rememberUpdatedState(::enterSelectionMode)
@@ -1884,7 +1894,7 @@ fun ChatDetailScreen(
             override fun onEnterSelection(msg: MessageDto) = latestEnterSelection(msg)
             override fun onToggleSelect(msg: MessageDto) = latestToggleSelect(msg)
             override fun onSwipeReply(msg: MessageDto) {
-              if (!latestIsPreview && msg.id > 0L && !isSupportBot) viewModel.setReplyTo(msg)
+              if (!latestIsPreview && msg.id > 0L && !latestIsSupportBot) viewModel.setReplyTo(msg)
             }
             override fun onReplyQuoteClick(replyId: Long) {
               viewModel.jumpToMessage(replyId) { foundId ->
@@ -2169,11 +2179,10 @@ fun ChatDetailScreen(
         showScrollToBottom = showScrollToBottom,
         pendingNewCount = pendingNewCount,
         listState = listState,
-        displayedMessages = displayedMessages,
         scope = scope,
         onJumpToMessage = { targetId ->
           viewModel.jumpToMessage(targetId) { foundId ->
-            val idx = displayedMessages.indexOfFirst { it.id == foundId }
+            val idx = latestDisplayedMessages.indexOfFirst { it.id == foundId }
             if (idx >= 0) {
               scope.launch {
                 listState.animateScrollToItem(idx)
@@ -2440,8 +2449,9 @@ fun ChatDetailScreen(
         if (state.contacts.isEmpty()) {
           Text("مخاطبی در دفترچه شما ثبت نشده است.")
         } else {
+          val uniqueContacts = remember(state.contacts) { state.contacts.distinctBy { it.id } }
           LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
-            items(state.contacts, key = { it.id }) { contact ->
+            items(uniqueContacts, key = { it.id }) { contact ->
               ListItem(
                 headlineContent = { Text(contact.customName ?: contact.fullName) },
                 supportingContent = {
@@ -3238,11 +3248,12 @@ fun ChatDetailScreen(
         } else if (pv == null || pv.options.all { it.voters.isEmpty() }) {
           Text("هنوز رأی عمومی ثبت نشده است.")
         } else {
+          val uniqueOptions = remember(pv.options) { pv.options.distinctBy { it.index } }
           LazyColumn(
             modifier = Modifier.heightIn(max = 360.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            items(pv.options, key = { it.index }) { opt ->
+            items(uniqueOptions, key = { it.index }) { opt ->
               Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                   text = "${opt.text} (${Formatters.formatInt(opt.voters.size)})",
@@ -3338,7 +3349,6 @@ private fun ChatBottomFloatingBadges(
   showScrollToBottom: Boolean,
   pendingNewCount: Int,
   listState: androidx.compose.foundation.lazy.LazyListState,
-  displayedMessages: List<MessageDto>,
   scope: CoroutineScope,
   onJumpToMessage: (Long) -> Unit,
   onScrollToBottom: () -> Unit,
@@ -5428,11 +5438,12 @@ private fun ForwardMessagesBottomSheet(
           )
         }
       } else {
+        val uniqueFiltered = remember(filteredChats) { filteredChats.distinctBy { it.id } }
         LazyColumn(
           modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
           contentPadding = PaddingValues(vertical = 4.dp),
         ) {
-          items(filteredChats, key = { it.id }) { targetChat ->
+          items(uniqueFiltered, key = { it.id }) { targetChat ->
             val isSavedChat = targetChat.isSavedChat()
             val subtitle =
               when {

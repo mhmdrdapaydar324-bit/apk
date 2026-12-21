@@ -559,6 +559,21 @@ object Formatters {
       else -> input
     }
   }
+
+  fun toEnglishDigits(input: String): String {
+    val sb = StringBuilder(input.length)
+    for (ch in input) {
+      when (ch) {
+        in '\u06F0'..'\u06F9' -> sb.append(('0'.code + (ch.code - 0x06F0)).toChar())
+        in '\u0660'..'\u0669' -> sb.append(('0'.code + (ch.code - 0x0660)).toChar())
+        else -> sb.append(ch)
+      }
+    }
+    return sb.toString()
+  }
+
+  fun normalizePhoneInput(input: String): String =
+    toEnglishDigits(input).replace(Regex("[\\s\\-()\\u200C\\u200E\\u200F]+"), "").trim()
 }
 
 fun ChatDto.isSupportBotChat(): Boolean =

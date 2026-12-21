@@ -23,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
@@ -189,7 +190,17 @@ fun PremiumYellowBadge(size: Dp = 16.dp) {
   )
 }
 
-private val dataUriBitmapCache = LruCache<String, ImageBitmap>(64)
+private val dataUriBitmapCache =
+  object : LruCache<String, ImageBitmap>(12 * 1024) {
+    override fun sizeOf(key: String, value: ImageBitmap): Int {
+      val kb = ((value.width.toLong() * value.height.toLong() * 4L) / 1024L).toInt()
+      return kb.coerceAtLeast(1)
+    }
+  }
+
+fun clearDataUriBitmapCache() {
+  dataUriBitmapCache.evictAll()
+}
 
 fun decodeDataUriImageBitmap(url: String?): ImageBitmap? {
   if (url == null || !url.startsWith("data:image/", ignoreCase = true)) return null
@@ -892,6 +903,7 @@ fun CardinalSoftTextField(
   trailingContent: (@Composable () -> Unit)? = null,
   visualTransformation: VisualTransformation = VisualTransformation.None,
   keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+  keyboardActions: KeyboardActions = KeyboardActions.Default,
   isError: Boolean = false,
   errorText: String? = null,
   singleLine: Boolean = true,
@@ -950,6 +962,7 @@ fun CardinalSoftTextField(
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             visualTransformation = visualTransformation,
             keyboardOptions = keyboardOptions,
+            keyboardActions = keyboardActions,
             modifier = Modifier.fillMaxWidth(),
           )
         }

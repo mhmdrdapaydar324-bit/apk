@@ -174,9 +174,10 @@ fun HomeScreen(
     viewModel.clearGlobalSearch()
   }
 
-  BackHandler(enabled = isSelectionMode) { selectedChatIds = emptySet() }
-  BackHandler(enabled = !isSelectionMode && isSearchOpen) { closeSearch() }
-  BackHandler(enabled = !isSelectionMode && !isSearchOpen && uiMeta.showArchived) { viewModel.setShowArchived(false) }
+  BackHandler(enabled = drawerState.isOpen) { scope.launch { drawerState.close() } }
+  BackHandler(enabled = !drawerState.isOpen && isSelectionMode) { selectedChatIds = emptySet() }
+  BackHandler(enabled = !drawerState.isOpen && !isSelectionMode && isSearchOpen) { closeSearch() }
+  BackHandler(enabled = !drawerState.isOpen && !isSelectionMode && !isSearchOpen && uiMeta.showArchived) { viewModel.setShowArchived(false) }
 
   LaunchedEffect(isSearchOpen) {
     if (isSearchOpen) {
@@ -1765,6 +1766,17 @@ private fun UnifiedGlobalSearchList(
 ) {
   val extColors = LocalCardinalColors.current
   val trimmed = query.trim()
+  val localRowActions = remember(onOpenChat) {
+    object : ChatRowActions {
+      override fun onClick(chat: ChatDto) = onOpenChat(chat.id)
+      override fun onLongClick(chat: ChatDto) {}
+      override fun onAvatarLongClick(chat: ChatDto) {}
+    }
+  }
+  val uniqueLocalChats = remember(localChats) { localChats.distinctBy { it.id } }
+  val gUsers = remember(globalResults?.users) { globalResults?.users.orEmpty().distinctBy { it.id } }
+  val gGroups = remember(globalResults?.groups) { globalResults?.groups.orEmpty().distinctBy { it.id } }
+  val gChannels = remember(globalResults?.channels) { globalResults?.channels.orEmpty().distinctBy { it.id } }
 
   LazyColumn(
     modifier = Modifier.fillMaxSize(),
@@ -1833,20 +1845,13 @@ private fun UnifiedGlobalSearchList(
       }
     }
 
-    if (localChats.isNotEmpty()) {
+    if (uniqueLocalChats.isNotEmpty()) {
       item(key = "local_header", contentType = "header") {
         SearchSectionLabel("گفت‌وگوها")
       }
-      items(localChats, key = { "loc_${it.id}" }, contentType = { "local_chat" }) { chat ->
+      items(uniqueLocalChats, key = { "loc_${it.id}" }, contentType = { "local_chat" }) { chat ->
         val peerOnline =
           chat.peer?.id?.let { onlineUsers[it]?.isOnline } ?: (chat.peer?.isOnline == true)
-        val localRowActions = remember(onOpenChat) {
-          object : ChatRowActions {
-            override fun onClick(chat: ChatDto) = onOpenChat(chat.id)
-            override fun onLongClick(chat: ChatDto) {}
-            override fun onAvatarLongClick(chat: ChatDto) {}
-          }
-        }
         ChatListRow(
           chat = chat,
           typingText = null,
@@ -1861,9 +1866,6 @@ private fun UnifiedGlobalSearchList(
       }
     }
 
-    val gUsers = globalResults?.users.orEmpty()
-    val gGroups = globalResults?.groups.orEmpty()
-    val gChannels = globalResults?.channels.orEmpty()
     if (gUsers.isNotEmpty() || gGroups.isNotEmpty() || gChannels.isNotEmpty()) {
       item(key = "global_header", contentType = "header") {
         SearchSectionLabel("نتایج سراسری")

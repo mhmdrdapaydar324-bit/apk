@@ -96,9 +96,10 @@ class ChatInfoViewModel(
                 chat = cached,
                 members = shown.ifEmpty { st.members },
                 membersTotal = maxOf(cached.memberCount, shown.size),
-                hasMoreMembers =
-                  if (fullMembersBuffer != null) fullMembersBuffer!!.size > shown.size
-                  else cached.memberCount > shown.size,
+                hasMoreMembers = run {
+                  val buf = fullMembersBuffer
+                  if (buf != null) buf.size > shown.size else cached.memberCount > shown.size
+                },
               )
             }
           }

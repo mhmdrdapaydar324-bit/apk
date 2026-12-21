@@ -12,12 +12,14 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -25,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -45,11 +48,11 @@ fun AuthScreen(viewModel: AuthViewModel) {
   val state by viewModel.uiState.collectAsStateWithLifecycle()
   val extColors = LocalCardinalColors.current
 
-  var phone by remember { mutableStateOf("") }
-  var fullName by remember { mutableStateOf("") }
-  var username by remember { mutableStateOf("") }
-  var password by remember { mutableStateOf("") }
-  var passwordVisible by remember { mutableStateOf(false) }
+  var phone by rememberSaveable { mutableStateOf("") }
+  var fullName by rememberSaveable { mutableStateOf("") }
+  var username by rememberSaveable { mutableStateOf("") }
+  var password by rememberSaveable { mutableStateOf("") }
+  var passwordVisible by rememberSaveable { mutableStateOf(false) }
 
   Scaffold(containerColor = extColors.listBackground) { innerPadding ->
     Column(
@@ -203,7 +206,7 @@ fun AuthScreen(viewModel: AuthViewModel) {
           leadingIcon = Icons.Default.PhoneAndroid,
           isError = state.fieldErrors.containsKey("phone"),
           errorText = state.fieldErrors["phone"],
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
           modifier = Modifier.heightIn(min = 52.dp).testTag("auth_phone_input"),
         )
 
@@ -220,6 +223,7 @@ fun AuthScreen(viewModel: AuthViewModel) {
               leadingIcon = Icons.Default.Person,
               isError = state.fieldErrors.containsKey("full_name"),
               errorText = state.fieldErrors["full_name"],
+              keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
               modifier = Modifier.heightIn(min = 52.dp).testTag("auth_fullname_input"),
             )
             Spacer(modifier = Modifier.height(12.dp))
@@ -234,6 +238,7 @@ fun AuthScreen(viewModel: AuthViewModel) {
               leadingIcon = Icons.Default.AlternateEmail,
               isError = state.fieldErrors.containsKey("username"),
               errorText = state.fieldErrors["username"],
+              keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
               modifier = Modifier.heightIn(min = 52.dp).testTag("auth_username_input"),
             )
           }
@@ -263,7 +268,21 @@ fun AuthScreen(viewModel: AuthViewModel) {
           },
           visualTransformation =
             if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+          keyboardActions = KeyboardActions(
+            onDone = {
+              val canSubmit =
+                !state.isLoading &&
+                  (!state.isRegisterMode || (regStatus?.isRegistrationBlocked != true))
+              if (canSubmit) {
+                if (state.isRegisterMode) {
+                  viewModel.register(phone, fullName, password, username)
+                } else {
+                  viewModel.login(phone, password)
+                }
+              }
+            }
+          ),
           isError = state.fieldErrors.containsKey("password"),
           errorText = state.fieldErrors["password"],
           modifier = Modifier.heightIn(min = 52.dp).testTag("auth_password_input"),

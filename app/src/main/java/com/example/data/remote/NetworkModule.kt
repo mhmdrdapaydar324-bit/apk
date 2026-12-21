@@ -199,7 +199,7 @@ object NetworkModule {
         original
           .newBuilder()
           .header("Accept", "application/json")
-          .header("User-Agent", "CardinalAndroid/3.5.6 (Android)")
+          .header("User-Agent", "CardinalAndroid/3.5.8 (Android)")
           .header("X-Platform", "android")
           .header("X-Device-Name", deviceName)
           .header("Cache-Control", "no-cache, no-store")
@@ -232,6 +232,7 @@ object NetworkModule {
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(25, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
         .build()
 
     return Retrofit.Builder()

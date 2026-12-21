@@ -358,7 +358,7 @@ fun ContactsScreen(
 
   val targetEdit = editingContact
   if (targetEdit != null) {
-    var customName by remember { mutableStateOf(targetEdit.customName ?: targetEdit.fullName) }
+    var customName by remember(targetEdit.id) { mutableStateOf(targetEdit.customName ?: targetEdit.fullName) }
     CardinalAlertDialog(
       onDismissRequest = { editingContact = null },
       title = { Text("ویرایش نام نمایشی مخاطب") },

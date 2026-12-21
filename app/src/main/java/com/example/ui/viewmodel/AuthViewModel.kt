@@ -44,8 +44,12 @@ class AuthViewModel(private val repo: CardinalRepository) : ViewModel() {
   }
 
   fun setMode(registerMode: Boolean) {
+    val shouldRefreshStatus = _uiState.value.registrationStatus == null
     _uiState.update {
       it.copy(isRegisterMode = registerMode, errorMessage = null, fieldErrors = emptyMap())
+    }
+    if (shouldRefreshStatus) {
+      loadServerStatus()
     }
   }
 

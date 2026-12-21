@@ -7,14 +7,15 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
@@ -23,42 +24,44 @@ import androidx.compose.ui.unit.dp
  * Returns the effective bottom IME height (in px, ALREADY excluding the navigation bar height)
  * to be consumed inside edge-to-edge layouts like UnifiedInputTray.
  *
- * Dual-source strategy:
- * 1. Primary: Jetpack Compose `WindowInsets.ime` minus `WindowInsets.navigationBars` (frame-accurate
- *    60/120fps animated IME on Android 11–16).
- * 2. MIUI / Android 10–12 Fallback: `decorView.getWindowVisibleDisplayFrame(rect)` via
- *    `ViewTreeObserver.OnGlobalLayoutListener`, ONLY active when `WindowInsets.ime` has never
- *    been reported on this view AND the Compose host view was NOT already shrunk by legacy
- *    `adjustResize` (eliminating any possibility of double-padding or stale floating insets).
+ * Zero composition-time reads of `WindowInsets.ime` / `WindowInsets.navigationBars`: callers stay
+ * completely skipped during 60/120fps keyboard animations, and only `.layout {}` / `snapshotFlow`
+ * readers react per frame.
  */
 @Composable
 fun rememberEffectiveImeOnlyBottomPx(): State<Int> {
   val density = LocalDensity.current
   val view = LocalView.current
-  val rawImePx = WindowInsets.ime.getBottom(density)
-  val rawNavPx = WindowInsets.navigationBars.getBottom(density)
-  val minKeyboardPx = with(density) { 100.dp.roundToPx() }
-  val primaryImeOnly = (rawImePx - rawNavPx).coerceAtLeast(0)
-
-  val currentRawImePx by rememberUpdatedState(rawImePx)
-  val currentRawNavPx by rememberUpdatedState(rawNavPx)
+  val imeInsets = WindowInsets.ime
+  val navInsets = WindowInsets.navigationBars
+  val minKeyboardPx = remember(density) { with(density) { 100.dp.roundToPx() } }
 
   var fallbackImeOnlyPx by remember(view) { mutableIntStateOf(0) }
   var sawNativeIme by remember(view) { mutableStateOf(false) }
-  val currentSawNativeIme by rememberUpdatedState(sawNativeIme)
 
-  SideEffect {
-    if (primaryImeOnly > 0) {
-      if (!sawNativeIme) sawNativeIme = true
-      if (fallbackImeOnlyPx != 0) fallbackImeOnlyPx = 0
+  val primaryImeOnlyState =
+    remember(imeInsets, navInsets, density) {
+      derivedStateOf {
+        (imeInsets.getBottom(density) - navInsets.getBottom(density)).coerceAtLeast(0)
+      }
+    }
+
+  LaunchedEffect(view, primaryImeOnlyState) {
+    snapshotFlow { primaryImeOnlyState.value }.collect { primary ->
+      if (primary > 0) {
+        if (!sawNativeIme) sawNativeIme = true
+        if (fallbackImeOnlyPx != 0) fallbackImeOnlyPx = 0
+      }
     }
   }
 
-  DisposableEffect(view, minKeyboardPx) {
+  DisposableEffect(view, minKeyboardPx, imeInsets, navInsets, density) {
     val rect = Rect()
     val hostLocation = IntArray(2)
     val listener = ViewTreeObserver.OnGlobalLayoutListener {
-      if (currentSawNativeIme || currentRawImePx > currentRawNavPx) {
+      val currentNavPx = navInsets.getBottom(density)
+      val currentImePx = imeInsets.getBottom(density)
+      if (sawNativeIme || currentImePx > currentNavPx) {
         if (fallbackImeOnlyPx != 0) fallbackImeOnlyPx = 0
         return@OnGlobalLayoutListener
       }
@@ -76,10 +79,10 @@ fun rememberEffectiveImeOnlyBottomPx(): State<Int> {
 
       val computed =
         if (
-          obscuredBottomPx > currentRawNavPx + minKeyboardPx &&
-          overlapWithKeyboardPx > currentRawNavPx + minKeyboardPx / 2
+          obscuredBottomPx > currentNavPx + minKeyboardPx &&
+          overlapWithKeyboardPx > currentNavPx + minKeyboardPx / 2
         ) {
-          (overlapWithKeyboardPx - currentRawNavPx).coerceAtLeast(0)
+          (overlapWithKeyboardPx - currentNavPx).coerceAtLeast(0)
         } else {
           0
         }
@@ -92,9 +95,15 @@ fun rememberEffectiveImeOnlyBottomPx(): State<Int> {
       if (view.viewTreeObserver.isAlive) {
         view.viewTreeObserver.removeOnGlobalLayoutListener(listener)
       }
+      fallbackImeOnlyPx = 0
+      sawNativeIme = false
     }
   }
 
-  val effective = if (primaryImeOnly > 0) primaryImeOnly else fallbackImeOnlyPx
-  return rememberUpdatedState(effective)
+  return remember(primaryImeOnlyState) {
+    derivedStateOf {
+      val primary = primaryImeOnlyState.value
+      if (primary > 0) primary else fallbackImeOnlyPx
+    }
+  }
 }

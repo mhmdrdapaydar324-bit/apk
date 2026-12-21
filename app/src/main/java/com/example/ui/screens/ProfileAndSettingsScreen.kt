@@ -71,6 +71,8 @@ fun ProfileAndSettingsScreen(
   val scope = rememberCoroutineScope()
 
   var sessions by remember { mutableStateOf<List<SessionDto>>(emptyList()) }
+  var isLoadingSessions by remember { mutableStateOf(false) }
+  var sessionsError by remember { mutableStateOf<String?>(null) }
   var blockedUsers by remember { mutableStateOf<List<UserDto>>(emptyList()) }
   var statusMessage by remember { mutableStateOf<String?>(null) }
   var hasNotificationPermission by remember {
@@ -93,10 +95,20 @@ fun ProfileAndSettingsScreen(
 
   fun refreshExtra() {
     scope.launch {
+      isLoadingSessions = true
+      sessionsError = null
       mainViewModel.refreshInitialData()
       hasNotificationPermission = CardinalNotificationHelper.hasNotificationPermission(context)
-      val sRes = repo.getSessions()
-      if (sRes is ApiResult.Success) sessions = sRes.data.sessions.distinctBy { it.id }
+      when (val sRes = repo.getSessions()) {
+        is ApiResult.Success -> {
+          sessions = sRes.data.sessions.distinctBy { it.id }
+          sessionsError = null
+        }
+        is ApiResult.Error -> {
+          sessionsError = sRes.message.ifBlank { "خطا در بارگذاری نشست‌ها" }
+        }
+      }
+      isLoadingSessions = false
       val bRes = repo.getBlockedUsers()
       if (bRes is ApiResult.Success) blockedUsers = bRes.data.blockedUsers.distinctBy { it.id }
     }
@@ -508,6 +520,7 @@ fun ProfileAndSettingsScreen(
                     .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .clickable {
+                      clearDataUriBitmapCache()
                       scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                         val loader = coil.Coil.imageLoader(context)
                         loader.memoryCache?.clear()
@@ -791,12 +804,18 @@ fun ProfileAndSettingsScreen(
                     color = extColors.textSecondary,
                   )
                 }
-                Icon(
-                  imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                  contentDescription = null,
-                  tint = extColors.textDim,
-                  modifier = Modifier.size(20.dp),
-                )
+                Surface(
+                  color = extColors.accentSoft,
+                  shape = RoundedCornerShape(999.dp),
+                ) {
+                  Text(
+                    text = "${Formatters.formatInt(purgeDays)} روز",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = extColors.accentText,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                  )
+                }
               }
             }
             HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
@@ -819,29 +838,49 @@ fun ProfileAndSettingsScreen(
             ) {
               PrivacySelectorRow("نمایش شماره موبایل", me.phonePrivacy) { value ->
                 scope.launch {
-                  repo.updateMe(UpdateProfileRequest(phonePrivacy = value))
-                  refreshExtra()
+                  when (val res = repo.updateMe(UpdateProfileRequest(phonePrivacy = value))) {
+                    is ApiResult.Success -> {
+                      statusMessage = "تنظیم حریم خصوصی ذخیره شد."
+                      refreshExtra()
+                    }
+                    is ApiResult.Error -> statusMessage = res.message
+                  }
                 }
               }
               HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
               PrivacySelectorRow("آخرین بازدید و آنلاین بودن", me.lastSeenPrivacy) { value ->
                 scope.launch {
-                  repo.updateMe(UpdateProfileRequest(lastSeenPrivacy = value))
-                  refreshExtra()
+                  when (val res = repo.updateMe(UpdateProfileRequest(lastSeenPrivacy = value))) {
+                    is ApiResult.Success -> {
+                      statusMessage = "تنظیم حریم خصوصی ذخیره شد."
+                      refreshExtra()
+                    }
+                    is ApiResult.Error -> statusMessage = res.message
+                  }
                 }
               }
               HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
               PrivacySelectorRow("نمایش تصویر پروفایل", me.avatarPrivacy) { value ->
                 scope.launch {
-                  repo.updateMe(UpdateProfileRequest(avatarPrivacy = value))
-                  refreshExtra()
+                  when (val res = repo.updateMe(UpdateProfileRequest(avatarPrivacy = value))) {
+                    is ApiResult.Success -> {
+                      statusMessage = "تنظیم حریم خصوصی ذخیره شد."
+                      refreshExtra()
+                    }
+                    is ApiResult.Error -> statusMessage = res.message
+                  }
                 }
               }
               HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
               PrivacySelectorRow("تاریخ تولد", me.birthdayPrivacy) { value ->
                 scope.launch {
-                  repo.updateMe(UpdateProfileRequest(birthdayPrivacy = value))
-                  refreshExtra()
+                  when (val res = repo.updateMe(UpdateProfileRequest(birthdayPrivacy = value))) {
+                    is ApiResult.Success -> {
+                      statusMessage = "تنظیم حریم خصوصی ذخیره شد."
+                      refreshExtra()
+                    }
+                    is ApiResult.Error -> statusMessage = res.message
+                  }
                 }
               }
               HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
@@ -851,15 +890,25 @@ fun ProfileAndSettingsScreen(
                 currentValue = me.forwardPrivacy,
               ) { value ->
                 scope.launch {
-                  repo.updateMe(UpdateProfileRequest(forwardPrivacy = value))
-                  refreshExtra()
+                  when (val res = repo.updateMe(UpdateProfileRequest(forwardPrivacy = value))) {
+                    is ApiResult.Success -> {
+                      statusMessage = "تنظیم حریم خصوصی ذخیره شد."
+                      refreshExtra()
+                    }
+                    is ApiResult.Error -> statusMessage = res.message
+                  }
                 }
               }
               HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
               PrivacySelectorRow("افزودن به گروه و کانال", me.groupInvitePrivacy) { value ->
                 scope.launch {
-                  repo.updateMe(UpdateProfileRequest(groupInvitePrivacy = value))
-                  refreshExtra()
+                  when (val res = repo.updateMe(UpdateProfileRequest(groupInvitePrivacy = value))) {
+                    is ApiResult.Success -> {
+                      statusMessage = "تنظیم حریم خصوصی ذخیره شد."
+                      refreshExtra()
+                    }
+                    is ApiResult.Error -> statusMessage = res.message
+                  }
                 }
               }
             }
@@ -897,9 +946,32 @@ fun ProfileAndSettingsScreen(
                 }
               }
             }
-            if (sessions.isEmpty()) {
+            if (isLoadingSessions && sessions.isEmpty()) {
               Text(
                 text = "در حال بارگذاری نشست‌ها...",
+                style = MaterialTheme.typography.bodySmall,
+                color = extColors.textSecondary,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+              )
+            } else if (sessionsError != null && sessions.isEmpty()) {
+              Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Text(
+                  text = sessionsError.orEmpty(),
+                  style = MaterialTheme.typography.bodySmall,
+                  color = BannedRed,
+                  modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { refreshExtra() }) {
+                  Text("تلاش مجدد", style = MaterialTheme.typography.labelMedium)
+                }
+              }
+            } else if (!isLoadingSessions && sessions.isEmpty()) {
+              Text(
+                text = "نشست فعالی ثبت نشده است.",
                 style = MaterialTheme.typography.bodySmall,
                 color = extColors.textSecondary,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
@@ -1070,11 +1142,11 @@ fun ProfileAndSettingsScreen(
   }
 
   if (showEditProfileDialog && me != null) {
-    var fullName by remember { mutableStateOf(me.fullName) }
-    var username by remember { mutableStateOf(me.username.orEmpty()) }
-    var bio by remember { mutableStateOf(me.bio.orEmpty()) }
-    var avatarUrl by remember { mutableStateOf(me.avatarUrl.orEmpty()) }
-    var birthDate by remember { mutableStateOf(me.birthDate.orEmpty()) }
+    var fullName by remember(me.id, showEditProfileDialog) { mutableStateOf(me.fullName) }
+    var username by remember(me.id, showEditProfileDialog) { mutableStateOf(me.username.orEmpty()) }
+    var bio by remember(me.id, showEditProfileDialog) { mutableStateOf(me.bio.orEmpty()) }
+    var avatarUrl by remember(me.id, showEditProfileDialog) { mutableStateOf(me.avatarUrl.orEmpty()) }
+    var birthDate by remember(me.id, showEditProfileDialog) { mutableStateOf(me.birthDate.orEmpty()) }
 
     CardinalAlertDialog(
       onDismissRequest = { showEditProfileDialog = false },

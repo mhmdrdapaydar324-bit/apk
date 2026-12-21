@@ -81,6 +81,9 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
   private val localReadFloorUnread = ConcurrentHashMap<Long, Int>()
   @Volatile private var hasCompletedInitialSync = false
   @Volatile private var lastChatsRefreshMs = 0L
+  @Volatile private var consecutiveFailures = 0
+  @Volatile private var lastRetryAfterMs = 0L
+  @Volatile private var lastNetworkTriggerMs = 0L
 
   private fun addNotifiedMessageId(id: Long): Boolean {
     synchronized(notifiedMsgLock) {
@@ -227,6 +230,33 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
     }
   }
 
+  fun nextDelayMs(baseMs: Long, maxMs: Long): Long {
+    val failures = consecutiveFailures
+    val retryFloor = lastRetryAfterMs
+    if (failures == 0) return maxOf(baseMs, retryFloor).coerceAtMost(maxMs)
+    val shift = (failures - 1).coerceAtMost(4)
+    val expDelay = minOf(maxMs, baseMs * (1L shl shift))
+    return maxOf(expDelay, retryFloor).coerceAtMost(maxMs)
+  }
+
+  fun onNetworkAvailable() {
+    val nowElapsed = SystemClock.elapsedRealtime()
+    consecutiveFailures = 0
+    lastRetryAfterMs = 0L
+    if (!_isForeground.value) return
+    if (nowElapsed - lastNetworkTriggerMs < 1_000L) return
+    lastNetworkTriggerMs = nowElapsed
+    triggerImmediateSync()
+  }
+
+  fun triggerImmediateSync() {
+    engineScope.launch {
+      if (_isForeground.value && !repo.prefs.getToken().isNullOrBlank()) {
+        performSyncTick()
+      }
+    }
+  }
+
   fun startForegroundLoops() {
     if (foregroundSyncJob?.isActive != true) {
       foregroundSyncJob =
@@ -235,7 +265,7 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
             if (!repo.prefs.getToken().isNullOrBlank()) {
               performSyncTick()
             }
-            delay(2500L)
+            delay(nextDelayMs(baseMs = 2500L, maxMs = 25_000L))
           }
         }
     }
@@ -268,6 +298,8 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
     localPollLockUntilMs.clear()
     localReadLockUntilMs.clear()
     localReadFloorUnread.clear()
+    consecutiveFailures = 0
+    lastRetryAfterMs = 0L
     activeChatIdFlow.value = null
     _liveState.value = SyncLiveSnapshot()
   }
@@ -324,6 +356,8 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
 
       val res = repo.syncTick(if (inForeground) activeId else null)
       if (res is ApiResult.Success) {
+        consecutiveFailures = 0
+        lastRetryAfterMs = 0L
         val sync = res.data
         val nowMs = System.currentTimeMillis()
         if (
@@ -685,6 +719,12 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
                 } else state.activeAds,
             )
           if (next == state) state else next
+        }
+      } else if (res is ApiResult.Error) {
+        consecutiveFailures = (consecutiveFailures + 1).coerceAtMost(6)
+        val waitSec = res.waitSeconds
+        if (waitSec != null && waitSec > 0) {
+          lastRetryAfterMs = (waitSec * 1000L).coerceAtMost(60_000L)
         }
       }
     }

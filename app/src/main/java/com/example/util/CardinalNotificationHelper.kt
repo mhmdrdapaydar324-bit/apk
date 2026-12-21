@@ -75,8 +75,13 @@ object CardinalNotificationHelper {
     }
   }
 
+  private fun notificationIdForChat(chatId: Long): Int {
+    val raw = chatId.toInt()
+    return if (raw == 91001) 91002 else raw
+  }
+
   fun cancelChatNotification(context: Context, chatId: Long) {
-    runCatching { NotificationManagerCompat.from(context).cancel(chatId.toInt()) }
+    runCatching { NotificationManagerCompat.from(context).cancel(notificationIdForChat(chatId)) }
   }
 
   fun cancelAllNotifications(context: Context) {
@@ -134,10 +139,11 @@ object CardinalNotificationHelper {
         putExtra(EXTRA_OPEN_CHAT_ID, chatId)
       }
 
+    val notificationId = notificationIdForChat(chatId)
     val pendingIntent =
       PendingIntent.getActivity(
         context,
-        chatId.toInt(),
+        notificationId,
         intent,
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
@@ -157,7 +163,7 @@ object CardinalNotificationHelper {
         .build()
 
     try {
-      NotificationManagerCompat.from(context).notify(chatId.toInt(), notification)
+      NotificationManagerCompat.from(context).notify(notificationId, notification)
     } catch (t: Throwable) {
       Log.w("CardinalNotif", "showNewMessageNotification failed safely: ${t.message}")
     }

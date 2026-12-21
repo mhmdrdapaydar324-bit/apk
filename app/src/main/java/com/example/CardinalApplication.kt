@@ -1,6 +1,9 @@
 package com.example
 
 import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.util.Log
 import coil.Coil
@@ -25,12 +28,31 @@ class CardinalApplication : Application(), ImageLoaderFactory {
   lateinit var syncEngine: CardinalSyncEngine
     private set
 
+  private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
   override fun onCreate() {
     super.onCreate()
     Coil.setImageLoader(this)
     runCatching { CardinalNotificationHelper.ensureChannels(this) }
     repository = CardinalRepository(this)
     syncEngine = CardinalSyncEngine(repository)
+    registerNetworkCallbackSafely()
+  }
+
+  private fun registerNetworkCallbackSafely() {
+    runCatching {
+      val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+      val callback =
+        object : ConnectivityManager.NetworkCallback() {
+          override fun onAvailable(network: Network) {
+            syncEngine.onNetworkAvailable()
+          }
+        }
+      cm.registerDefaultNetworkCallback(callback)
+      networkCallback = callback
+    }.onFailure { t ->
+      Log.w("CardinalApp", "registerDefaultNetworkCallback failed safely: ${t.message}")
+    }
   }
 
   override fun newImageLoader(): ImageLoader {

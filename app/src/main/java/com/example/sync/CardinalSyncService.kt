@@ -183,7 +183,7 @@ class CardinalSyncService : Service() {
                 Log.w(TAG, "Background sync tick error ignored: ${t.message}")
               }
             }
-            delay(4000L)
+            delay(syncEngine.nextDelayMs(baseMs = 4000L, maxMs = 60_000L))
           }
         } catch (ce: CancellationException) {
           throw ce
