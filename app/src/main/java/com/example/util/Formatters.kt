@@ -621,12 +621,17 @@ data class ParsedGlassBody(
 
 object GlassButtonParser {
   private val GLASS_LINK_REGEX = Regex("""\[([^\]\n]{1,80})\]\((https?://[^\s\)\n]+)\)""")
+  private val MULTI_NEWLINE_REGEX = Regex("\n{3,}")
+  private val MULTI_WHITESPACE_REGEX = Regex("\\s+")
 
   /**
    * Parses markdown-style glass buttons `[Label](https://url)` out of message body text
    * and returns cleaned body text (stripped of matched tokens) alongside extracted buttons.
    */
   fun parse(raw: String): ParsedGlassBody {
+    if (raw.isEmpty() || !raw.contains("](")) {
+      return ParsedGlassBody(cleanText = raw.trim(), buttons = emptyList())
+    }
     val buttons = mutableListOf<GlassButton>()
     val stripped = GLASS_LINK_REGEX.replace(raw) { match ->
       val label = match.groupValues[1].trim()
@@ -640,7 +645,7 @@ object GlassButtonParser {
       stripped.lines()
         .map { it.trimEnd() }
         .joinToString("\n")
-        .replace(Regex("\n{3,}"), "\n\n")
+        .replace(MULTI_NEWLINE_REGEX, "\n\n")
         .trim()
     return ParsedGlassBody(cleanText = cleanLines, buttons = buttons)
   }
@@ -650,7 +655,7 @@ object GlassButtonParser {
     if (raw.isEmpty() || !raw.contains("](")) return raw
     return GLASS_LINK_REGEX.replace(raw) { match ->
       "🔗 ${match.groupValues[1].trim()}"
-    }.replace(Regex("\\s+"), " ").trim()
+    }.replace(MULTI_WHITESPACE_REGEX, " ").trim()
   }
 }
 

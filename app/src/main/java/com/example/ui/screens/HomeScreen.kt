@@ -772,68 +772,13 @@ fun HomeScreen(
             AnimatedVisibility(
               visible = !isSelectionMode && !isSearchOpen && !uiMeta.showArchived && safeTabItems.size >= 2,
             ) {
-              Row(
-                modifier =
-                  Modifier.fillMaxWidth()
-                    .height(46.dp)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-              ) {
-                safeTabItems.forEachIndexed { index, item ->
-                  val selected = pagerState.currentPage == index
-                  val badgeCount =
-                    when (item) {
-                      is HomeTabItem.Default -> unreadByTab[item.tab] ?: 0
-                      is HomeTabItem.Folder -> unreadByFolderId[item.folder.id] ?: 0
-                    }
-                  val itemTag =
-                    when (item) {
-                      is HomeTabItem.Default -> "filter_tab_${item.tab.name}"
-                      is HomeTabItem.Folder -> "folder_tab_${item.folder.id}"
-                    }
-                  Surface(
-                    onClick = {
-                      scope.launch { pagerState.scrollToPage(index) }
-                    },
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (selected) extColors.accentSoft else Color.Transparent,
-                    modifier = Modifier.heightIn(min = 38.dp).minimumInteractiveComponentSize().testTag(itemTag),
-                  ) {
-                    Row(
-                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                      Text(
-                        text = item.label,
-                        fontSize = 12.5.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        color = if (selected) extColors.accentText else extColors.textSecondary,
-                        maxLines = 1,
-                      )
-                      if (badgeCount > 0) {
-                        Box(
-                          modifier =
-                            Modifier.defaultMinSize(minWidth = 17.dp, minHeight = 17.dp)
-                              .clip(CircleShape)
-                              .background(if (selected) extColors.accent else extColors.mutedBadge)
-                              .padding(horizontal = 4.dp),
-                          contentAlignment = Alignment.Center,
-                        ) {
-                          Text(
-                            text = Formatters.formatInt(badgeCount),
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White,
-                          )
-                        }
-                      }
-                    }
-                  }
-                }
-              }
+              HomeFilterTabsBar(
+                tabItems = safeTabItems,
+                pagerState = pagerState,
+                unreadByTab = unreadByTab,
+                unreadByFolderId = unreadByFolderId,
+                onSelectPage = { index -> scope.launch { pagerState.scrollToPage(index) } },
+              )
             }
 
             HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
@@ -993,9 +938,18 @@ fun HomeScreen(
               null -> Unit
             }
           }
+          if (activeAd != null) {
+            LaunchedEffect(activeAd.id) {
+              viewModel.trackAdView(activeAd.id)
+            }
+            SponsoredAdBanner(
+              ad = activeAd,
+              onClick = { handleAdClick(activeAd) },
+            )
+          }
           HorizontalPager(
             state = pagerState,
-            beyondViewportPageCount = 0,
+            beyondViewportPageCount = 1,
             key = { idx -> safeTabItems.getOrNull(idx)?.stableId ?: "page_$idx" },
             modifier = Modifier.weight(1f).fillMaxWidth().testTag("home_tabs_pager"),
           ) { pageIndex ->
@@ -1011,15 +965,6 @@ fun HomeScreen(
                 ShimmerChatListPlaceholder()
               } else if (pageChats.isEmpty() && !(pageTab == ChatFilterTab.ALL && archivedChats.isNotEmpty())) {
                 Column(modifier = Modifier.fillMaxSize()) {
-                  if (activeAd != null) {
-                    LaunchedEffect("${pageItem.stableId}_ad_${activeAd.id}") {
-                      viewModel.trackAdView(activeAd.id)
-                    }
-                    SponsoredAdBanner(
-                      ad = activeAd,
-                      onClick = { handleAdClick(activeAd) },
-                    )
-                  }
                   Box(
                     modifier =
                       Modifier.weight(1f)
@@ -1104,15 +1049,6 @@ fun HomeScreen(
                       ),
                   contentPadding = PaddingValues(bottom = 88.dp),
                 ) {
-                  if (activeAd != null) {
-                    item(key = "sponsored_ad_${pageItem.stableId}_${activeAd.id}", contentType = "ad_banner") {
-                      LaunchedEffect(activeAd.id) { viewModel.trackAdView(activeAd.id) }
-                      SponsoredAdBanner(
-                        ad = activeAd,
-                        onClick = { handleAdClick(activeAd) },
-                      )
-                    }
-                  }
 
                   if (pageTab == ChatFilterTab.ALL && archivedChats.isNotEmpty()) {
                     item(key = "archived_banner", contentType = "archived_banner") {
@@ -2030,6 +1966,78 @@ private fun GlobalResultRow(
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
+      }
+    }
+  }
+}
+
+@Composable
+private fun HomeFilterTabsBar(
+  tabItems: List<HomeTabItem>,
+  pagerState: androidx.compose.foundation.pager.PagerState,
+  unreadByTab: Map<ChatFilterTab, Int>,
+  unreadByFolderId: Map<Long, Int>,
+  onSelectPage: (Int) -> Unit,
+) {
+  val extColors = LocalCardinalColors.current
+  val currentPage by remember { derivedStateOf { pagerState.currentPage } }
+  Row(
+    modifier =
+      Modifier.fillMaxWidth()
+        .height(46.dp)
+        .horizontalScroll(rememberScrollState())
+        .padding(horizontal = 8.dp, vertical = 4.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(4.dp),
+  ) {
+    tabItems.forEachIndexed { index, item ->
+      val selected = currentPage == index
+      val badgeCount =
+        when (item) {
+          is HomeTabItem.Default -> unreadByTab[item.tab] ?: 0
+          is HomeTabItem.Folder -> unreadByFolderId[item.folder.id] ?: 0
+        }
+      val itemTag =
+        when (item) {
+          is HomeTabItem.Default -> "filter_tab_${item.tab.name}"
+          is HomeTabItem.Folder -> "folder_tab_${item.folder.id}"
+        }
+      Surface(
+        onClick = { onSelectPage(index) },
+        shape = RoundedCornerShape(999.dp),
+        color = if (selected) extColors.accentSoft else Color.Transparent,
+        modifier = Modifier.heightIn(min = 38.dp).minimumInteractiveComponentSize().testTag(itemTag),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+          Text(
+            text = item.label,
+            fontSize = 12.5.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = if (selected) extColors.accentText else extColors.textSecondary,
+            maxLines = 1,
+          )
+          if (badgeCount > 0) {
+            Box(
+              modifier =
+                Modifier.defaultMinSize(minWidth = 17.dp, minHeight = 17.dp)
+                  .clip(CircleShape)
+                  .background(if (selected) extColors.accent else extColors.mutedBadge)
+                  .padding(horizontal = 4.dp),
+              contentAlignment = Alignment.Center,
+            ) {
+              Text(
+                text = Formatters.formatInt(badgeCount),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+              )
+            }
+          }
+        }
       }
     }
   }

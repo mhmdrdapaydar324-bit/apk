@@ -1,5 +1,6 @@
 package com.example.ui.theme
 
+import android.util.LruCache
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Spacer
@@ -8,14 +9,21 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Canvas
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 data class ChatThemeSpec(
@@ -183,6 +191,180 @@ object CardinalWallpapers {
     all.firstOrNull { it.key == key } ?: all.first()
 }
 
+private val wallpaperPatternCache = LruCache<String, ImageBitmap>(2)
+
+private fun isPatternedWallpaper(key: String): Boolean =
+  when (key) {
+    "doodle", "aurora", "nebula", "sakura", "ocean", "sunset", "emerald", "midnight" -> true
+    else -> false
+  }
+
+private fun getOrRenderWallpaperPattern(
+  key: String,
+  isDark: Boolean,
+  widthPx: Int,
+  heightPx: Int,
+): ImageBitmap {
+  val cacheKey = "${key}_${isDark}_${widthPx}x${heightPx}"
+  wallpaperPatternCache.get(cacheKey)?.let { return it }
+
+  val bitmap = ImageBitmap(widthPx, heightPx)
+  val canvas = Canvas(bitmap)
+  val drawScope = CanvasDrawScope()
+  val w = widthPx.toFloat()
+  val h = heightPx.toFloat()
+  val accentAlpha = if (isDark) 0.08f else 0.14f
+
+  drawScope.draw(
+    density = Density(1f),
+    layoutDirection = LayoutDirection.Ltr,
+    canvas = canvas,
+    size = Size(w, h),
+  ) {
+    when (key) {
+      "doodle" -> {
+        val tint =
+          if (isDark) Color(0xFF93C5FD).copy(alpha = 0.06f)
+          else Color(0xFF475569).copy(alpha = 0.08f)
+        val stepX = 92f
+        val stepY = 92f
+        val stroke2 = Stroke(2f)
+        val doodlePath = Path()
+        val cTop = cos(-PI / 2).toFloat()
+        val sTop = sin(-PI / 2).toFloat()
+        val cRight = cos(PI / 6).toFloat()
+        val sRight = sin(PI / 6).toFloat()
+        val cLeft = cos(5 * PI / 6).toFloat()
+        val sLeft = sin(5 * PI / 6).toFloat()
+        var row = 0
+        var y = 24f
+        while (y < h + stepY) {
+          var x = if (row % 2 == 0) 18f else 64f
+          while (x < w + stepX) {
+            when ((row + (x / stepX).toInt()) % 3) {
+              0 -> doodlePath.addOval(Rect(x - 9f, y - 9f, x + 9f, y + 9f))
+              1 -> {
+                doodlePath.moveTo(x - 8f, y - 6f)
+                doodlePath.lineTo(x + 8f, y + 6f)
+              }
+              else -> {
+                val r = 10f
+                doodlePath.moveTo(x + r * cTop, y + r * sTop)
+                doodlePath.lineTo(x + r * cRight, y + r * sRight)
+                doodlePath.lineTo(x + r * cLeft, y + r * sLeft)
+                doodlePath.close()
+              }
+            }
+            x += stepX
+          }
+          y += stepY
+          row++
+        }
+        drawPath(path = doodlePath, color = tint, style = stroke2)
+      }
+      "aurora" -> {
+        val c1 = Offset(w * 0.2f, h * 0.22f)
+        val r1 = w * 0.7f
+        val b1 = Brush.radialGradient(
+          listOf(Color(0xFF2DD4BF).copy(alpha = accentAlpha * 1.4f), Color.Transparent),
+          center = c1,
+          radius = r1.coerceAtLeast(1f),
+        )
+        val c2 = Offset(w * 0.85f, h * 0.65f)
+        val r2 = w * 0.75f
+        val b2 = Brush.radialGradient(
+          listOf(Color(0xFF818CF8).copy(alpha = accentAlpha * 1.2f), Color.Transparent),
+          center = c2,
+          radius = r2.coerceAtLeast(1f),
+        )
+        drawCircle(brush = b1, radius = r1, center = c1)
+        drawCircle(brush = b2, radius = r2, center = c2)
+      }
+      "nebula" -> {
+        val c1 = Offset(w * 0.25f, h * 0.30f)
+        val r1 = w * 0.8f
+        val b1 = Brush.radialGradient(
+          listOf(Color(0xFFA855F7).copy(alpha = if (isDark) 0.20f else 0.16f), Color.Transparent),
+          center = c1,
+          radius = r1.coerceAtLeast(1f),
+        )
+        val c2 = Offset(w * 0.82f, h * 0.74f)
+        val r2 = w * 0.72f
+        val b2 = Brush.radialGradient(
+          listOf(Color(0xFFEC4899).copy(alpha = if (isDark) 0.16f else 0.14f), Color.Transparent),
+          center = c2,
+          radius = r2.coerceAtLeast(1f),
+        )
+        val starTint = if (isDark) Color.White.copy(alpha = 0.28f) else Color(0xFF7C3AED).copy(alpha = 0.18f)
+        val starCoords = listOf(
+          0.12f to 0.11f, 0.38f to 0.08f, 0.76f to 0.14f, 0.89f to 0.28f,
+          0.18f to 0.44f, 0.64f to 0.37f, 0.51f to 0.62f, 0.14f to 0.77f,
+          0.84f to 0.56f, 0.73f to 0.86f, 0.34f to 0.89f,
+        )
+        drawCircle(brush = b1, radius = r1, center = c1)
+        drawCircle(brush = b2, radius = r2, center = c2)
+        starCoords.forEachIndexed { idx, (fx, fy) ->
+          drawCircle(color = starTint, radius = if (idx % 3 == 0) 3.2f else 2f, center = Offset(w * fx, h * fy))
+        }
+      }
+      "sakura" -> {
+        val petalTint = if (isDark) Color(0xFFF9A8D4).copy(alpha = 0.12f) else Color(0xFFF472B6).copy(alpha = 0.22f)
+        val petalTint2 = petalTint.copy(alpha = petalTint.alpha * 0.7f)
+        val petalCoords = listOf(
+          0.15f to 0.12f, 0.82f to 0.18f, 0.32f to 0.34f, 0.71f to 0.42f,
+          0.12f to 0.58f, 0.88f to 0.68f, 0.48f to 0.79f, 0.22f to 0.88f,
+          0.66f to 0.92f,
+        )
+        petalCoords.forEachIndexed { i, (fx, fy) ->
+          val r = if (i % 2 == 0) 11f else 8f
+          val p1 = Offset(w * fx, h * fy)
+          val p2 = Offset(w * fx + r * 0.8f, h * fy - r * 0.4f)
+          drawCircle(color = petalTint, radius = r, center = p1)
+          drawCircle(color = petalTint2, radius = r * 0.75f, center = p2)
+        }
+      }
+      "ocean" -> {
+        val c = Offset(w * 0.78f, h * 0.18f)
+        val r = w * 0.65f
+        val b = Brush.radialGradient(
+          listOf(Color(0xFF38BDF8).copy(alpha = accentAlpha), Color.Transparent),
+          center = c,
+          radius = r.coerceAtLeast(1f),
+        )
+        drawCircle(brush = b, radius = r, center = c)
+      }
+      "sunset" -> {
+        val c = Offset(w * 0.5f, h * 0.2f)
+        val r = w * 0.7f
+        val b = Brush.radialGradient(
+          listOf(Color(0xFFFB923C).copy(alpha = accentAlpha * 1.2f), Color.Transparent),
+          center = c,
+          radius = r.coerceAtLeast(1f),
+        )
+        drawCircle(brush = b, radius = r, center = c)
+      }
+      "emerald" -> {
+        val c = Offset(w * 0.25f, h * 0.75f)
+        val r = w * 0.7f
+        val b = Brush.radialGradient(
+          listOf(Color(0xFF34D399).copy(alpha = accentAlpha), Color.Transparent),
+          center = c,
+          radius = r.coerceAtLeast(1f),
+        )
+        drawCircle(brush = b, radius = r, center = c)
+      }
+      "midnight" -> {
+        val dot = if (isDark) Color(0xFF60A5FA).copy(alpha = 0.18f) else Color(0xFF334155).copy(alpha = 0.10f)
+        val dotCoords = listOf(0.2f to 0.16f, 0.72f to 0.11f, 0.86f to 0.41f, 0.14f to 0.62f, 0.58f to 0.81f)
+        dotCoords.forEach { (fx, fy) -> drawCircle(dot, 2.5f, Offset(w * fx, h * fy)) }
+      }
+    }
+  }
+
+  wallpaperPatternCache.put(cacheKey, bitmap)
+  return bitmap
+}
+
 @Composable
 fun ChatWallpaperBackground(
   wallpaperKey: String,
@@ -195,165 +377,24 @@ fun ChatWallpaperBackground(
   Box(
     modifier = modifier
       .fillMaxSize()
-      .graphicsLayer {}
       .background(Brush.verticalGradient(colors)),
   ) {
-    Spacer(
-      modifier =
-        Modifier.fillMaxSize().drawWithCache {
-          val w = size.width
-          val h = size.height
-          val accentAlpha = if (isDark) 0.08f else 0.14f
-
-          when (spec.key) {
-            "doodle" -> {
-              val tint =
-                if (isDark) Color(0xFF93C5FD).copy(alpha = 0.06f)
-                else Color(0xFF475569).copy(alpha = 0.08f)
-              val stepX = 92f
-              val stepY = 92f
-              val stroke2 = Stroke(2f)
-              val doodlePath = Path()
-              val cTop = cos(-PI / 2).toFloat()
-              val sTop = sin(-PI / 2).toFloat()
-              val cRight = cos(PI / 6).toFloat()
-              val sRight = sin(PI / 6).toFloat()
-              val cLeft = cos(5 * PI / 6).toFloat()
-              val sLeft = sin(5 * PI / 6).toFloat()
-              var row = 0
-              var y = 24f
-              while (y < h + stepY) {
-                var x = if (row % 2 == 0) 18f else 64f
-                while (x < w + stepX) {
-                  when ((row + (x / stepX).toInt()) % 3) {
-                    0 -> doodlePath.addOval(Rect(x - 9f, y - 9f, x + 9f, y + 9f))
-                    1 -> {
-                      doodlePath.moveTo(x - 8f, y - 6f)
-                      doodlePath.lineTo(x + 8f, y + 6f)
-                    }
-                    else -> {
-                      val r = 10f
-                      doodlePath.moveTo(x + r * cTop, y + r * sTop)
-                      doodlePath.lineTo(x + r * cRight, y + r * sRight)
-                      doodlePath.lineTo(x + r * cLeft, y + r * sLeft)
-                      doodlePath.close()
-                    }
-                  }
-                  x += stepX
-                }
-                y += stepY
-                row++
-              }
-              onDrawBehind {
-                drawPath(path = doodlePath, color = tint, style = stroke2)
-              }
+    if (isPatternedWallpaper(spec.key)) {
+      Spacer(
+        modifier =
+          Modifier.fillMaxSize().drawWithCache {
+            val w = size.width.roundToInt().coerceAtLeast(1)
+            val h = size.height.roundToInt().coerceAtLeast(1)
+            val scale = minOf(1f, 1080f / w, 2400f / h)
+            val bw = (w * scale).roundToInt().coerceAtLeast(1)
+            val bh = (h * scale).roundToInt().coerceAtLeast(1)
+            val patternBitmap = getOrRenderWallpaperPattern(spec.key, isDark, bw, bh)
+            val dstSize = IntSize(w, h)
+            onDrawBehind {
+              drawImage(image = patternBitmap, dstSize = dstSize)
             }
-            "aurora" -> {
-              val c1 = Offset(w * 0.2f, h * 0.22f)
-              val r1 = w * 0.7f
-              val b1 = Brush.radialGradient(
-                listOf(Color(0xFF2DD4BF).copy(alpha = accentAlpha * 1.4f), Color.Transparent),
-                center = c1,
-                radius = r1.coerceAtLeast(1f),
-              )
-              val c2 = Offset(w * 0.85f, h * 0.65f)
-              val r2 = w * 0.75f
-              val b2 = Brush.radialGradient(
-                listOf(Color(0xFF818CF8).copy(alpha = accentAlpha * 1.2f), Color.Transparent),
-                center = c2,
-                radius = r2.coerceAtLeast(1f),
-              )
-              onDrawBehind {
-                drawCircle(brush = b1, radius = r1, center = c1)
-                drawCircle(brush = b2, radius = r2, center = c2)
-              }
-            }
-            "nebula" -> {
-              val c1 = Offset(w * 0.25f, h * 0.30f)
-              val r1 = w * 0.8f
-              val b1 = Brush.radialGradient(
-                listOf(Color(0xFFA855F7).copy(alpha = if (isDark) 0.20f else 0.16f), Color.Transparent),
-                center = c1,
-                radius = r1.coerceAtLeast(1f),
-              )
-              val c2 = Offset(w * 0.82f, h * 0.74f)
-              val r2 = w * 0.72f
-              val b2 = Brush.radialGradient(
-                listOf(Color(0xFFEC4899).copy(alpha = if (isDark) 0.16f else 0.14f), Color.Transparent),
-                center = c2,
-                radius = r2.coerceAtLeast(1f),
-              )
-              val starTint = if (isDark) Color.White.copy(alpha = 0.28f) else Color(0xFF7C3AED).copy(alpha = 0.18f)
-              val stars = listOf(
-                0.12f to 0.11f, 0.38f to 0.08f, 0.76f to 0.14f, 0.89f to 0.28f,
-                0.18f to 0.44f, 0.64f to 0.37f, 0.51f to 0.62f, 0.14f to 0.77f,
-                0.84f to 0.56f, 0.73f to 0.86f, 0.34f to 0.89f,
-              ).mapIndexed { idx, (fx, fy) ->
-                Offset(w * fx, h * fy) to (if (idx % 3 == 0) 3.2f else 2f)
-              }
-              onDrawBehind {
-                drawCircle(brush = b1, radius = r1, center = c1)
-                drawCircle(brush = b2, radius = r2, center = c2)
-                stars.forEach { (center, rad) -> drawCircle(color = starTint, radius = rad, center = center) }
-              }
-            }
-            "sakura" -> {
-              val petalTint = if (isDark) Color(0xFFF9A8D4).copy(alpha = 0.12f) else Color(0xFFF472B6).copy(alpha = 0.22f)
-              val petalTint2 = petalTint.copy(alpha = petalTint.alpha * 0.7f)
-              val petals = listOf(
-                0.15f to 0.12f, 0.82f to 0.18f, 0.32f to 0.34f, 0.71f to 0.42f,
-                0.12f to 0.58f, 0.88f to 0.68f, 0.48f to 0.79f, 0.22f to 0.88f,
-                0.66f to 0.92f,
-              ).mapIndexed { i, (fx, fy) ->
-                val r = if (i % 2 == 0) 11f else 8f
-                Triple(Offset(w * fx, h * fy), Offset(w * fx + r * 0.8f, h * fy - r * 0.4f), r)
-              }
-              onDrawBehind {
-                petals.forEach { (p1, p2, r) ->
-                  drawCircle(color = petalTint, radius = r, center = p1)
-                  drawCircle(color = petalTint2, radius = r * 0.75f, center = p2)
-                }
-              }
-            }
-            "ocean" -> {
-              val c = Offset(w * 0.78f, h * 0.18f)
-              val r = w * 0.65f
-              val b = Brush.radialGradient(
-                listOf(Color(0xFF38BDF8).copy(alpha = accentAlpha), Color.Transparent),
-                center = c,
-                radius = r.coerceAtLeast(1f),
-              )
-              onDrawBehind { drawCircle(brush = b, radius = r, center = c) }
-            }
-            "sunset" -> {
-              val c = Offset(w * 0.5f, h * 0.2f)
-              val r = w * 0.7f
-              val b = Brush.radialGradient(
-                listOf(Color(0xFFFB923C).copy(alpha = accentAlpha * 1.2f), Color.Transparent),
-                center = c,
-                radius = r.coerceAtLeast(1f),
-              )
-              onDrawBehind { drawCircle(brush = b, radius = r, center = c) }
-            }
-            "emerald" -> {
-              val c = Offset(w * 0.25f, h * 0.75f)
-              val r = w * 0.7f
-              val b = Brush.radialGradient(
-                listOf(Color(0xFF34D399).copy(alpha = accentAlpha), Color.Transparent),
-                center = c,
-                radius = r.coerceAtLeast(1f),
-              )
-              onDrawBehind { drawCircle(brush = b, radius = r, center = c) }
-            }
-            "midnight" -> {
-              val dot = if (isDark) Color(0xFF60A5FA).copy(alpha = 0.18f) else Color(0xFF334155).copy(alpha = 0.10f)
-              val dots = listOf(0.2f to 0.16f, 0.72f to 0.11f, 0.86f to 0.41f, 0.14f to 0.62f, 0.58f to 0.81f)
-                .map { (fx, fy) -> Offset(w * fx, h * fy) }
-              onDrawBehind { dots.forEach { d -> drawCircle(dot, 2.5f, d) } }
-            }
-            else -> onDrawBehind {}
           }
-        }
-    )
+      )
+    }
   }
 }

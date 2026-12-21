@@ -117,16 +117,20 @@ class MainActivity : ComponentActivity() {
 
       LaunchedEffect(Unit) { repository.hydrateTokenFromStorage() }
 
-      LaunchedEffect(isAuthenticated) {
-        if (isAuthenticated) {
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (!CardinalNotificationHelper.hasNotificationPermission(context)) {
-              notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+      LaunchedEffect(authState) {
+        when (authState) {
+          is AuthSessionState.Authenticated -> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+              if (!CardinalNotificationHelper.hasNotificationPermission(context)) {
+                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+              }
             }
           }
-        } else {
-          runCatching { context.stopService(Intent(context, CardinalSyncService::class.java)) }
-          CardinalNotificationHelper.cancelAllNotifications(context)
+          is AuthSessionState.Unauthenticated -> {
+            runCatching { context.stopService(Intent(context, CardinalSyncService::class.java)) }
+            CardinalNotificationHelper.cancelAllNotifications(context)
+          }
+          is AuthSessionState.Loading -> Unit
         }
       }
 

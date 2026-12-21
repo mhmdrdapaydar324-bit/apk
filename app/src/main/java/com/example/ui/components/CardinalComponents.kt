@@ -37,6 +37,7 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
@@ -44,6 +45,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -116,77 +118,79 @@ fun VerifiedBadgesRow(
   }
 }
 
+private val verifiedBadgeBitmapCache = LruCache<Long, ImageBitmap>(16)
+
+private fun renderVerifiedBadgeBitmap(px: Int, isPremium: Boolean): ImageBitmap {
+  val key = (if (isPremium) 1L shl 32 else 0L) or px.toLong()
+  verifiedBadgeBitmapCache.get(key)?.let { return it }
+  val safePx = px.coerceAtLeast(1)
+  val bitmap = ImageBitmap(safePx, safePx)
+  val canvas = Canvas(bitmap)
+  val drawScope = CanvasDrawScope()
+  val drawSize = Size(safePx.toFloat(), safePx.toFloat())
+  val cx = drawSize.width / 2f
+  val cy = drawSize.height / 2f
+  val outerR = drawSize.minDimension / 2f
+  val innerR = outerR * 0.78f
+  val points = 16
+  val path = Path()
+  for (i in 0 until points) {
+    val angle = (i * 2.0 * PI / points) - PI / 2.0
+    val r = if (i % 2 == 0) outerR else innerR
+    val x = cx + (r * cos(angle)).toFloat()
+    val y = cy + (r * sin(angle)).toFloat()
+    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+  }
+  path.close()
+  val checkPath =
+    Path().apply {
+      moveTo(cx - outerR * 0.36f, cy + outerR * 0.02f)
+      lineTo(cx - outerR * 0.08f, cy + outerR * 0.30f)
+      lineTo(cx + outerR * 0.38f, cy - outerR * 0.24f)
+    }
+  val checkStroke = Stroke(width = outerR * 0.22f, cap = StrokeCap.Round)
+  drawScope.draw(
+    density = androidx.compose.ui.unit.Density(1f),
+    layoutDirection = LayoutDirection.Ltr,
+    canvas = canvas,
+    size = drawSize,
+  ) {
+    if (isPremium) {
+      val goldBrush =
+        Brush.linearGradient(
+          colors = listOf(PremiumGoldStart, PremiumGoldEnd),
+          start = Offset.Zero,
+          end = Offset(drawSize.width, drawSize.height),
+        )
+      drawPath(path = path, brush = goldBrush)
+    } else {
+      drawPath(path = path, color = VerifiedBlue)
+    }
+    drawPath(path = checkPath, color = Color.White, style = checkStroke)
+  }
+  verifiedBadgeBitmapCache.put(key, bitmap)
+  return bitmap
+}
+
 @Composable
 fun OfficialBlueBadge(size: Dp = 16.dp) {
-  Spacer(
-    modifier =
-      Modifier.size(size).drawWithCache {
-        val cx = this.size.width / 2f
-        val cy = this.size.height / 2f
-        val outerR = this.size.minDimension / 2f
-        val innerR = outerR * 0.78f
-        val points = 16
-        val path = Path()
-        for (i in 0 until points) {
-          val angle = (i * 2.0 * PI / points) - PI / 2.0
-          val r = if (i % 2 == 0) outerR else innerR
-          val x = cx + (r * cos(angle)).toFloat()
-          val y = cy + (r * sin(angle)).toFloat()
-          if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
-        }
-        path.close()
-        val checkPath =
-          Path().apply {
-            moveTo(cx - outerR * 0.36f, cy + outerR * 0.02f)
-            lineTo(cx - outerR * 0.08f, cy + outerR * 0.30f)
-            lineTo(cx + outerR * 0.38f, cy - outerR * 0.24f)
-          }
-        val checkStroke = Stroke(width = outerR * 0.22f, cap = StrokeCap.Round)
-        onDrawBehind {
-          drawPath(path = path, color = VerifiedBlue)
-          drawPath(path = checkPath, color = Color.White, style = checkStroke)
-        }
-      }
+  val px = with(LocalDensity.current) { size.roundToPx().coerceAtLeast(1) }
+  val bitmap = remember(px) { renderVerifiedBadgeBitmap(px, isPremium = false) }
+  Image(
+    bitmap = bitmap,
+    contentDescription = null,
+    modifier = Modifier.size(size),
   )
 }
 
 @Composable
 fun PremiumYellowBadge(size: Dp = 16.dp) {
-  Spacer(
-    modifier =
-      Modifier.size(size).drawWithCache {
-        val cx = this.size.width / 2f
-        val cy = this.size.height / 2f
-        val outerR = this.size.minDimension / 2f
-        val innerR = outerR * 0.78f
-        val points = 16
-        val path = Path()
-        for (i in 0 until points) {
-          val angle = (i * 2.0 * PI / points) - PI / 2.0
-          val r = if (i % 2 == 0) outerR else innerR
-          val x = cx + (r * cos(angle)).toFloat()
-          val y = cy + (r * sin(angle)).toFloat()
-          if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
-        }
-        path.close()
-        val goldBrush =
-          Brush.linearGradient(
-            colors = listOf(PremiumGoldStart, PremiumGoldEnd),
-            start = Offset.Zero,
-            end = Offset(this.size.width, this.size.height),
-          )
-        val checkPath =
-          Path().apply {
-            moveTo(cx - outerR * 0.36f, cy + outerR * 0.02f)
-            lineTo(cx - outerR * 0.08f, cy + outerR * 0.30f)
-            lineTo(cx + outerR * 0.38f, cy - outerR * 0.24f)
-          }
-        val checkStroke = Stroke(width = outerR * 0.22f, cap = StrokeCap.Round)
-        onDrawBehind {
-          drawPath(path = path, brush = goldBrush)
-          drawPath(path = checkPath, color = Color.White, style = checkStroke)
-        }
-      }
+  val px = with(LocalDensity.current) { size.roundToPx().coerceAtLeast(1) }
+  val bitmap = remember(px) { renderVerifiedBadgeBitmap(px, isPremium = true) }
+  Image(
+    bitmap = bitmap,
+    contentDescription = null,
+    modifier = Modifier.size(size),
   )
 }
 
@@ -230,14 +234,10 @@ fun decodeDataUriImageBitmap(url: String?): ImageBitmap? {
 
 @Composable
 fun rememberDataUriImageBitmap(url: String?): ImageBitmap? {
-  val isDataUri = !url.isNullOrBlank() && url.startsWith("data:image/", ignoreCase = true)
-  val cached = remember(url) { if (isDataUri) dataUriBitmapCache.get(url) else null }
-  val state = produceState<ImageBitmap?>(initialValue = cached, key1 = url) {
-    if (!isDataUri) {
-      value = null
-      return@produceState
-    }
-    if (value != null) return@produceState
+  if (url.isNullOrBlank() || !url.startsWith("data:image/", ignoreCase = true)) return null
+  val cached = remember(url) { dataUriBitmapCache.get(url) }
+  if (cached != null) return cached
+  val state = produceState<ImageBitmap?>(initialValue = null, key1 = url) {
     value = withContext(Dispatchers.Default) { decodeDataUriImageBitmap(url) }
   }
   return state.value
@@ -335,7 +335,12 @@ fun CardinalAvatar(
   val downloadedHeavy = LocalDownloadedHeavyAvatars.current
   val onMarkHeavyDownloaded = LocalOnMarkHeavyAvatarDownloaded.current
   val resolvedUrl = remember(avatarUrl) { Formatters.resolveMediaUrl(avatarUrl) }
-  val dataBitmap = rememberDataUriImageBitmap(resolvedUrl)
+  val dataBitmap =
+    if (!resolvedUrl.isNullOrBlank() && resolvedUrl.startsWith("data:image/", ignoreCase = true)) {
+      rememberDataUriImageBitmap(resolvedUrl)
+    } else {
+      null
+    }
   var sessionRequestedHeavyLoad by remember(resolvedUrl) { mutableStateOf(false) }
   val userRequestedHeavyLoad =
     sessionRequestedHeavyLoad || (!resolvedUrl.isNullOrBlank() && resolvedUrl in downloadedHeavy)
@@ -518,7 +523,7 @@ private fun CardinalAvatarInner(
         bitmap = dataBitmap,
         contentDescription = title,
         contentScale = ContentScale.Crop,
-        modifier = Modifier.fillMaxSize().clip(CircleShape),
+        modifier = Modifier.fillMaxSize(),
       )
     } else if (shouldLoadImage && resolvedUrl != null) {
       val decodePx = with(LocalDensity.current) { size.roundToPx().coerceAtLeast(32) }
@@ -537,7 +542,7 @@ private fun CardinalAvatarInner(
         model = imageRequest,
         contentDescription = title,
         contentScale = ContentScale.Crop,
-        modifier = Modifier.fillMaxSize().clip(CircleShape),
+        modifier = Modifier.fillMaxSize(),
       )
     }
 
@@ -1483,12 +1488,14 @@ private val INVITE_CODE_REGEX =
     RegexOption.IGNORE_CASE,
   )
 
-fun extractInviteCodesFromBody(body: String): List<String> =
-  INVITE_CODE_REGEX.findAll(body)
+fun extractInviteCodesFromBody(body: String): List<String> {
+  if (!body.contains("join=", ignoreCase = true)) return emptyList()
+  return INVITE_CODE_REGEX.findAll(body)
     .map { AdTargetParser.trimTrailingPunctuation(it.groupValues[1]) }
     .filter { it.isNotBlank() }
     .distinct()
     .toList()
+}
 
 fun extractGlassLinksFromBody(body: String): List<Pair<String, String>> =
   com.example.util.GlassButtonParser.parse(body).buttons.map { it.label to it.url }
@@ -1735,10 +1742,7 @@ private fun RichTextParagraph(
     lineHeight = if (fontSize != TextUnit.Unspecified) (fontSize.value * 1.48f).sp else MaterialTheme.typography.bodyLarge.lineHeight,
   )
   val cleanHighlightUser = highlightUsername?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }
-  val isPlainText =
-    remember(text, cleanHighlightUser) {
-      cleanHighlightUser == null && !hasPotentialRichTokens(text)
-    }
+  val isPlainText = remember(text) { !hasPotentialRichTokens(text) }
   if (isPlainText) {
     Text(
       text = text,

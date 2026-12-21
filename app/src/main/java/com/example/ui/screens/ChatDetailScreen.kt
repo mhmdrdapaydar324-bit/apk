@@ -102,6 +102,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
@@ -146,6 +147,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -485,56 +487,76 @@ fun ChatDetailScreen(
     }
   }
 
-  val shouldLoadOlder by remember {
+  val latestState by rememberUpdatedState(state)
+  val latestViewModel by rememberUpdatedState(viewModel)
+  val shouldLoadOlderState = remember {
     derivedStateOf {
+      val s = latestState
       val layoutInfo = listState.layoutInfo
       val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-      state.hasMoreOlder &&
-        !state.isLoadingOlder &&
-        state.loadOlderError == null &&
-        lastVisible >= (state.messages.size - 4).coerceAtLeast(0) &&
-        state.messages.isNotEmpty()
+      s.hasMoreOlder &&
+        !s.isLoadingOlder &&
+        s.loadOlderError == null &&
+        lastVisible >= (s.messages.size - 4).coerceAtLeast(0) &&
+        s.messages.isNotEmpty()
     }
   }
-  LaunchedEffect(shouldLoadOlder) {
-    if (shouldLoadOlder) viewModel.loadOlderMessages()
-  }
-
-  val shouldLoadNewer by remember {
+  val shouldLoadNewerState = remember {
     derivedStateOf {
-      state.isDetachedWindow &&
-        state.hasMoreNewer &&
-        !state.isLoadingNewer &&
+      val s = latestState
+      s.isDetachedWindow &&
+        s.hasMoreNewer &&
+        !s.isLoadingNewer &&
         listState.firstVisibleItemIndex <= 3 &&
-        state.messages.isNotEmpty()
+        s.messages.isNotEmpty()
     }
   }
-  LaunchedEffect(shouldLoadNewer) {
-    if (shouldLoadNewer) viewModel.loadNewerMessages()
-  }
-
-  val isNearBottom by remember {
+  val isNearBottomState = remember {
     derivedStateOf { listState.firstVisibleItemIndex <= 2 }
   }
-  val showScrollToBottom by remember {
-    derivedStateOf { !isNearBottom || state.isDetachedWindow }
+  val showScrollToBottomState = remember {
+    derivedStateOf { !isNearBottomState.value || latestState.isDetachedWindow }
   }
   var pendingNewCount by remember(chatId) { mutableIntStateOf(0) }
   var hasDoneInitialScroll by remember(chatId) { mutableStateOf(false) }
-  var userHasScrolledAway by remember(chatId) { mutableStateOf(false) }
+  val userHasScrolledAwayRef = remember(chatId) { MutableBooleanRef(false) }
   var lastSeenNewestId by remember(chatId) { mutableStateOf<Long?>(null) }
   var lastSeenTopIds by remember(chatId) { mutableStateOf<Set<Long>>(emptySet()) }
 
   LaunchedEffect(chatId) {
-    snapshotFlow { listState.isScrollInProgress to listState.firstVisibleItemIndex }
-      .distinctUntilChanged()
-      .collect { (scrolling, firstIdx) ->
-        if (scrolling && firstIdx > 0) {
-          userHasScrolledAway = true
-        } else if (firstIdx == 0) {
-          userHasScrolledAway = false
+    launch {
+      snapshotFlow { listState.isScrollInProgress to listState.firstVisibleItemIndex }
+        .distinctUntilChanged()
+        .collect { (scrolling, firstIdx) ->
+          if (scrolling && firstIdx > 0) {
+            userHasScrolledAwayRef.value = true
+          } else if (firstIdx == 0) {
+            userHasScrolledAwayRef.value = false
+          }
         }
-      }
+    }
+    launch {
+      snapshotFlow { shouldLoadOlderState.value }
+        .distinctUntilChanged()
+        .collect { shouldLoad ->
+          if (shouldLoad) latestViewModel.loadOlderMessages()
+        }
+    }
+    launch {
+      snapshotFlow { shouldLoadNewerState.value }
+        .distinctUntilChanged()
+        .collect { shouldLoad ->
+          if (shouldLoad) latestViewModel.loadNewerMessages()
+        }
+    }
+    launch {
+      snapshotFlow { isNearBottomState.value }
+        .distinctUntilChanged()
+        .collect { nearBottom ->
+          latestViewModel.setViewportAtBottom(nearBottom)
+          if (nearBottom) pendingNewCount = 0
+        }
+    }
   }
 
   val unreadDividerMessageId =
@@ -546,11 +568,6 @@ fun ChatDetailScreen(
         .minByOrNull { it.id }
         ?.id
     }
-
-  LaunchedEffect(isNearBottom) {
-    viewModel.setViewportAtBottom(isNearBottom)
-    if (isNearBottom) pendingNewCount = 0
-  }
 
   LaunchedEffect(state.pendingScrollToMessageId, uniqueMessages) {
     val targetId = state.pendingScrollToMessageId ?: return@LaunchedEffect
@@ -587,7 +604,7 @@ fun ChatDetailScreen(
         }
         unreadIdx >= 0 -> listState.scrollToItem(unreadIdx)
         else -> {
-          userHasScrolledAway = false
+          userHasScrolledAwayRef.value = false
           listState.scrollToItem(0)
         }
       }
@@ -616,17 +633,17 @@ fun ChatDetailScreen(
 
       if (isSendOrConfirmed) {
         pendingNewCount = 0
-        userHasScrolledAway = false
+        userHasScrolledAwayRef.value = false
         listState.animateScrollToItem(0)
       } else if (
         initialJumpMessageId == null &&
         state.sessionUnreadCount == 0 &&
-        !userHasScrolledAway
+        !userHasScrolledAwayRef.value
       ) {
         pendingNewCount = 0
         listState.scrollToItem(0)
       } else if (hasNewerIncoming) {
-        if (isNearBottom) {
+        if (isNearBottomState.value) {
           pendingNewCount = 0
           listState.animateScrollToItem(0)
         } else {
@@ -1765,15 +1782,18 @@ fun ChatDetailScreen(
       ) {
         if (state.isPreview || effectiveChatId <= 0L) return@LaunchedEffect
         snapshotFlow {
-          val layout = listState.layoutInfo
-          val maxVisibleId =
-            layout.visibleItemsInfo
-              .mapNotNull { (it.key as? Long)?.takeIf { id -> id > 0L } }
-              .maxOrNull() ?: 0L
+          if (listState.isScrollInProgress) return@snapshotFlow null
+          val visible = listState.layoutInfo.visibleItemsInfo
+          var maxVisibleId = 0L
+          for (i in visible.indices) {
+            val id = visible[i].key as? Long ?: continue
+            if (id > maxVisibleId) maxVisibleId = id
+          }
           val firstIdx =
-            layout.visibleItemsInfo.firstOrNull()?.index ?: listState.firstVisibleItemIndex
+            if (visible.isNotEmpty()) visible[0].index else listState.firstVisibleItemIndex
           maxVisibleId to firstIdx
         }
+          .filterNotNull()
           .distinctUntilChanged()
           .collectLatest { (maxVisibleId, firstIdx) ->
             if (maxVisibleId <= 0L) return@collectLatest
@@ -2027,7 +2047,26 @@ fun ChatDetailScreen(
           itemsIndexed(
             items = displayedMessages,
             key = { _, msg -> msg.id },
-            contentType = { _, msg -> msg.messageType },
+            contentType = { index, msg ->
+              val base =
+                when (msg.messageType) {
+                  "system" -> 0
+                  "text" -> 1
+                  "image" -> 2
+                  "video" -> 3
+                  "audio", "voice" -> 4
+                  "file", "document" -> 5
+                  "poll" -> 6
+                  "contact" -> 7
+                  "sticker" -> 8
+                  "deleted" -> 9
+                  else -> 10
+                }
+              val mineBit = if (msg.isMine && chat?.type != "channel") 16 else 0
+              val replyBit = if (msg.replyTo != null) 32 else 0
+              val dayBit = if (dayHeadersByIndex.getOrElse(index) { "" }.isNotEmpty()) 64 else 0
+              base or mineBit or replyBit or dayBit
+            },
           ) { index, msg ->
             val dayLabel = dayHeadersByIndex.getOrElse(index) { "" }
             val isFirstInGroup = firstInGroupByIndex.getOrElse(index) { true }
@@ -2137,6 +2176,7 @@ fun ChatDetailScreen(
                 isSelected = msg.id in selectedMessageIds,
                 isHighlighted = highlightedMessageId == msg.id,
                 highlightUsername = hoistedHighlightUsername,
+                coroutineScope = scope,
                 actions = bubbleActions,
               )
             }
@@ -2176,7 +2216,7 @@ fun ChatDetailScreen(
         isPreview = state.isPreview,
         isDetachedWindow = state.isDetachedWindow,
         hasSearchResults = state.searchResults != null,
-        showScrollToBottom = showScrollToBottom,
+        showScrollToBottomState = showScrollToBottomState,
         pendingNewCount = pendingNewCount,
         listState = listState,
         scope = scope,
@@ -3346,7 +3386,7 @@ private fun ChatBottomFloatingBadges(
   isPreview: Boolean,
   isDetachedWindow: Boolean,
   hasSearchResults: Boolean,
-  showScrollToBottom: Boolean,
+  showScrollToBottomState: State<Boolean>,
   pendingNewCount: Int,
   listState: androidx.compose.foundation.lazy.LazyListState,
   scope: CoroutineScope,
@@ -3386,15 +3426,24 @@ private fun ChatBottomFloatingBadges(
 
   LaunchedEffect(effectiveChatId, isPreview, chat?.type, unreadMentionIds) {
     if (isPreview || chat?.type != "group" || unreadMentionIds.isEmpty()) return@LaunchedEffect
+    val unreadMentionSet = unreadMentionIds.toHashSet()
     snapshotFlow {
-      listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? Long }.toSet()
+      if (listState.isScrollInProgress) return@snapshotFlow null
+      val visible = listState.layoutInfo.visibleItemsInfo
+      var newestVisibleMentionId = -1L
+      for (i in visible.indices) {
+        val id = visible[i].key as? Long ?: continue
+        if (id in unreadMentionSet && id > newestVisibleMentionId) {
+          newestVisibleMentionId = id
+        }
+      }
+      if (newestVisibleMentionId > 0L) newestVisibleMentionId else 0L
     }
+      .filterNotNull()
       .distinctUntilChanged()
       .debounce(350L)
-      .collect { visibleIds ->
-        val matchedIds = unreadMentionIds.filter { it in visibleIds }
-        val newestVisibleMentionId = matchedIds.maxOrNull()
-        if (newestVisibleMentionId != null) {
+      .collect { newestVisibleMentionId ->
+        if (newestVisibleMentionId > 0L) {
           mainViewModel.markMentionRead(effectiveChatId, newestVisibleMentionId)
         }
       }
@@ -3404,13 +3453,24 @@ private fun ChatBottomFloatingBadges(
     if (isPreview || (chat?.type != "private" && chat?.type != "group") || unreadReactionIds.isEmpty()) {
       return@LaunchedEffect
     }
+    val unreadReactionSet = unreadReactionIds.toHashSet()
     snapshotFlow {
-      listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? Long }.toSet()
+      if (listState.isScrollInProgress) return@snapshotFlow null
+      val visible = listState.layoutInfo.visibleItemsInfo
+      var matched: MutableList<Long>? = null
+      for (i in visible.indices) {
+        val id = visible[i].key as? Long ?: continue
+        if (id in unreadReactionSet) {
+          if (matched == null) matched = ArrayList(4)
+          matched.add(id)
+        }
+      }
+      matched?.toList() ?: emptyList()
     }
+      .filterNotNull()
       .distinctUntilChanged()
       .debounce(350L)
-      .collect { visibleIds ->
-        val matchedIds = unreadReactionIds.filter { it in visibleIds }
+      .collect { matchedIds ->
         if (matchedIds.isNotEmpty()) {
           mainViewModel.markReactionRead(effectiveChatId, messageIds = matchedIds)
         }
@@ -3517,7 +3577,7 @@ private fun ChatBottomFloatingBadges(
     }
 
     androidx.compose.animation.AnimatedVisibility(
-      visible = (showScrollToBottom || pendingNewCount > 0) && !hasSearchResults,
+      visible = (showScrollToBottomState.value || pendingNewCount > 0) && !hasSearchResults,
       enter = fadeIn(),
       exit = fadeOut(),
     ) {
@@ -3594,6 +3654,8 @@ private fun ImeHeightObserver(
     }
   }
 }
+
+private class MutableBooleanRef(var value: Boolean = false)
 
 @Composable
 private fun UnifiedInputTray(
@@ -3694,32 +3756,31 @@ private fun MessageBubbleItem(
   isSelected: Boolean = false,
   isHighlighted: Boolean = false,
   highlightUsername: String? = null,
+  coroutineScope: CoroutineScope,
   actions: MessageBubbleActions,
 ) {
   val extColors = LocalCardinalColors.current
   val bubbleHaptic = LocalHapticFeedback.current
-  val coroutineScope = rememberCoroutineScope()
   var heartBurstTrigger by remember(message.id) { mutableIntStateOf(0) }
-  val onMenuClick = { actions.onMenuClick(message) }
-  val onEnterSelection = { actions.onEnterSelection(message) }
-  val onToggleSelect = { actions.onToggleSelect(message) }
-  val onSwipeReply = { actions.onSwipeReply(message) }
-  val onReplyQuoteClick: (Long) -> Unit = { actions.onReplyQuoteClick(it) }
-  val onReactionToggle: (String) -> Unit = { actions.onReactionToggle(message.id, it) }
-  val onQuickReact: (() -> Unit)? = if (canQuickReact) ({ actions.onQuickReact(message) }) else null
-  val onQuickForward: (() -> Unit)? = if (canQuickForward) ({ actions.onQuickForward(message) }) else null
-  val onUsernameClick: (String) -> Unit = { actions.onUsernameClick(it) }
-  val onPermalinkClick: (String, Long) -> Unit = { h, p -> actions.onPermalinkClick(h, p) }
-  val onForwardedFromClick: (com.example.data.model.ForwardInfoDto) -> Unit = { actions.onForwardedFromClick(it) }
-  val onHashtagClick: (String) -> Unit = { actions.onHashtagClick(it) }
-  val onInviteCodeClick: (String) -> Unit = { actions.onInviteCodeClick(it) }
-  val onUrlClick: (String) -> Unit = { actions.onUrlClick(it) }
-  val onContactClick: (Long) -> Unit = { actions.onContactClick(it) }
-  val onSenderClick: (Long) -> Unit = { actions.onSenderClick(it) }
-  val onSeenByClick: () -> Unit = { actions.onSeenByClick(message.id) }
-  val onVotePoll: (List<Int>) -> Unit = { actions.onVotePoll(message.id, it) }
-  val onViewPollVoters: () -> Unit = { actions.onViewPollVoters(message.id) }
-  val onClosePoll: () -> Unit = { actions.onClosePoll(message.id) }
+  val formattedTime = remember(message.createdAt) { Formatters.formatMessageTime(message.createdAt) }
+  val onMenuClick = remember(message, actions) { { actions.onMenuClick(message) } }
+  val onEnterSelection = remember(message, actions) { { actions.onEnterSelection(message) } }
+  val onToggleSelect = remember(message, actions) { { actions.onToggleSelect(message) } }
+  val onSwipeReply = remember(message, actions) { { actions.onSwipeReply(message) } }
+  val onQuickReact: (() -> Unit)? =
+    remember(canQuickReact, message, actions) {
+      if (canQuickReact) ({ actions.onQuickReact(message) }) else null
+    }
+  val onQuickForward: (() -> Unit)? =
+    remember(canQuickForward, message, actions) {
+      if (canQuickForward) ({ actions.onQuickForward(message) }) else null
+    }
+  val onSeenByClick = remember(message.id, actions) { { actions.onSeenByClick(message.id) } }
+  val onVotePoll: (List<Int>) -> Unit = remember(message.id, actions) { { actions.onVotePoll(message.id, it) } }
+  val onViewPollVoters = remember(message.id, actions) { { actions.onViewPollVoters(message.id) } }
+  val onClosePoll = remember(message.id, actions) { { actions.onClosePoll(message.id) } }
+  val onReactionToggle: (String) -> Unit = remember(message.id, actions) { { actions.onReactionToggle(message.id, it) } }
+  val latestOnSwipeReply by rememberUpdatedState(onSwipeReply)
 
   if (message.messageType == "system") {
     Box(
@@ -3759,10 +3820,15 @@ private fun MessageBubbleItem(
   val haptic = LocalHapticFeedback.current
   val triggerPx = remember(density) { with(density) { 54.dp.toPx() } }
   val maxDragPx = remember(density) { with(density) { 82.dp.toPx() } }
-  var swipeOffsetPx by remember(message.id) { mutableFloatStateOf(0f) }
-  var swipeResetJob by remember(message.id) { mutableStateOf<Job?>(null) }
-  val showReplyBadge by remember(message.id) { derivedStateOf { swipeOffsetPx < -2f } }
-  val isReplyTriggered by remember(message.id, triggerPx) {
+  var swipeOffsetPx by remember { mutableFloatStateOf(0f) }
+  var swipeResetJob by remember { mutableStateOf<Job?>(null) }
+  LaunchedEffect(message.id) {
+    swipeResetJob?.cancel()
+    swipeResetJob = null
+    swipeOffsetPx = 0f
+  }
+  val showReplyBadge by remember { derivedStateOf { swipeOffsetPx < -2f } }
+  val isReplyTriggered by remember(triggerPx) {
     derivedStateOf { swipeOffsetPx <= -triggerPx }
   }
 
@@ -3839,7 +3905,7 @@ private fun MessageBubbleItem(
         .let { base ->
         if (!allowSwipeReply) base
         else
-          base.pointerInput(message.id, allowSwipeReply) {
+          base.pointerInput(allowSwipeReply) {
             val touchSlop = viewConfiguration.touchSlop
             awaitEachGesture {
               val down = awaitFirstDown(requireUnconsumed = false)
@@ -3893,7 +3959,7 @@ private fun MessageBubbleItem(
                           }
                         }
                       if (shouldTrigger) {
-                        onSwipeReply()
+                        latestOnSwipeReply()
                       }
                       break
                     }
@@ -3973,7 +4039,7 @@ private fun MessageBubbleItem(
     }
 
   Row(
-    modifier = Modifier.fillMaxWidth().graphicsLayer { translationX = swipeOffsetPx },
+    modifier = Modifier.fillMaxWidth().offset { IntOffset(swipeOffsetPx.roundToInt(), 0) },
     verticalAlignment = Alignment.CenterVertically,
   ) {
     if (isSelectionMode && isSelectable) {
@@ -4124,7 +4190,7 @@ private fun MessageBubbleItem(
                 modifier =
                   Modifier.padding(bottom = 2.dp)
                     .clip(RoundedCornerShape(4.dp))
-                    .clickable { onSenderClick(message.sender.id) },
+                    .clickable { actions.onSenderClick(message.sender.id) },
               ) {
                 Text(
                   text = message.sender.fullName,
@@ -4154,9 +4220,7 @@ private fun MessageBubbleItem(
               modifier =
                 Modifier.padding(bottom = 4.dp)
                   .clip(RoundedCornerShape(6.dp))
-                  .clickable(enabled = onForwardedFromClick != null) {
-                    onForwardedFromClick?.invoke(ff)
-                  }
+                  .clickable { actions.onForwardedFromClick(ff) }
                   .padding(horizontal = 2.dp, vertical = 1.dp),
             ) {
               Icon(
@@ -4184,7 +4248,7 @@ private fun MessageBubbleItem(
                 Modifier.fillMaxWidth()
                   .padding(bottom = 4.dp)
                   .clip(RoundedCornerShape(7.dp))
-                  .clickable { onReplyQuoteClick(message.replyTo.id) },
+                  .clickable { actions.onReplyQuoteClick(message.replyTo.id) },
             ) {
               Row(
                 modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
@@ -4274,14 +4338,14 @@ private fun MessageBubbleItem(
                           modifier =
                             Modifier.minimumInteractiveComponentSize()
                               .clip(RoundedCornerShape(6.dp))
-                              .clickable { onUsernameClick(c.username) }
+                              .clickable { actions.onUsernameClick(c.username) }
                               .padding(vertical = 2.dp),
                         )
                       }
                     }
                   }
                   FilledTonalButton(
-                    onClick = { onContactClick(c.userId) },
+                    onClick = { actions.onContactClick(c.userId) },
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
                   ) {
@@ -4340,11 +4404,11 @@ private fun MessageBubbleItem(
                   linkColor = linkColor,
                   fontSize = messageFontSizeSp.sp,
                   highlightUsername = highlightUsername,
-                  onUsernameClick = onUsernameClick,
-                  onHashtagClick = onHashtagClick,
-                  onPermalinkClick = onPermalinkClick,
-                  onInviteCodeClick = onInviteCodeClick,
-                  onUrlClick = onUrlClick,
+                  onUsernameClick = actions::onUsernameClick,
+                  onHashtagClick = actions::onHashtagClick,
+                  onPermalinkClick = actions::onPermalinkClick,
+                  onInviteCodeClick = actions::onInviteCodeClick,
+                  onUrlClick = actions::onUrlClick,
                   onPlainTextClick = { if (isSelectionMode) onToggleSelect() else onMenuClick() },
                   onLongPress = { if (isSelectionMode) onToggleSelect() else onEnterSelection() },
                   onDoubleTap =
@@ -4391,7 +4455,7 @@ private fun MessageBubbleItem(
                       )
                     }
                     FilledTonalButton(
-                      onClick = { onInviteCodeClick(code) },
+                      onClick = { actions.onInviteCodeClick(code) },
                       shape = RoundedCornerShape(10.dp),
                       contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                       modifier = Modifier.heightIn(min = 38.dp),
@@ -4407,7 +4471,7 @@ private fun MessageBubbleItem(
                 glassButtons.forEach { btn ->
                   Spacer(modifier = Modifier.height(6.dp))
                   Surface(
-                    onClick = { onUrlClick(btn.url) },
+                    onClick = { actions.onUrlClick(btn.url) },
                     color =
                       if (isMine) extColors.outgoingReplyBg
                       else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
@@ -4512,7 +4576,7 @@ private fun MessageBubbleItem(
                   horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                   Text(
-                    text = Formatters.formatMessageTime(message.createdAt),
+                    text = formattedTime,
                     style = MaterialTheme.typography.labelSmall,
                     color = Color.White,
                   )
@@ -4544,7 +4608,7 @@ private fun MessageBubbleItem(
               }
             } else {
               Text(
-                text = Formatters.formatMessageTime(message.createdAt),
+                text = formattedTime,
                 style = MaterialTheme.typography.labelSmall,
                 color = metaColor,
               )
@@ -4647,7 +4711,7 @@ private fun MessageBubbleItem(
             ),
             size = 32.dp,
             modifier = Modifier.testTag("group_sender_avatar_${message.sender.id}"),
-            onClick = { onSenderClick(message.sender.id) },
+            onClick = { actions.onSenderClick(message.sender.id) },
           )
         }
       } else {
