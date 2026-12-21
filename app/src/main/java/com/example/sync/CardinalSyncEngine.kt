@@ -78,6 +78,7 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
   private val localReactionLockUntilMs = ConcurrentHashMap<Long, Long>()
   private val localPollLockUntilMs = ConcurrentHashMap<Long, Long>()
   private val localReadLockUntilMs = ConcurrentHashMap<Long, Long>()
+  private val localReadFloorUnread = ConcurrentHashMap<Long, Int>()
   @Volatile private var hasCompletedInitialSync = false
   @Volatile private var lastChatsRefreshMs = 0L
 
@@ -208,9 +209,8 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
 
   fun applyLocalReadCursor(chatId: Long, unreadCount: Int) {
     val safeUnread = unreadCount.coerceAtLeast(0)
-    if (safeUnread == 0) {
-      localReadLockUntilMs[chatId] = SystemClock.elapsedRealtime() + 4_500L
-    }
+    localReadLockUntilMs[chatId] = SystemClock.elapsedRealtime() + 4_500L
+    localReadFloorUnread[chatId] = safeUnread
     _liveState.update { state ->
       val nextOverrides = state.unreadOverrides.toMutableMap().apply {
         put(chatId, safeUnread)
@@ -267,6 +267,7 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
     localReactionLockUntilMs.clear()
     localPollLockUntilMs.clear()
     localReadLockUntilMs.clear()
+    localReadFloorUnread.clear()
     activeChatIdFlow.value = null
     _liveState.value = SyncLiveSnapshot()
   }
@@ -616,18 +617,21 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
                   if (lockUntil != null && lockUntil > nowElapsed) {
                     if (cid in incomingChatIdsWithNewMsg) {
                       localReadLockUntilMs.remove(cid)
+                      localReadFloorUnread.remove(cid)
                       mergedUnread[cid] = serverCount
-                    } else if ((state.unreadOverrides[cid] ?: 0) == 0 && serverCount > 0) {
-                      mergedUnread[cid] = 0
                     } else {
-                      mergedUnread[cid] = serverCount
+                      val floor = localReadFloorUnread[cid]
+                      mergedUnread[cid] = if (floor != null) minOf(serverCount, floor) else serverCount
                     }
                   } else {
                     if (lockUntil != null) expiredLocks.add(cid)
                     mergedUnread[cid] = serverCount
                   }
                 }
-                expiredLocks.forEach { localReadLockUntilMs.remove(it) }
+                expiredLocks.forEach {
+                  localReadLockUntilMs.remove(it)
+                  localReadFloorUnread.remove(it)
+                }
                 if (state.unreadOverrides == mergedUnread) state.unreadOverrides
                 else mergedUnread
               },

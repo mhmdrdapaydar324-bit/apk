@@ -432,7 +432,10 @@ class MainViewModel(
     val matchedChat = if (chatId > 0L) st.chats.firstOrNull { it.id == chatId } else null
     val peerId = matchedChat?.peer?.id
     val typing = if (chatId > 0L) st.typingByChat[chatId] ?: matchedChat?.typingUsers else null
-    val typingText = typing?.firstOrNull()?.fullName?.takeIf { it.isNotBlank() }?.let { "$it در حال نوشتن..." }
+    val typingText =
+      typing?.firstOrNull()?.fullName?.takeIf { it.isNotBlank() }?.let {
+        "${Formatters.bidiIsolate(it)} در حال نوشتن..."
+      }
     return ChatHeaderLiveSlice(
       typingDisplayText = typingText,
       peerOnlineStatus = if (peerId != null) st.onlineUsers[peerId] else null,

@@ -228,7 +228,6 @@ fun SearchAndDiscoverScreen(
     LazyColumn(
       modifier = Modifier.fillMaxSize().padding(innerPadding),
       contentPadding = PaddingValues(vertical = 10.dp),
-      verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
       if (Formatters.isValidAsciiHandle(query)) {
         item(key = "resolve_btn", contentType = "action") {
@@ -242,7 +241,7 @@ fun SearchAndDiscoverScreen(
               ),
             modifier =
               Modifier.fillMaxWidth()
-                .padding(horizontal = 14.dp)
+                .padding(start = 14.dp, end = 14.dp, bottom = 12.dp)
                 .heightIn(min = 48.dp)
                 .testTag("discover_resolve_btn"),
           ) {
@@ -254,7 +253,11 @@ fun SearchAndDiscoverScreen(
       }
 
       if (isLoading && users.isEmpty() && groups.isEmpty() && channels.isEmpty()) {
-        item(key = "shimmer", contentType = "loading") { ShimmerChatListPlaceholder(count = 6) }
+        item(key = "shimmer", contentType = "loading") {
+          Box(modifier = Modifier.padding(bottom = 12.dp)) {
+            ShimmerChatListPlaceholder(count = 6)
+          }
+        }
       }
 
       if (!errorMsg.isNullOrBlank()) {
@@ -263,7 +266,7 @@ fun SearchAndDiscoverScreen(
             text = errorMsg.orEmpty(),
             color = BannedRed,
             style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.padding(horizontal = 16.dp),
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
           )
         }
       }
@@ -352,16 +355,21 @@ fun SearchAndDiscoverScreen(
 
       if (groups.isNotEmpty() && selectedFilter != DiscoverFilter.CHANNEL) {
         item(key = "hdr_groups", contentType = "section_header") {
-          Text(
-            text = "گروه‌های عمومی",
-            style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
-            fontWeight = FontWeight.SemiBold,
-            color = extColors.accentText,
-            modifier =
-              Modifier.fillMaxWidth()
-                .background(extColors.listBackground)
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-          )
+          Column(modifier = Modifier.fillMaxWidth()) {
+            if (users.isNotEmpty() && selectedFilter == DiscoverFilter.ALL) {
+              Spacer(modifier = Modifier.height(12.dp))
+            }
+            Text(
+              text = "گروه‌های عمومی",
+              style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
+              fontWeight = FontWeight.SemiBold,
+              color = extColors.accentText,
+              modifier =
+                Modifier.fillMaxWidth()
+                  .background(extColors.listBackground)
+                  .padding(horizontal = 16.dp, vertical = 10.dp),
+            )
+          }
         }
         itemsIndexed(
           items = groups,
@@ -380,16 +388,24 @@ fun SearchAndDiscoverScreen(
 
       if (channels.isNotEmpty() && selectedFilter != DiscoverFilter.GROUP) {
         item(key = "hdr_channels", contentType = "section_header") {
-          Text(
-            text = "کانال‌های عمومی",
-            style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
-            fontWeight = FontWeight.SemiBold,
-            color = extColors.accentText,
-            modifier =
-              Modifier.fillMaxWidth()
-                .background(extColors.listBackground)
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-          )
+          Column(modifier = Modifier.fillMaxWidth()) {
+            if (
+              (users.isNotEmpty() && selectedFilter == DiscoverFilter.ALL) ||
+                (groups.isNotEmpty() && selectedFilter != DiscoverFilter.CHANNEL)
+            ) {
+              Spacer(modifier = Modifier.height(12.dp))
+            }
+            Text(
+              text = "کانال‌های عمومی",
+              style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
+              fontWeight = FontWeight.SemiBold,
+              color = extColors.accentText,
+              modifier =
+                Modifier.fillMaxWidth()
+                  .background(extColors.listBackground)
+                  .padding(horizontal = 16.dp, vertical = 10.dp),
+            )
+          }
         }
         itemsIndexed(
           items = channels,

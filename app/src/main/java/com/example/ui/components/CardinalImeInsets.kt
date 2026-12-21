@@ -7,9 +7,11 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -25,9 +27,9 @@ import androidx.compose.ui.unit.dp
  * 1. Primary: Jetpack Compose `WindowInsets.ime` minus `WindowInsets.navigationBars` (frame-accurate
  *    60/120fps animated IME on Android 11–16).
  * 2. MIUI / Android 10–12 Fallback: `decorView.getWindowVisibleDisplayFrame(rect)` via
- *    `ViewTreeObserver.OnGlobalLayoutListener`, ONLY active when `WindowInsets.ime == 0` AND
- *    the Compose host view was NOT already shrunk by legacy `adjustResize` (eliminating any
- *    possibility of double-padding).
+ *    `ViewTreeObserver.OnGlobalLayoutListener`, ONLY active when `WindowInsets.ime` has never
+ *    been reported on this view AND the Compose host view was NOT already shrunk by legacy
+ *    `adjustResize` (eliminating any possibility of double-padding or stale floating insets).
  */
 @Composable
 fun rememberEffectiveImeOnlyBottomPx(): State<Int> {
@@ -36,17 +38,27 @@ fun rememberEffectiveImeOnlyBottomPx(): State<Int> {
   val rawImePx = WindowInsets.ime.getBottom(density)
   val rawNavPx = WindowInsets.navigationBars.getBottom(density)
   val minKeyboardPx = with(density) { 100.dp.roundToPx() }
+  val primaryImeOnly = (rawImePx - rawNavPx).coerceAtLeast(0)
 
   val currentRawImePx by rememberUpdatedState(rawImePx)
   val currentRawNavPx by rememberUpdatedState(rawNavPx)
 
   var fallbackImeOnlyPx by remember(view) { mutableIntStateOf(0) }
+  var sawNativeIme by remember(view) { mutableStateOf(false) }
+  val currentSawNativeIme by rememberUpdatedState(sawNativeIme)
+
+  SideEffect {
+    if (primaryImeOnly > 0) {
+      if (!sawNativeIme) sawNativeIme = true
+      if (fallbackImeOnlyPx != 0) fallbackImeOnlyPx = 0
+    }
+  }
 
   DisposableEffect(view, minKeyboardPx) {
     val rect = Rect()
     val hostLocation = IntArray(2)
     val listener = ViewTreeObserver.OnGlobalLayoutListener {
-      if (currentRawImePx > currentRawNavPx) {
+      if (currentSawNativeIme || currentRawImePx > currentRawNavPx) {
         if (fallbackImeOnlyPx != 0) fallbackImeOnlyPx = 0
         return@OnGlobalLayoutListener
       }
@@ -83,7 +95,6 @@ fun rememberEffectiveImeOnlyBottomPx(): State<Int> {
     }
   }
 
-  val primaryImeOnly = (rawImePx - rawNavPx).coerceAtLeast(0)
   val effective = if (primaryImeOnly > 0) primaryImeOnly else fallbackImeOnlyPx
   return rememberUpdatedState(effective)
 }

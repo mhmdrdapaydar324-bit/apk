@@ -257,8 +257,10 @@ class ChatInfoViewModel(
     val requestedFilter = st.mediaFilter
     mediaRequestInFlight = true
     _uiState.update { it.copy(isLoadingMoreMedia = true) }
-    viewModelScope.launch {
-      try {
+    mediaLoadJob =
+      viewModelScope.launch {
+        val currentJob = coroutineContext[Job]
+        try {
         when (val res = repo.getChatMedia(chatId, requestedFilter, limit = pageSize, beforeId = beforeId)) {
           is ApiResult.Success -> {
             if (_uiState.value.mediaFilter != requestedFilter) return@launch
@@ -286,7 +288,7 @@ class ChatInfoViewModel(
           }
         }
       } finally {
-        mediaRequestInFlight = false
+        if (mediaLoadJob === currentJob) mediaRequestInFlight = false
       }
     }
   }
@@ -312,6 +314,7 @@ class ChatInfoViewModel(
     }
     mediaLoadJob =
       viewModelScope.launch {
+        val currentJob = coroutineContext[Job]
         mediaRequestInFlight = true
         try {
           val mRes = repo.getChatMedia(chatId, filter, limit = pageSize, beforeId = null)
@@ -329,7 +332,7 @@ class ChatInfoViewModel(
             }
           }
         } finally {
-          mediaRequestInFlight = false
+          if (mediaLoadJob === currentJob) mediaRequestInFlight = false
         }
       }
   }

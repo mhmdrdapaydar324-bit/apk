@@ -146,7 +146,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 @OptIn(
   ExperimentalMaterial3Api::class,
@@ -1440,7 +1442,9 @@ fun ChatDetailScreen(
             .background(extColors.topBarBackground)
             .windowInsetsPadding(WindowInsets.navigationBars)
       ) {
+        val imeOnlyState: State<Int> = rememberEffectiveImeOnlyBottomPx()
         ImeHeightObserver(
+          imeOnlyState = imeOnlyState,
           holdingHeightForImeOpen = holdingHeightForImeOpen,
           savedImeHeightPx = savedImeHeightPx,
           onImeHeightSettled = { heightPx ->
@@ -1643,6 +1647,7 @@ fun ChatDetailScreen(
             trayMode = trayMode,
             holdingHeightForImeOpen = holdingHeightForImeOpen,
             savedImeHeightPx = savedImeHeightPx,
+            imeOnlyState = imeOnlyState,
             recentEmojis = recentEmojis,
             composerFocusRequester = composerFocusRequester,
             sendFabColor = activeThemeSpec.sendFab,
@@ -2019,7 +2024,8 @@ fun ChatDetailScreen(
             val isLastInGroup = lastInGroupByIndex.getOrElse(index) { true }
             val liveReactions =
               remember(mainState.activeChatReactions[msg.id], msg.reactions) {
-                ImmutableReactions(mainState.activeChatReactions[msg.id] ?: msg.reactions.orEmpty())
+                val raw = mainState.activeChatReactions[msg.id] ?: msg.reactions
+                if (raw.isNullOrEmpty()) ImmutableReactions.Empty else ImmutableReactions(raw)
               }
 
             Column(
@@ -3291,7 +3297,11 @@ private enum class InputTrayMode {
 }
 
 @Immutable
-private data class ImmutableReactions(val items: List<ReactionDto>)
+private data class ImmutableReactions(val items: List<ReactionDto>) {
+  companion object {
+    val Empty = ImmutableReactions(emptyList())
+  }
+}
 
 @Stable
 private interface MessageBubbleActions {
@@ -3542,31 +3552,35 @@ private fun ChatBottomFloatingBadges(
 
 @Composable
 private fun ImeHeightObserver(
+  imeOnlyState: State<Int>,
   holdingHeightForImeOpen: Boolean,
   savedImeHeightPx: Int,
   onImeHeightSettled: (Int) -> Unit,
   onImeOpenedEnough: () -> Unit,
 ) {
   val density = LocalDensity.current
-  val imeOnly by rememberEffectiveImeOnlyBottomPx()
   val minImePx = remember(density) { with(density) { 140.dp.roundToPx() } }
   val defaultImePx = remember(density) { with(density) { 290.dp.roundToPx() } }
   val thresholdPx = ((if (savedImeHeightPx >= minImePx) savedImeHeightPx else defaultImePx) * 0.85f).roundToInt()
 
-  LaunchedEffect(imeOnly) {
-    if (imeOnly >= minImePx) {
-      delay(120L)
-      onImeHeightSettled(imeOnly)
-    }
-  }
-  LaunchedEffect(holdingHeightForImeOpen, imeOnly, thresholdPx) {
-    if (holdingHeightForImeOpen) {
-      if (imeOnly >= thresholdPx) {
-        onImeOpenedEnough()
-      } else {
-        delay(260L)
-        onImeOpenedEnough()
+  val latestOnSettled by rememberUpdatedState(onImeHeightSettled)
+  val latestOnOpenedEnough by rememberUpdatedState(onImeOpenedEnough)
+
+  LaunchedEffect(imeOnlyState, minImePx) {
+    snapshotFlow { imeOnlyState.value }
+      .collectLatest { imeOnly ->
+        if (imeOnly >= minImePx) {
+          delay(120L)
+          latestOnSettled(imeOnly)
+        }
       }
+  }
+  LaunchedEffect(holdingHeightForImeOpen, imeOnlyState, thresholdPx) {
+    if (holdingHeightForImeOpen) {
+      withTimeoutOrNull(260L) {
+        snapshotFlow { imeOnlyState.value }.first { it >= thresholdPx }
+      }
+      latestOnOpenedEnough()
     }
   }
 }
@@ -3576,12 +3590,12 @@ private fun UnifiedInputTray(
   trayMode: InputTrayMode,
   holdingHeightForImeOpen: Boolean,
   savedImeHeightPx: Int,
+  imeOnlyState: State<Int>,
   recentEmojis: List<String>,
   onEmojiSelected: (String) -> Unit,
   onBackspace: () -> Unit,
 ) {
   val density = LocalDensity.current
-  val imeOnly by rememberEffectiveImeOnlyBottomPx()
   val defaultHeightPx = remember(density) { with(density) { 290.dp.roundToPx() } }
   val minHeightPx = remember(density) { with(density) { 140.dp.roundToPx() } }
   val fallbackHeightPx = if (savedImeHeightPx >= minHeightPx) savedImeHeightPx else defaultHeightPx
@@ -3592,6 +3606,7 @@ private fun UnifiedInputTray(
     modifier =
       Modifier.fillMaxWidth()
         .layout { measurable, constraints ->
+          val imeOnly = imeOnlyState.value
           val targetPx =
             when {
               trayMode == InputTrayMode.EMOJI -> maxOf(fallbackHeightPx, imeOnly)
@@ -4849,6 +4864,7 @@ private fun ChatComposerBar(
   trayMode: InputTrayMode,
   holdingHeightForImeOpen: Boolean,
   savedImeHeightPx: Int,
+  imeOnlyState: State<Int>,
   recentEmojis: List<String>,
   composerFocusRequester: FocusRequester,
   sendFabColor: Color,
@@ -5312,6 +5328,7 @@ private fun ChatComposerBar(
     trayMode = trayMode,
     holdingHeightForImeOpen = holdingHeightForImeOpen,
     savedImeHeightPx = savedImeHeightPx,
+    imeOnlyState = imeOnlyState,
     recentEmojis = recentEmojis,
     onEmojiSelected = { emoji ->
       insertEmojiIntoState(textFieldState, emoji)?.let(onDraftSnapshot)

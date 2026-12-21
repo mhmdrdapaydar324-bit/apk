@@ -1611,7 +1611,12 @@ class CardinalRepository(context: Context) {
         }
         changedAutoDelete.forEach { (cId, secs) -> lastSyncedAutoDelete[cId] = secs }
         changedThemes.forEach { (cId, theme) -> lastSyncedThemes[cId] = theme }
-        changedReactionSigs.forEach { (mId, sig) -> lastSyncedReactionSignatures[mId] = sig }
+        if (changedReactionSigs.isNotEmpty()) {
+          if (lastSyncedReactionSignatures.size > 2000) {
+            lastSyncedReactionSignatures.clear()
+          }
+          changedReactionSigs.forEach { (mId, sig) -> lastSyncedReactionSignatures[mId] = sig }
+        }
       }
     }
     return res

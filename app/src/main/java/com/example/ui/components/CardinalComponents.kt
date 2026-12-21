@@ -1760,12 +1760,13 @@ private fun RichTextParagraph(
       )
     }
 
+  val hasDoubleTap = onDoubleTap != null
   Text(
     text = annotated,
     style = baseStyle,
     onTextLayout = { layoutHolder.value = it },
     modifier =
-      modifier.pointerInput(annotated) {
+      modifier.pointerInput(annotated, hasDoubleTap) {
         detectTapGestures(
           onTap = { tapOffset ->
             val layout = layoutHolder.value
@@ -1817,7 +1818,7 @@ private fun RichTextParagraph(
               else -> latestOnPlainTextClick()
             }
           },
-          onDoubleTap = { latestOnDoubleTap?.invoke() },
+          onDoubleTap = if (hasDoubleTap) ({ latestOnDoubleTap?.invoke() }) else null,
           onLongPress = { latestOnLongPress() },
         )
       },
@@ -1831,6 +1832,9 @@ private fun hasPotentialRichTokens(text: String): Boolean {
     when (text[i]) {
       '`', '@', '#', '*', '_', '~', '|', '>', '?' -> return true
       'h', 'H' -> if (i + 6 < text.length && (text.startsWith("http://", i, ignoreCase = true) || text.startsWith("https://", i, ignoreCase = true))) return true
+      'w', 'W' -> if (i + 3 < text.length && text.startsWith("www.", i, ignoreCase = true)) return true
+      't', 'T' -> if (i + 4 < text.length && text.startsWith("t.me/", i, ignoreCase = true)) return true
+      'b', 'B' -> if (i + 11 < text.length && text.startsWith("best-zone.ir", i, ignoreCase = true)) return true
     }
   }
   return false
@@ -1840,7 +1844,7 @@ private fun hasPotentialRichTokens(text: String): Boolean {
 // *italic* and legacy __italic__, ~~strike~~, `code`, ```block```, ||spoiler||, and > quote.
 private val RICH_TOKEN_REGEX =
   Regex(
-    """```(?:[a-zA-Z0-9_+-]*\n)?([\s\S]*?)```|`([^`\n]{1,300})`|https?://[^\s<]+|(?<![A-Za-z0-9_])[#?]join=([A-Za-z0-9_-]{4,64})|\|\|([^\n|]{1,400})\|\||\*\*([^\n*]{1,500})\*\*|(?<!\*)\*([^\s*\n][^\n*]{0,498})\*(?!\*)|__([^\n_]{1,500})__|~~([^\n~]{1,500})~~|(?<![a-zA-Z0-9._%+-])@([a-zA-Z][a-zA-Z0-9_]{1,31})(?![a-zA-Z0-9_])|(?<![\p{L}\p{N}_\u200C])#([\p{L}\p{N}_\u200C]{2,80})""",
+    """```(?:[a-zA-Z0-9_+-]*\n)?([\s\S]*?)```|`([^`\n]{1,300})`|https?://[^\s<]+|(?<![A-Za-z0-9._-])(?:www\.|t\.me/)[^\s<]+|(?<![A-Za-z0-9._-])best-zone\.ir(?:/[^\s<]*)?|(?<![A-Za-z0-9_])[#?]join=([A-Za-z0-9_-]{4,64})|\|\|([^\n|]{1,400})\|\||\*\*([^\n*]{1,500})\*\*|(?<!\*)\*([^\s*\n][^\n*]{0,498})\*(?!\*)|__([^\n_]{1,500})__|~~([^\n~]{1,500})~~|(?<![a-zA-Z0-9._%+-])@([a-zA-Z][a-zA-Z0-9_]{1,31})(?![a-zA-Z0-9_])|(?<![\p{L}\p{N}_\u200C])#([\p{L}\p{N}_\u200C]{2,80})""",
     RegexOption.IGNORE_CASE,
   )
 
@@ -1921,7 +1925,11 @@ private fun buildRichMessageAnnotatedString(
           )
           addStringAnnotation("INVITE", cleanCode, start, length)
         }
-        token.startsWith("http://", ignoreCase = true) || token.startsWith("https://", ignoreCase = true) -> {
+        token.startsWith("http://", ignoreCase = true) ||
+          token.startsWith("https://", ignoreCase = true) ||
+          token.startsWith("www.", ignoreCase = true) ||
+          token.startsWith("t.me/", ignoreCase = true) ||
+          token.startsWith("best-zone.ir", ignoreCase = true) -> {
           val cleanUrl = AdTargetParser.trimTrailingPunctuation(Formatters.trimTrailingUrlPunctuation(token))
           val trailing = token.removePrefix(cleanUrl)
           val start = length
@@ -1931,6 +1939,12 @@ private fun buildRichMessageAnnotatedString(
             start,
             length,
           )
+          val normalizedUrl =
+            if (cleanUrl.startsWith("http://", ignoreCase = true) || cleanUrl.startsWith("https://", ignoreCase = true)) {
+              cleanUrl
+            } else {
+              "https://$cleanUrl"
+            }
           val joinMatch = INVITE_CODE_REGEX.find(cleanUrl)
           val userMatch = HASH_USERNAME_REGEX.find(cleanUrl)
           val postId = userMatch?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
@@ -1941,7 +1955,7 @@ private fun buildRichMessageAnnotatedString(
               addStringAnnotation("PERMALINK", "${userMatch.groupValues[1]}/$postId", start, length)
             userMatch != null ->
               addStringAnnotation("USERNAME", userMatch.groupValues[1], start, length)
-            else -> addStringAnnotation("URL", cleanUrl, start, length)
+            else -> addStringAnnotation("URL", normalizedUrl, start, length)
           }
           if (trailing.isNotEmpty()) append(trailing)
         }
