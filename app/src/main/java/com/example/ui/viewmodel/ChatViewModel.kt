@@ -292,11 +292,32 @@ class ChatViewModel(
     if (unreadCount <= 0) {
       if (forceFinalize) {
         unreadSnapshotCaptured = true
+        _uiState.update {
+          if (it.sessionUnreadCount == 0 && it.sessionUnreadAfterId == null) it
+          else it.copy(sessionUnreadCount = 0, sessionUnreadAfterId = null)
+        }
       }
       return
     }
     val explicitCursor =
       (authoritativeLastReadId ?: chat?.lastReadMessageId)?.takeIf { it > 0L }
+    if (
+      explicitCursor != null &&
+        loadedMessages.isNotEmpty() &&
+        unreadCount <= 40 &&
+        loadedMessages.none { it.id > explicitCursor }
+    ) {
+      // No message newer than lastReadMessageId in the full recent window — don't jump back!
+      unreadSnapshotCaptured = true
+      _uiState.update {
+        it.copy(
+          sessionUnreadCount = 0,
+          sessionUnreadAfterId = null,
+          pendingScrollToMessageId = null,
+        )
+      }
+      return
+    }
     val derivedCursor =
       if (explicitCursor != null) {
         explicitCursor
@@ -312,6 +333,45 @@ class ChatViewModel(
         sessionUnreadCount = unreadCount,
         sessionUnreadAfterId = derivedCursor,
       )
+    }
+  }
+
+  private fun applyReadResultLocally(readId: Long, unreadCount: Int) {
+    val safeUnread = unreadCount.coerceAtLeast(0)
+    if (readId > lastMarkedReadId) lastMarkedReadId = readId
+    syncEngine?.applyLocalReadCursor(currentChatId, safeUnread)
+    _uiState.update { s ->
+      val updatedChat =
+        s.chat?.let { c ->
+          c.copy(
+            unreadCount = safeUnread,
+            isMarkedUnread = false,
+            lastReadMessageId = maxOf(c.lastReadMessageId ?: 0L, readId).takeIf { it > 0L },
+          )
+        }
+      s.copy(
+        chat = updatedChat,
+        sessionUnreadCount = if (safeUnread == 0) 0 else minOf(s.sessionUnreadCount, safeUnread),
+        sessionUnreadAfterId = if (safeUnread == 0) null else s.sessionUnreadAfterId,
+      )
+    }
+  }
+
+  fun markVisibleUpToRead(maxVisibleMessageId: Long, reachedBottomOfChat: Boolean = false) {
+    if (currentChatId <= 0L || _uiState.value.isPreview || maxVisibleMessageId <= 0L) return
+    val currentUnread = _uiState.value.chat?.unreadCount ?: 0
+    val hasStickyUnread = currentUnread > 0 || _uiState.value.sessionUnreadCount > 0 || (_uiState.value.chat?.isMarkedUnread == true)
+    if (!reachedBottomOfChat && maxVisibleMessageId <= lastMarkedReadId) return
+    if (reachedBottomOfChat && maxVisibleMessageId <= lastMarkedReadId && !hasStickyUnread) return
+    lastMarkedReadId = maxOf(lastMarkedReadId, maxVisibleMessageId)
+    val targetChatId = currentChatId
+    viewModelScope.launch {
+      val res = repo.markRead(targetChatId, maxVisibleMessageId)
+      if (res is ApiResult.Success) {
+        val effectiveUnread = if (reachedBottomOfChat) 0 else res.data.unreadCount
+        val effectiveReadId = res.data.lastReadMessageId ?: maxVisibleMessageId
+        applyReadResultLocally(effectiveReadId, effectiveUnread)
+      }
     }
   }
 
@@ -376,8 +436,7 @@ class ChatViewModel(
 
             val latestId = msgs.firstOrNull { it.id > 0L }?.id
             if (initialServerSyncCompleted && latestId != null && latestId > lastMarkedReadId && initialJumpMessageId == null) {
-              lastMarkedReadId = latestId
-              repo.markRead(targetChatId, latestId)
+              markVisibleUpToRead(latestId, reachedBottomOfChat = false)
             }
           }
         }
@@ -497,9 +556,10 @@ class ChatViewModel(
 
         initialServerSyncCompleted = true
         val latestId = _uiState.value.messages.firstOrNull { it.id > 0L }?.id
-        if (latestId != null && latestId > lastMarkedReadId) {
-          lastMarkedReadId = latestId
-          repo.markRead(targetChatId, latestId)
+        val finalUnread = _uiState.value.chat?.unreadCount ?: 0
+        if (latestId != null && (latestId > lastMarkedReadId || finalUnread > 0)) {
+          val reachedLatest = !_uiState.value.isDetachedWindow && !_uiState.value.hasMoreNewer
+          markVisibleUpToRead(latestId, reachedBottomOfChat = reachedLatest)
         }
 
         if (loadedChat?.type == "channel") {
@@ -620,6 +680,10 @@ class ChatViewModel(
           }
           if (!hasMoreAfter && !_uiState.value.isPreview) {
             repo.syncChatMessagesDelta(currentChatId)
+            val newestLoadedId = _uiState.value.messages.filter { it.id > 0L }.maxOfOrNull { it.id } ?: 0L
+            if (newestLoadedId > 0L) {
+              markVisibleUpToRead(newestLoadedId, reachedBottomOfChat = true)
+            }
           }
         }
         is ApiResult.Error -> {
@@ -658,6 +722,10 @@ class ChatViewModel(
         }
       if (res is ApiResult.Success) {
         mergeSenderBadges(res.data.senderBadges)
+      }
+      val newestId = _uiState.value.messages.filter { it.id > 0L }.maxOfOrNull { it.id } ?: 0L
+      if (newestId > 0L) {
+        markVisibleUpToRead(newestId, reachedBottomOfChat = true)
       }
     }
   }

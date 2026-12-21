@@ -13,8 +13,10 @@ import com.example.data.remote.ApiResult
 import com.example.data.repository.CardinalRepository
 import com.example.util.CardinalNotificationHelper
 import android.os.SystemClock
+import android.util.Log
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -56,7 +58,10 @@ data class SyncLiveSnapshot(
 )
 
 class CardinalSyncEngine(private val repo: CardinalRepository) {
-  private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val engineErrorHandler = CoroutineExceptionHandler { _, throwable ->
+    Log.w("CardinalSyncEngine", "Recovered coroutine exception: ${throwable.message}", throwable)
+  }
+  private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + engineErrorHandler)
   private val syncMutex = Mutex()
 
   private val _liveState = MutableStateFlow(SyncLiveSnapshot())
@@ -146,6 +151,24 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
     _liveState.update { st ->
       val merged = st.activeChatViews + viewsDelta
       if (merged == st.activeChatViews) st else st.copy(activeChatViews = merged)
+    }
+  }
+
+  fun applyLocalReadCursor(chatId: Long, unreadCount: Int) {
+    val safeUnread = unreadCount.coerceAtLeast(0)
+    _liveState.update { state ->
+      val nextOverrides = state.unreadOverrides.toMutableMap().apply {
+        put(chatId, safeUnread)
+      }
+      val nextManual = state.manualUnreadChats - chatId
+      if (nextOverrides == state.unreadOverrides && nextManual == state.manualUnreadChats) {
+        state
+      } else {
+        state.copy(
+          unreadOverrides = nextOverrides,
+          manualUnreadChats = nextManual,
+        )
+      }
     }
   }
 

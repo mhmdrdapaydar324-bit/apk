@@ -11,6 +11,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -60,6 +61,7 @@ import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -80,6 +82,7 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -130,8 +133,11 @@ import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -420,11 +426,27 @@ fun ChatDetailScreen(
     }
   }
 
+  val latestStateForDispose by rememberUpdatedState(state)
+  val latestMessagesForDispose by rememberUpdatedState(uniqueMessages)
   DisposableEffect(effectiveChatId) {
     if (effectiveChatId > 0L) {
       mainViewModel.setActiveChatId(effectiveChatId)
     }
-    onDispose { mainViewModel.setActiveChatId(null) }
+    onDispose {
+      val s = latestStateForDispose
+      val newestId = latestMessagesForDispose.firstOrNull { it.id > 0L }?.id
+      if (
+        effectiveChatId > 0L &&
+        newestId != null &&
+        !s.isPreview &&
+        !s.isDetachedWindow &&
+        !s.hasMoreNewer &&
+        listState.firstVisibleItemIndex <= 2
+      ) {
+        viewModel.markVisibleUpToRead(newestId, reachedBottomOfChat = true)
+      }
+      mainViewModel.setActiveChatId(null)
+    }
   }
 
   val meIdForBadge = mainState.currentUser?.id
@@ -471,8 +493,21 @@ fun ChatDetailScreen(
   }
   var pendingNewCount by remember(chatId) { mutableIntStateOf(0) }
   var hasDoneInitialScroll by remember(chatId) { mutableStateOf(false) }
+  var userHasScrolledAway by remember(chatId) { mutableStateOf(false) }
   var lastSeenNewestId by remember(chatId) { mutableStateOf<Long?>(null) }
   var lastSeenTopIds by remember(chatId) { mutableStateOf<Set<Long>>(emptySet()) }
+
+  LaunchedEffect(chatId) {
+    snapshotFlow { listState.isScrollInProgress to listState.firstVisibleItemIndex }
+      .distinctUntilChanged()
+      .collect { (scrolling, firstIdx) ->
+        if (scrolling && firstIdx > 0) {
+          userHasScrolledAway = true
+        } else if (firstIdx == 0) {
+          userHasScrolledAway = false
+        }
+      }
+  }
 
   val unreadDividerMessageId =
     remember(uniqueMessages, state.sessionUnreadAfterId, state.sessionUnreadCount, state.isPreview) {
@@ -522,7 +557,10 @@ fun ChatDetailScreen(
           viewModel.consumePendingScroll()
         }
         unreadIdx >= 0 -> listState.scrollToItem(unreadIdx)
-        else -> listState.scrollToItem(0)
+        else -> {
+          userHasScrolledAway = false
+          listState.scrollToItem(0)
+        }
       }
       lastSeenNewestId = newestMessageId
       lastSeenTopIds = currentMessages.take(40).map { it.id }.toSet()
@@ -549,7 +587,15 @@ fun ChatDetailScreen(
 
       if (isSendOrConfirmed) {
         pendingNewCount = 0
+        userHasScrolledAway = false
         listState.animateScrollToItem(0)
+      } else if (
+        initialJumpMessageId == null &&
+        state.sessionUnreadCount == 0 &&
+        !userHasScrolledAway
+      ) {
+        pendingNewCount = 0
+        listState.scrollToItem(0)
       } else if (hasNewerIncoming) {
         if (isNearBottom) {
           pendingNewCount = 0
@@ -676,13 +722,22 @@ fun ChatDetailScreen(
   var isSwipingBack by remember { mutableStateOf(false) }
   var swipeBackDragPx by remember { mutableFloatStateOf(0f) }
   val swipeBackSettleAnim = remember { Animatable(0f) }
-  val effectiveSwipeBackPx = if (isSwipingBack) swipeBackDragPx else swipeBackSettleAnim.value
+  val getSwipeBackPx: () -> Float = { if (isSwipingBack) swipeBackDragPx else swipeBackSettleAnim.value }
+  val screenWidthDp = LocalConfiguration.current.screenWidthDp.dp
+  val maxWidthPx = with(density) { screenWidthDp.toPx() }.coerceAtLeast(1f)
+  val commitThresholdPx = min(with(density) { 108.dp.toPx() }, maxWidthPx * 0.28f)
+  val maxEdgeOffsetPx = with(density) { 46.dp.toPx() }
+  val showSwipeOverlay by remember {
+    derivedStateOf { (if (isSwipingBack) swipeBackDragPx else swipeBackSettleAnim.value) > 0.5f }
+  }
+  val isSwipeCommitted by remember(commitThresholdPx) {
+    derivedStateOf { (if (isSwipingBack) swipeBackDragPx else swipeBackSettleAnim.value) >= commitThresholdPx }
+  }
+  val showSwipeLabel by remember(commitThresholdPx) {
+    derivedStateOf { (if (isSwipingBack) swipeBackDragPx else swipeBackSettleAnim.value) > commitThresholdPx * 0.55f }
+  }
 
-  BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-    val maxWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
-    val commitThresholdPx = min(with(density) { 108.dp.toPx() }, maxWidthPx * 0.28f)
-    val swipeProgress = (effectiveSwipeBackPx / commitThresholdPx).coerceIn(0f, 1f)
-    val swipeScreenFraction = (effectiveSwipeBackPx / maxWidthPx).coerceIn(0f, 1f)
+  Box(modifier = Modifier.fillMaxSize()) {
 
     Box(
       modifier =
@@ -778,38 +833,45 @@ fun ChatDetailScreen(
           }
         }
     ) {
-      if (effectiveSwipeBackPx > 0.5f) {
+      if (showSwipeOverlay) {
         Box(
           modifier =
             Modifier.fillMaxSize()
-              .background(Color.Black.copy(alpha = 0.28f * (1f - swipeScreenFraction)))
+              .drawBehind {
+                val frac = (getSwipeBackPx() / maxWidthPx).coerceIn(0f, 1f)
+                drawRect(Color.Black.copy(alpha = 0.28f * (1f - frac)))
+              }
         ) {
-          val edgeOffsetPx = (effectiveSwipeBackPx * 0.32f).coerceAtMost(with(density) { 46.dp.toPx() })
           Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier =
               Modifier.align(AbsoluteAlignment.CenterLeft)
-                .offset { IntOffset(edgeOffsetPx.roundToInt(), 0) }
+                .offset {
+                  val edgeOffsetPx = (getSwipeBackPx() * 0.32f).coerceAtMost(maxEdgeOffsetPx)
+                  IntOffset(edgeOffsetPx.roundToInt(), 0)
+                }
                 .padding(horizontal = 10.dp)
                 .graphicsLayer {
-                  val s = 0.65f + 0.35f * swipeProgress
+                  val p = (getSwipeBackPx() / commitThresholdPx).coerceIn(0f, 1f)
+                  val s = 0.65f + 0.35f * p
                   scaleX = s
                   scaleY = s
-                  alpha = (swipeProgress * 1.15f).coerceIn(0f, 1f)
+                  alpha = (p * 1.15f).coerceIn(0f, 1f)
                 },
           ) {
             Box(modifier = Modifier.size(46.dp), contentAlignment = Alignment.Center) {
               val ringColor = extColors.accent
               Canvas(modifier = Modifier.fillMaxSize()) {
+                val p = (getSwipeBackPx() / commitThresholdPx).coerceIn(0f, 1f)
                 drawCircle(
                   color =
-                    if (swipeProgress >= 1f) ringColor else Color.Black.copy(alpha = 0.55f)
+                    if (p >= 1f) ringColor else Color.Black.copy(alpha = 0.55f)
                 )
                 drawArc(
-                  color = if (swipeProgress >= 1f) Color.White else ringColor,
+                  color = if (p >= 1f) Color.White else ringColor,
                   startAngle = -90f,
-                  sweepAngle = 360f * swipeProgress,
+                  sweepAngle = 360f * p,
                   useCenter = false,
                   style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round),
                 )
@@ -821,13 +883,13 @@ fun ChatDetailScreen(
                 modifier = Modifier.size(22.dp),
               )
             }
-            if (swipeProgress > 0.55f) {
+            if (showSwipeLabel) {
               Surface(
                 color = Color.Black.copy(alpha = 0.65f),
                 shape = RoundedCornerShape(50),
               ) {
                 Text(
-                  text = if (swipeProgress >= 1f) "رها کنید" else "بازگشت",
+                  text = if (isSwipeCommitted) "رها کنید" else "بازگشت",
                   style = MaterialTheme.typography.labelSmall,
                   color = Color.White,
                   fontWeight = FontWeight.Medium,
@@ -843,7 +905,7 @@ fun ChatDetailScreen(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         modifier =
           Modifier.fillMaxSize().graphicsLayer {
-            translationX = effectiveSwipeBackPx
+            translationX = getSwipeBackPx()
           },
         topBar = {
       Surface(color = extColors.topBarBackground, tonalElevation = 0.dp) {
@@ -1663,14 +1725,20 @@ fun ChatDetailScreen(
       }
     },
   ) { innerPadding ->
-    BoxWithConstraints(
+    Box(
       modifier =
         Modifier.fillMaxSize()
           .padding(innerPadding)
     ) {
       val bubbleMaxWidth =
-        if (chat?.type == "channel") maxWidth * 0.88f
-        else maxWidth * 0.78f
+        remember(screenWidthDp, chat?.type) {
+          if (chat?.type == "channel") screenWidthDp * 0.88f
+          else screenWidthDp * 0.78f
+        }
+      val hoistedOutgoingBrush =
+        remember(activeThemeKey, extColors.isDark) {
+          CardinalChatThemes.outgoingBrush(activeThemeKey, extColors.isDark)
+        }
 
       ChatWallpaperBackground(
         wallpaperKey = wallpaperKey,
@@ -1679,6 +1747,39 @@ fun ChatDetailScreen(
       )
 
       val displayedMessages = uniqueMessages
+
+      LaunchedEffect(
+        effectiveChatId,
+        state.isPreview,
+        state.isDetachedWindow,
+        state.hasMoreNewer,
+        newestMessageId,
+      ) {
+        if (state.isPreview || effectiveChatId <= 0L) return@LaunchedEffect
+        snapshotFlow {
+          val layout = listState.layoutInfo
+          val maxVisibleId =
+            layout.visibleItemsInfo
+              .mapNotNull { (it.key as? Long)?.takeIf { id -> id > 0L } }
+              .maxOrNull() ?: 0L
+          val firstIdx =
+            layout.visibleItemsInfo.firstOrNull()?.index ?: listState.firstVisibleItemIndex
+          maxVisibleId to firstIdx
+        }
+          .distinctUntilChanged()
+          .collectLatest { (maxVisibleId, firstIdx) ->
+            if (maxVisibleId <= 0L) return@collectLatest
+            delay(200L)
+            val reachedBottom = !state.isDetachedWindow && !state.hasMoreNewer && firstIdx <= 1
+            val targetReadId =
+              if (reachedBottom) {
+                maxOf(maxVisibleId, uniqueMessages.firstOrNull { it.id > 0L }?.id ?: maxVisibleId)
+              } else {
+                maxVisibleId
+              }
+            viewModel.markVisibleUpToRead(targetReadId, reachedBottomOfChat = reachedBottom)
+          }
+      }
 
       LaunchedEffect(effectiveChatId, state.isPreview, chat?.type, unreadMentionIds) {
         if (state.isPreview || chat?.type != "group" || unreadMentionIds.isEmpty()) return@LaunchedEffect
@@ -1896,6 +1997,8 @@ fun ChatDetailScreen(
                 reactions = liveReactions,
                 chatType = chat?.type ?: "private",
                 themeKey = activeThemeKey,
+                outgoingBrush = hoistedOutgoingBrush,
+                coroutineScope = scope,
                 messageFontSizeSp = messageFontSize,
                 signMessages = chat?.signMessages == true,
                 allowGlassMessages = chat?.allowGlassMessages == true,
@@ -3412,6 +3515,23 @@ private val DUAL_BADGE_BORDER_BRUSH =
   Brush.linearGradient(listOf(Color(0xFF2AABEE), Color(0xFFF59E0B)))
 private val BLUE_BADGE_BORDER_SOLID = VerifiedBlue
 
+private val BubbleShapeMineSingle =
+  RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomEnd = 16.dp, bottomStart = 4.dp)
+private val BubbleShapeMineFirst =
+  RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomEnd = 16.dp, bottomStart = 6.dp)
+private val BubbleShapeMineMiddle =
+  RoundedCornerShape(topStart = 6.dp, topEnd = 16.dp, bottomEnd = 16.dp, bottomStart = 6.dp)
+private val BubbleShapeMineLast =
+  RoundedCornerShape(topStart = 6.dp, topEnd = 16.dp, bottomEnd = 16.dp, bottomStart = 4.dp)
+private val BubbleShapePeerSingle =
+  RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomEnd = 4.dp, bottomStart = 16.dp)
+private val BubbleShapePeerFirst =
+  RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomEnd = 6.dp, bottomStart = 16.dp)
+private val BubbleShapePeerMiddle =
+  RoundedCornerShape(topStart = 16.dp, topEnd = 6.dp, bottomEnd = 6.dp, bottomStart = 16.dp)
+private val BubbleShapePeerLast =
+  RoundedCornerShape(topStart = 16.dp, topEnd = 6.dp, bottomEnd = 4.dp, bottomStart = 16.dp)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubbleItem(
@@ -3419,6 +3539,8 @@ private fun MessageBubbleItem(
   reactions: List<ReactionDto>,
   chatType: String,
   themeKey: String = "default",
+  outgoingBrush: Brush,
+  coroutineScope: CoroutineScope,
   messageFontSizeSp: Float = 15f,
   signMessages: Boolean,
   allowGlassMessages: Boolean,
@@ -3461,7 +3583,6 @@ private fun MessageBubbleItem(
 ) {
   val extColors = LocalCardinalColors.current
   val bubbleHaptic = LocalHapticFeedback.current
-  val bubbleScope = rememberCoroutineScope()
   var heartBurstTrigger by remember(message.id) { mutableIntStateOf(0) }
 
   if (message.messageType == "system") {
@@ -3492,65 +3613,40 @@ private fun MessageBubbleItem(
     message.id > 0L && !message.isDeleted && message.messageType != "deleted"
   val allowSwipeReply =
     canReply && !isSelectionMode && !message.isDeleted && message.messageType != "deleted"
-  val rowHighlightBg by
-    animateColorAsState(
-      targetValue =
-        when {
-          isSelected -> extColors.accent.copy(alpha = 0.14f)
-          isHighlighted -> extColors.accent.copy(alpha = 0.22f)
-          else -> Color.Transparent
-        },
-      animationSpec = tween(220),
-      label = "msgRowHighlight",
-    )
+  val rowHighlightBg =
+    when {
+      isSelected -> extColors.accent.copy(alpha = 0.14f)
+      isHighlighted -> extColors.accent.copy(alpha = 0.22f)
+      else -> Color.Transparent
+    }
   val density = LocalDensity.current
   val haptic = LocalHapticFeedback.current
   val triggerPx = remember(density) { with(density) { 54.dp.toPx() } }
   val maxDragPx = remember(density) { with(density) { 82.dp.toPx() } }
-  val swipeAnim = remember { Animatable(0f) }
-  val showReplyBadge by remember { derivedStateOf { swipeAnim.value < -2f } }
+  var swipeOffsetPx by remember(message.id) { mutableFloatStateOf(0f) }
+  var swipeResetJob by remember(message.id) { mutableStateOf<Job?>(null) }
+  val showReplyBadge by remember(message.id) { derivedStateOf { swipeOffsetPx < -2f } }
+  val isReplyTriggered by remember(message.id, triggerPx) {
+    derivedStateOf { swipeOffsetPx <= -triggerPx }
+  }
 
   // In RTL: Start is RIGHT (outgoing), End is LEFT (incoming).
   // Grouped bubbles tighten adjacent vertical corners to 6dp while preserving 16dp outer corners and 4dp tail.
   val bubbleShape =
-    remember(isMine, isFirstInGroup, isLastInGroup) {
-      if (isMine) {
-        RoundedCornerShape(
-          topStart = if (isFirstInGroup) 16.dp else 6.dp,
-          topEnd = 16.dp,
-          bottomEnd = 16.dp,
-          bottomStart = if (isLastInGroup) 4.dp else 6.dp,
-        )
-      } else {
-        RoundedCornerShape(
-          topStart = 16.dp,
-          topEnd = if (isFirstInGroup) 16.dp else 6.dp,
-          bottomEnd = if (isLastInGroup) 4.dp else 6.dp,
-          bottomStart = 16.dp,
-        )
+    if (isMine) {
+      when {
+        isFirstInGroup && isLastInGroup -> BubbleShapeMineSingle
+        isFirstInGroup -> BubbleShapeMineFirst
+        isLastInGroup -> BubbleShapeMineLast
+        else -> BubbleShapeMineMiddle
       }
-    }
-  val innerBubbleShape =
-    remember(isMine, isFirstInGroup, isLastInGroup) {
-      if (isMine) {
-        RoundedCornerShape(
-          topStart = if (isFirstInGroup) 14.5.dp else 5.dp,
-          topEnd = 14.5.dp,
-          bottomEnd = 14.5.dp,
-          bottomStart = if (isLastInGroup) 3.dp else 5.dp,
-        )
-      } else {
-        RoundedCornerShape(
-          topStart = 14.5.dp,
-          topEnd = if (isFirstInGroup) 14.5.dp else 5.dp,
-          bottomEnd = if (isLastInGroup) 3.dp else 5.dp,
-          bottomStart = 14.5.dp,
-        )
+    } else {
+      when {
+        isFirstInGroup && isLastInGroup -> BubbleShapePeerSingle
+        isFirstInGroup -> BubbleShapePeerFirst
+        isLastInGroup -> BubbleShapePeerLast
+        else -> BubbleShapePeerMiddle
       }
-    }
-  val outgoingBrush =
-    remember(themeKey, extColors.isDark) {
-      CardinalChatThemes.outgoingBrush(themeKey, extColors.isDark)
     }
   val senderIsVerifiedBlue =
     liveSenderBadge?.isVerifiedBlue
@@ -3636,23 +3732,30 @@ private fun MessageBubbleItem(
               if (locked) {
                 var hapticFired = false
                 var dragOffset = (dxAccum + touchSlop).coerceIn(-maxDragPx, 0f)
-                bubbleScope.launch { swipeAnim.snapTo(dragOffset) }
+                swipeResetJob?.cancel()
+                swipeOffsetPx = dragOffset
                 try {
                   while (true) {
                     val event = awaitPointerEvent()
                     val change = event.changes.firstOrNull { it.id == down.id } ?: break
                     if (!change.pressed || change.changedToUpIgnoreConsumed()) {
                       val shouldTrigger = dragOffset <= -triggerPx
-                      bubbleScope.launch {
-                        swipeAnim.animateTo(
-                          targetValue = 0f,
-                          animationSpec =
-                            spring(
-                              dampingRatio = Spring.DampingRatioMediumBouncy,
-                              stiffness = Spring.StiffnessMedium,
-                            ),
-                        )
-                      }
+                      val startVal = dragOffset
+                      swipeResetJob?.cancel()
+                      swipeResetJob =
+                        coroutineScope.launch {
+                          animate(
+                            initialValue = startVal,
+                            targetValue = 0f,
+                            animationSpec =
+                              spring(
+                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                stiffness = Spring.StiffnessMedium,
+                              ),
+                          ) { value, _ ->
+                            swipeOffsetPx = value
+                          }
+                        }
                       if (shouldTrigger) {
                         onSwipeReply()
                       }
@@ -3662,8 +3765,7 @@ private fun MessageBubbleItem(
                     change.consume()
                     val resistance = if (dragOffset <= -triggerPx) 0.35f else 0.9f
                     dragOffset = (dragOffset + deltaX * resistance).coerceIn(-maxDragPx, 0f)
-                    val nextDrag = dragOffset
-                    bubbleScope.launch { swipeAnim.snapTo(nextDrag) }
+                    swipeOffsetPx = dragOffset
                     if (dragOffset <= -triggerPx && !hapticFired) {
                       hapticFired = true
                       haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -3672,7 +3774,22 @@ private fun MessageBubbleItem(
                     }
                   }
                 } catch (e: CancellationException) {
-                  bubbleScope.launch { swipeAnim.animateTo(0f) }
+                  val startVal = dragOffset
+                  swipeResetJob?.cancel()
+                  swipeResetJob =
+                    coroutineScope.launch {
+                      animate(
+                        initialValue = startVal,
+                        targetValue = 0f,
+                        animationSpec =
+                          spring(
+                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                            stiffness = Spring.StiffnessMedium,
+                          ),
+                      ) { value, _ ->
+                        swipeOffsetPx = value
+                      }
+                    }
                   throw e
                 }
               }
@@ -3681,9 +3798,6 @@ private fun MessageBubbleItem(
       }
   ) {
     if (showReplyBadge) {
-      val replyProgress = (-swipeAnim.value / triggerPx).coerceIn(0f, 1f)
-      val badgeScale =
-        if (replyProgress >= 1f) 1.14f else 0.45f + 0.55f * replyProgress
       val accentColor = extColors.accent
       val surfaceColor = extColors.topBarBackground
       Box(
@@ -3692,7 +3806,7 @@ private fun MessageBubbleItem(
             .padding(horizontal = 8.dp)
             .size(36.dp)
             .graphicsLayer {
-              val p = (-swipeAnim.value / triggerPx).coerceIn(0f, 1f)
+              val p = (-swipeOffsetPx / triggerPx).coerceIn(0f, 1f)
               val sc = if (p >= 1f) 1.14f else 0.45f + 0.55f * p
               scaleX = sc
               scaleY = sc
@@ -3701,7 +3815,7 @@ private fun MessageBubbleItem(
         contentAlignment = Alignment.Center,
       ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-          val p = (-swipeAnim.value / triggerPx).coerceIn(0f, 1f)
+          val p = (-swipeOffsetPx / triggerPx).coerceIn(0f, 1f)
           drawCircle(
             color = if (p >= 1f) accentColor else surfaceColor.copy(alpha = 0.92f)
           )
@@ -3716,14 +3830,14 @@ private fun MessageBubbleItem(
         Icon(
           imageVector = Icons.AutoMirrored.Filled.Reply,
           contentDescription = "پاسخ به پیام",
-          tint = if (replyProgress >= 1f) Color.White else accentColor,
+          tint = if (isReplyTriggered) Color.White else accentColor,
           modifier = Modifier.size(18.dp),
         )
       }
     }
 
   Row(
-    modifier = Modifier.fillMaxWidth().graphicsLayer { translationX = swipeAnim.value },
+    modifier = Modifier.fillMaxWidth().graphicsLayer { translationX = swipeOffsetPx },
     verticalAlignment = Alignment.CenterVertically,
   ) {
     if (isSelectionMode && isSelectable) {

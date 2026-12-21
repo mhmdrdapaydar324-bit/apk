@@ -10,7 +10,10 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.geometry.Rect
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -192,6 +195,7 @@ fun ChatWallpaperBackground(
   Box(
     modifier = modifier
       .fillMaxSize()
+      .graphicsLayer {}
       .background(Brush.verticalGradient(colors)),
   ) {
     Spacer(
@@ -209,24 +213,30 @@ fun ChatWallpaperBackground(
               val stepX = 92f
               val stepY = 92f
               val stroke2 = Stroke(2f)
-              val circles = ArrayList<Offset>()
-              val lines = ArrayList<Pair<Offset, Offset>>()
+              val doodlePath = Path()
+              val cTop = cos(-PI / 2).toFloat()
+              val sTop = sin(-PI / 2).toFloat()
+              val cRight = cos(PI / 6).toFloat()
+              val sRight = sin(PI / 6).toFloat()
+              val cLeft = cos(5 * PI / 6).toFloat()
+              val sLeft = sin(5 * PI / 6).toFloat()
               var row = 0
               var y = 24f
               while (y < h + stepY) {
                 var x = if (row % 2 == 0) 18f else 64f
                 while (x < w + stepX) {
                   when ((row + (x / stepX).toInt()) % 3) {
-                    0 -> circles.add(Offset(x, y))
-                    1 -> lines.add(Offset(x - 8f, y - 6f) to Offset(x + 8f, y + 6f))
+                    0 -> doodlePath.addOval(Rect(x - 9f, y - 9f, x + 9f, y + 9f))
+                    1 -> {
+                      doodlePath.moveTo(x - 8f, y - 6f)
+                      doodlePath.lineTo(x + 8f, y + 6f)
+                    }
                     else -> {
                       val r = 10f
-                      val p1 = Offset(x + r * cos(-PI / 2).toFloat(), y + r * sin(-PI / 2).toFloat())
-                      val p2 = Offset(x + r * cos(PI / 6).toFloat(), y + r * sin(PI / 6).toFloat())
-                      val p3 = Offset(x + r * cos(5 * PI / 6).toFloat(), y + r * sin(5 * PI / 6).toFloat())
-                      lines.add(p1 to p2)
-                      lines.add(p2 to p3)
-                      lines.add(p3 to p1)
+                      doodlePath.moveTo(x + r * cTop, y + r * sTop)
+                      doodlePath.lineTo(x + r * cRight, y + r * sRight)
+                      doodlePath.lineTo(x + r * cLeft, y + r * sLeft)
+                      doodlePath.close()
                     }
                   }
                   x += stepX
@@ -235,8 +245,7 @@ fun ChatWallpaperBackground(
                 row++
               }
               onDrawBehind {
-                circles.forEach { c -> drawCircle(color = tint, radius = 9f, center = c, style = stroke2) }
-                lines.forEach { (a, b) -> drawLine(tint, a, b, strokeWidth = 1.9f) }
+                drawPath(path = doodlePath, color = tint, style = stroke2)
               }
             }
             "aurora" -> {

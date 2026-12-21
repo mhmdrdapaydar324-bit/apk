@@ -15,6 +15,9 @@ object Formatters {
   private val TEHRAN_TZ: TimeZone = TimeZone.getTimeZone("Asia/Tehran")
   private val UTC_TZ: TimeZone = TimeZone.getTimeZone("UTC")
   private val isoMillisCache = LruCache<String, Long>(1024)
+  private val messageTimeCache = LruCache<String, String>(512)
+  private val shortDateTimeCache = LruCache<String, String>(512)
+  private val dayHeaderCache = LruCache<String, String>(512)
 
   private val timeLocalFmt = object : ThreadLocal<SimpleDateFormat>() {
     override fun initialValue() = SimpleDateFormat("HH:mm", Locale.US)
@@ -152,30 +155,45 @@ object Formatters {
     }
   }
 
+  private fun currentDayBucket(): String {
+    val now = Calendar.getInstance()
+    return "${now.timeZone.id}|${now.get(Calendar.YEAR)}-${now.get(Calendar.DAY_OF_YEAR)}"
+  }
+
   fun formatMessageTime(iso: String?): String {
+    if (iso.isNullOrBlank()) return ""
+    val tzId = TimeZone.getDefault().id
+    val cacheKey = "$tzId|$iso"
+    messageTimeCache.get(cacheKey)?.let { return it }
     val millis = parseIsoMillis(iso) ?: return ""
     val fmt = timeLocalFmt.get() ?: return ""
     fmt.timeZone = TimeZone.getDefault()
-    return toPersianDigits(fmt.format(Date(millis)))
+    val formatted = toPersianDigits(fmt.format(Date(millis)))
+    messageTimeCache.put(cacheKey, formatted)
+    return formatted
   }
 
   fun formatShortDateTime(iso: String?): String {
+    if (iso.isNullOrBlank()) return ""
+    val cacheKey = "${currentDayBucket()}|$iso"
+    shortDateTimeCache.get(cacheKey)?.let { return it }
     val millis = parseIsoMillis(iso) ?: return ""
     val calNow = Calendar.getInstance()
     val calMsg = Calendar.getInstance().apply { timeInMillis = millis }
 
-    val sameDay =
+    val formatted = when {
       calNow.get(Calendar.YEAR) == calMsg.get(Calendar.YEAR) &&
-        calNow.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR)
-    if (sameDay) return formatMessageTime(iso)
-
-    val calYesterday = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
-    val isYesterday =
-      calYesterday.get(Calendar.YEAR) == calMsg.get(Calendar.YEAR) &&
-        calYesterday.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR)
-    if (isYesterday) return "دیروز"
-
-    return formatJalaliDate(calMsg, calNow)
+        calNow.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR) -> formatMessageTime(iso)
+      else -> {
+        val calYesterday = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
+        val isYesterday =
+          calYesterday.get(Calendar.YEAR) == calMsg.get(Calendar.YEAR) &&
+            calYesterday.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR)
+        if (isYesterday) "دیروز" else formatJalaliDate(calMsg, calNow)
+      }
+    }
+    shortDateTimeCache.put(cacheKey, formatted)
+    return formatted
   }
 
   fun formatDayKey(iso: String?): String {
@@ -185,23 +203,29 @@ object Formatters {
   }
 
   fun formatDayHeader(iso: String?): String {
+    if (iso.isNullOrBlank()) return ""
+    val cacheKey = "${currentDayBucket()}|$iso"
+    dayHeaderCache.get(cacheKey)?.let { return it }
     val millis = parseIsoMillis(iso) ?: return ""
     val calNow = Calendar.getInstance()
     val calMsg = Calendar.getInstance().apply { timeInMillis = millis }
-    if (
+    val formatted = when {
       calNow.get(Calendar.YEAR) == calMsg.get(Calendar.YEAR) &&
-        calNow.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR)
-    ) {
-      return "امروز"
+        calNow.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR) -> "امروز"
+      else -> {
+        val calYesterday = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
+        if (
+          calYesterday.get(Calendar.YEAR) == calMsg.get(Calendar.YEAR) &&
+            calYesterday.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR)
+        ) {
+          "دیروز"
+        } else {
+          formatJalaliDate(calMsg, calNow)
+        }
+      }
     }
-    val calYesterday = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
-    if (
-      calYesterday.get(Calendar.YEAR) == calMsg.get(Calendar.YEAR) &&
-        calYesterday.get(Calendar.DAY_OF_YEAR) == calMsg.get(Calendar.DAY_OF_YEAR)
-    ) {
-      return "دیروز"
-    }
-    return formatJalaliDate(calMsg, calNow)
+    dayHeaderCache.put(cacheKey, formatted)
+    return formatted
   }
 
   fun resolveMediaUrl(raw: String?): String? {

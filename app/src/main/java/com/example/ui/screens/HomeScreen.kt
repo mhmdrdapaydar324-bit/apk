@@ -251,6 +251,11 @@ fun HomeScreen(
         drawerContainerColor = extColors.drawerBackground,
         drawerShape = RoundedCornerShape(0.dp),
       ) {
+        if (
+          drawerState.isOpen ||
+            drawerState.targetValue == DrawerValue.Open ||
+            drawerState.isAnimationRunning
+        ) {
         val me = drawerHeaderState.currentUser
         val meLiveBadge = drawerHeaderState.meBadges
         val meYellowExpiry = meLiveBadge?.yellowBadgeExpiresAt ?: me?.yellowBadgeExpiresAt
@@ -475,10 +480,11 @@ fun HomeScreen(
             modifier = Modifier.size(22.dp).clip(RoundedCornerShape(6.dp)),
           )
           Text(
-            text = "کاردینال — نسخه 3.5.3",
+            text = "کاردینال — نسخه 3.5.5",
             style = MaterialTheme.typography.labelSmall,
             color = extColors.textDim,
           )
+        }
         }
       }
     },
@@ -2246,7 +2252,6 @@ private fun ChatListRow(
       contentAlignment = Alignment.Center,
       modifier =
         Modifier.size(54.dp)
-          .clip(CircleShape)
           .combinedClickable(
             onClick = onClick,
             onLongClick = onAvatarLongClick,
@@ -2571,35 +2576,29 @@ private fun ChatListRow(
                 )
               }
             }
-            AnimatedContent(
-              targetState = unreadCount to isManualUnread,
-              transitionSpec = { (scaleIn(tween(150)) togetherWith scaleOut(tween(120))) },
-              label = "unreadPill",
-            ) { (count, manualDot) ->
-              if (count > 0) {
-                Box(
-                  modifier =
-                    Modifier.defaultMinSize(minWidth = 22.dp, minHeight = 22.dp)
-                      .clip(CircleShape)
-                      .background(if (chat.isMuted) extColors.mutedBadge else extColors.unreadBadge)
-                      .padding(horizontal = 6.dp),
-                  contentAlignment = Alignment.Center,
-                ) {
-                  Text(
-                    text = Formatters.formatInt(count),
-                    fontSize = 11.5.sp,
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                  )
-                }
-              } else if (manualDot) {
-                Box(
-                  modifier =
-                    Modifier.size(10.dp)
-                      .clip(CircleShape)
-                      .background(if (chat.isMuted) extColors.mutedBadge else extColors.unreadBadge)
+            if (unreadCount > 0) {
+              Box(
+                modifier =
+                  Modifier.defaultMinSize(minWidth = 22.dp, minHeight = 22.dp)
+                    .clip(CircleShape)
+                    .background(if (chat.isMuted) extColors.mutedBadge else extColors.unreadBadge)
+                    .padding(horizontal = 6.dp),
+                contentAlignment = Alignment.Center,
+              ) {
+                Text(
+                  text = Formatters.formatInt(unreadCount),
+                  fontSize = 11.5.sp,
+                  color = Color.White,
+                  fontWeight = FontWeight.SemiBold,
                 )
               }
+            } else if (isManualUnread) {
+              Box(
+                modifier =
+                  Modifier.size(10.dp)
+                    .clip(CircleShape)
+                    .background(if (chat.isMuted) extColors.mutedBadge else extColors.unreadBadge)
+              )
             }
           }
         }

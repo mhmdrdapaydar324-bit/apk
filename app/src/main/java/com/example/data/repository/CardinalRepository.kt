@@ -694,10 +694,24 @@ class CardinalRepository(context: Context) {
     api.unbanMember(id, uid)
   }
 
-  suspend fun markRead(id: Long, lastReadMessageId: Long? = null): ApiResult<ReadResponseDto> =
-    safeCall {
-      api.markRead(id, MarkReadRequest(lastReadMessageId))
+  suspend fun markRead(id: Long, lastReadMessageId: Long? = null): ApiResult<ReadResponseDto> {
+    val uid = prefs.getUserId()
+    val res = safeCall { api.markRead(id, MarkReadRequest(lastReadMessageId)) }
+    if (res is ApiResult.Success && uid != null) {
+      val serverReadId = res.data.lastReadMessageId ?: lastReadMessageId
+      val serverUnread = res.data.unreadCount.coerceAtLeast(0)
+      patchCachedChat(uid, id) { chat ->
+        val mergedReadId =
+          maxOf(chat.lastReadMessageId ?: 0L, serverReadId ?: 0L).takeIf { it > 0L }
+        chat.copy(
+          unreadCount = serverUnread,
+          isMarkedUnread = false,
+          lastReadMessageId = mergedReadId,
+        )
+      }
     }
+    return res
+  }
 
   suspend fun sendTyping(id: Long, isTyping: Boolean = true): ApiResult<GenericActionResponseDto> =
     safeCall {

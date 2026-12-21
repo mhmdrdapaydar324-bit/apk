@@ -165,11 +165,13 @@ class CardinalAndroidTextToolbar(
 
     status = TextToolbarStatus.Shown
     actionMode =
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-        view.startActionMode(floatingCallback, ActionMode.TYPE_FLOATING)
-      } else {
-        view.startActionMode(legacyCallback)
-      }
+      runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          view.startActionMode(floatingCallback, ActionMode.TYPE_FLOATING)
+        } else {
+          view.startActionMode(legacyCallback)
+        }
+      }.getOrNull()
     if (actionMode == null) {
       status = TextToolbarStatus.Hidden
     }
@@ -177,7 +179,7 @@ class CardinalAndroidTextToolbar(
 
   override fun hide() {
     status = TextToolbarStatus.Hidden
-    actionMode?.finish()
+    runCatching { actionMode?.finish() }
     actionMode = null
   }
 

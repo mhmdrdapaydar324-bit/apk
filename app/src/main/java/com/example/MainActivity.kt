@@ -146,20 +146,33 @@ class MainActivity : ComponentActivity() {
               // Zero permanent notification banner while app is in foreground.
               runCatching { context.stopService(Intent(context, CardinalSyncService::class.java)) }
             }
-            Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
-              if (event == Lifecycle.Event.ON_PAUSE) {
-                mainViewModel.setForeground(false)
-              }
-              if (backgroundSyncEnabled && isAuthenticated) {
+            Lifecycle.Event.ON_PAUSE -> {
+              mainViewModel.setForeground(false)
+              val hostActivity = context as? android.app.Activity
+              val isRealBackgroundTransition =
+                hostActivity == null || (!hostActivity.isChangingConfigurations && !hostActivity.isFinishing)
+              if (
+                isRealBackgroundTransition &&
+                  backgroundSyncEnabled &&
+                  isAuthenticated &&
+                  CardinalNotificationHelper.hasNotificationPermission(context)
+              ) {
                 runCatching {
                   ContextCompat.startForegroundService(
                     context,
                     Intent(context, CardinalSyncService::class.java),
                   )
+                }.onFailure { err ->
+                  android.util.Log.w("MainActivity", "Skipped background sync FGS start: ${err.message}")
                 }
               }
             }
-            else -> {}
+            Lifecycle.Event.ON_STOP -> {
+              // NEVER call startForegroundService in ON_STOP — on Android 14+/One UI 6.1 the app is
+              // already backgrounded and starting a dataSync FGS here triggers crash loops.
+              mainViewModel.setForeground(false)
+            }
+            else -> Unit
           }
         }
         lifecycleOwner.lifecycle.addObserver(observer)

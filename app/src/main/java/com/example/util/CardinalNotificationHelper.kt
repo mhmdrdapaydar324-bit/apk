@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -25,38 +26,42 @@ object CardinalNotificationHelper {
 
   fun ensureChannels(context: Context) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-        ?: return
+      runCatching {
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+          ?: return
 
-      if (manager.getNotificationChannel(CHANNEL_MESSAGES) == null) {
-        val channel =
-          NotificationChannel(
-              CHANNEL_MESSAGES,
-              "پیام‌های جدید کاردینال",
-              NotificationManager.IMPORTANCE_HIGH,
-            )
-            .apply {
-              description = "اعلان دریافت پیام‌های جدید در گفت‌وگوهای دارای اعلان فعال"
-              enableVibration(true)
-              enableLights(true)
-            }
-        manager.createNotificationChannel(channel)
-      }
+        if (manager.getNotificationChannel(CHANNEL_MESSAGES) == null) {
+          val channel =
+            NotificationChannel(
+                CHANNEL_MESSAGES,
+                "پیام‌های جدید کاردینال",
+                NotificationManager.IMPORTANCE_HIGH,
+              )
+              .apply {
+                description = "اعلان دریافت پیام‌های جدید در گفت‌وگوهای دارای اعلان فعال"
+                enableVibration(true)
+                enableLights(true)
+              }
+          manager.createNotificationChannel(channel)
+        }
 
-      if (manager.getNotificationChannel(CHANNEL_SYNC_STATUS) == null) {
-        val syncChannel =
-          NotificationChannel(
-              CHANNEL_SYNC_STATUS,
-              "همگام‌سازی پس‌زمینه کاردینال",
-              NotificationManager.IMPORTANCE_MIN,
-            )
-            .apply {
-              description = "نمایشگر بی‌صدا برای دریافت آنی پیام‌ها خارج از برنامه"
-              setSound(null, null)
-              enableVibration(false)
-              setShowBadge(false)
-            }
-        manager.createNotificationChannel(syncChannel)
+        if (manager.getNotificationChannel(CHANNEL_SYNC_STATUS) == null) {
+          val syncChannel =
+            NotificationChannel(
+                CHANNEL_SYNC_STATUS,
+                "همگام‌سازی پس‌زمینه کاردینال",
+                NotificationManager.IMPORTANCE_MIN,
+              )
+              .apply {
+                description = "نمایشگر بی‌صدا برای دریافت آنی پیام‌ها خارج از برنامه"
+                setSound(null, null)
+                enableVibration(false)
+                setShowBadge(false)
+              }
+          manager.createNotificationChannel(syncChannel)
+        }
+      }.onFailure { t ->
+        Log.w("CardinalNotif", "ensureChannels failed safely: ${t.message}")
       }
     }
   }
@@ -144,8 +149,8 @@ object CardinalNotificationHelper {
 
     try {
       NotificationManagerCompat.from(context).notify(chatId.toInt(), notification)
-    } catch (_: SecurityException) {
-      // Permission revoked concurrently; ignore safely
+    } catch (t: Throwable) {
+      Log.w("CardinalNotif", "showNewMessageNotification failed safely: ${t.message}")
     }
   }
 
@@ -198,8 +203,8 @@ object CardinalNotificationHelper {
 
     try {
       NotificationManagerCompat.from(context).notify(notificationId, notification)
-    } catch (_: SecurityException) {
-      // Permission revoked concurrently; ignore safely
+    } catch (t: Throwable) {
+      Log.w("CardinalNotif", "showNewReactionNotification failed safely: ${t.message}")
     }
   }
 }

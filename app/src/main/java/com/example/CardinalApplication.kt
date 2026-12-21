@@ -28,7 +28,7 @@ class CardinalApplication : Application(), ImageLoaderFactory {
   override fun onCreate() {
     super.onCreate()
     Coil.setImageLoader(this)
-    CardinalNotificationHelper.ensureChannels(this)
+    runCatching { CardinalNotificationHelper.ensureChannels(this) }
     repository = CardinalRepository(this)
     syncEngine = CardinalSyncEngine(repository)
   }

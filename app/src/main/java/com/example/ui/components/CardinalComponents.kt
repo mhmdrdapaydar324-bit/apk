@@ -193,12 +193,23 @@ private val dataUriBitmapCache = LruCache<String, ImageBitmap>(64)
 fun decodeDataUriImageBitmap(url: String?): ImageBitmap? {
   if (url == null || !url.startsWith("data:image/", ignoreCase = true)) return null
   dataUriBitmapCache.get(url)?.let { return it }
-  val decoded = runCatching {
-    val commaIdx = url.indexOf(',')
-    if (commaIdx <= 0) return null
-    val bytes = Base64.decode(url.substring(commaIdx + 1), Base64.DEFAULT)
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-  }.getOrNull()
+  val decoded =
+    try {
+      val commaIdx = url.indexOf(',')
+      if (commaIdx <= 0) return null
+      val bytes = Base64.decode(url.substring(commaIdx + 1), Base64.DEFAULT)
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+      var sampleSize = 1
+      val maxDim = 1024
+      while (bounds.outWidth / sampleSize > maxDim || bounds.outHeight / sampleSize > maxDim) {
+        sampleSize *= 2
+      }
+      val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+      BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+    } catch (_: Throwable) {
+      null
+    }
   if (decoded != null) {
     dataUriBitmapCache.put(url, decoded)
   }
