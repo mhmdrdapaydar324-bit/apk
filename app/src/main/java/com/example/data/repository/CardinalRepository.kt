@@ -47,7 +47,7 @@ class CardinalRepository(context: Context) {
     Collections.synchronizedSet(mutableSetOf())
 
   private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-  private val memoryMessagesCache = LruCache<Long, List<MessageDto>>(16)
+  private val memoryMessagesCache = LruCache<Long, List<MessageDto>>(32)
   private val parsedChatCache = LruCache<Long, Pair<String, ChatDto>>(200)
   private val parsedMessageCache = LruCache<Long, Pair<String, MessageDto>>(1200)
 
@@ -103,6 +103,24 @@ class CardinalRepository(context: Context) {
         .getLatestMessages(uid, chatId, limit)
         .mapNotNull { decodeMessageCached(it.messageId, it.messageJson) }
         .distinctBy { it.id }
+    }
+  }
+
+  suspend fun prewarmTopChats(ownerUserId: Long, chatIds: List<Long>) {
+    if (ownerUserId <= 0L || chatIds.isEmpty()) return
+    withContext(Dispatchers.IO) {
+      for (chatId in chatIds.take(8)) {
+        if (chatId <= 0L) continue
+        if (memoryMessagesCache.get(chatId)?.isNotEmpty() == true) continue
+        val msgs =
+          messageDao
+            .getLatestMessages(ownerUserId, chatId, 30)
+            .mapNotNull { decodeMessageCached(it.messageId, it.messageJson) }
+            .distinctBy { it.id }
+        if (msgs.isNotEmpty()) {
+          putMemoryCachedMessages(chatId, msgs)
+        }
+      }
     }
   }
 
@@ -759,6 +777,41 @@ class CardinalRepository(context: Context) {
     return res
   }
 
+  suspend fun patchLocalChatReactions(chatId: Long, remainingIds: List<Long>) {
+    val uid = prefs.getUserId() ?: return
+    patchCachedChat(uid, chatId) { chat ->
+      chat.copy(
+        unreadReactionsCount = remainingIds.size,
+        unreadReactionMessageIds = remainingIds,
+      )
+    }
+  }
+
+  suspend fun markReactionsRead(
+    chatId: Long,
+    messageId: Long? = null,
+    messageIds: List<Long>? = null,
+    markAll: Boolean = false,
+  ): ApiResult<MarkReactionReadResponseDto> {
+    val req =
+      MarkReactionReadRequest(
+        messageId = messageId,
+        messageIds = messageIds?.takeIf { it.isNotEmpty() },
+        markAll = if (markAll) true else null,
+      )
+    val res = safeCall { api.markReactionsRead(chatId, req) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      patchCachedChat(uid, chatId) { chat ->
+        chat.copy(
+          unreadReactionsCount = res.data.unreadReactionsCount,
+          unreadReactionMessageIds = res.data.unreadReactionMessageIds,
+        )
+      }
+    }
+    return res
+  }
+
   suspend fun setChatAutoDelete(id: Long, seconds: Int): ApiResult<AutoDeleteResponseDto> {
     val res = safeCall { api.setChatAutoDelete(id, AutoDeleteRequest(seconds)) }
     val uid = prefs.getUserId()
@@ -1170,6 +1223,33 @@ class CardinalRepository(context: Context) {
         if (json != existing.messageJson) {
           messageDao.upsertMessages(listOf(existing.copy(messageJson = json)))
         }
+      }
+    }
+  }
+
+  suspend fun updateCachedMessagePoll(
+    chatId: Long,
+    messageId: Long,
+    poll: PollDto,
+  ) {
+    val uid = prefs.getUserId() ?: return
+    if (chatId <= 0L || messageId <= 0L) return
+    withContext(Dispatchers.IO) {
+      db.withTransaction {
+        val existing = messageDao.getMessagesByIds(uid, chatId, listOf(messageId)).firstOrNull()
+          ?: return@withTransaction
+        val msg = runCatching { messageAdapter.fromJson(existing.messageJson) }.getOrNull()
+          ?: return@withTransaction
+        val updated = msg.copy(poll = poll)
+        val json = messageAdapter.toJson(updated)
+        if (json != existing.messageJson) {
+          parsedMessageCache.put(messageId, json to updated)
+          messageDao.upsertMessages(listOf(existing.copy(messageJson = json)))
+        }
+      }
+      memoryMessagesCache.get(chatId)?.let { list ->
+        val next = list.map { if (it.id == messageId) it.copy(poll = poll) else it }
+        memoryMessagesCache.put(chatId, next)
       }
     }
   }

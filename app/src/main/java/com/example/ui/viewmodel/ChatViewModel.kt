@@ -323,21 +323,23 @@ class ChatViewModel(
       viewModelScope.launch {
         val uid = repo.prefs.getUserId() ?: return@launch
 
-        // Step 1: Hydrate cached chat metadata & draft immediately on IO.
-        val cachedChat = withContext(Dispatchers.IO) { repo.getCachedChat(uid, targetChatId) }
-        val cachedCount = withContext(Dispatchers.IO) { repo.getCachedMessageCount(targetChatId) }
-        val savedDraft = withContext(Dispatchers.IO) { repo.getDraftText(targetChatId) }
-
-        if (cachedChat != null) {
-          _uiState.update { st ->
-            st.copy(
-              chat = st.chat ?: cachedChat,
-              draftText = if (st.draftText.isEmpty() && savedDraft.isNotBlank()) savedDraft else st.draftText,
+        // Step 1: Hydrate cached chat metadata, count & draft in one IO hop.
+        val (cachedChat, cachedCount, savedDraft) =
+          withContext(Dispatchers.IO) {
+            Triple(
+              repo.getCachedChat(uid, targetChatId),
+              repo.getCachedMessageCount(targetChatId),
+              repo.getDraftText(targetChatId),
             )
           }
-        } else if (savedDraft.isNotBlank()) {
+
+        if (cachedChat != null || savedDraft.isNotBlank()) {
           _uiState.update { st ->
-            if (st.draftText.isEmpty()) st.copy(draftText = savedDraft) else st
+            val nextChat = st.chat ?: cachedChat
+            val nextDraft =
+              if (st.draftText.isEmpty() && savedDraft.isNotBlank()) savedDraft else st.draftText
+            if (nextChat === st.chat && nextDraft == st.draftText) st
+            else st.copy(chat = nextChat, draftText = nextDraft)
           }
         }
 
@@ -380,9 +382,9 @@ class ChatViewModel(
           }
         }
 
-        // Step 3: Let the 200ms NavHost slide transition finish cleanly when messages are already on screen.
+        // Step 3: Let the NavHost slide transition finish cleanly when messages are already on screen.
         if (_uiState.value.messages.isNotEmpty() || cachedCount > 0) {
-          delay(230L)
+          delay(260L)
         }
 
         // Step 4: Parallelize lean chat detail (membersLimit = 1) + message sync, applying in one update.
@@ -1326,11 +1328,14 @@ class ChatViewModel(
     viewModelScope.launch {
       when (val res = repo.votePoll(messageId, optionIndexes)) {
         is ApiResult.Success -> {
+          val updatedPoll = res.data.poll
           _uiState.update { st ->
             st.copy(
-              messages = st.messages.map { if (it.id == messageId) it.copy(poll = res.data.poll) else it }
+              messages = st.messages.map { if (it.id == messageId) it.copy(poll = updatedPoll) else it }
             )
           }
+          syncEngine?.applyLocalMessagePoll(messageId, updatedPoll)
+          repo.updateCachedMessagePoll(currentChatId, messageId, updatedPoll)
         }
         is ApiResult.Error -> _uiState.update { it.copy(errorMessage = res.message) }
       }
@@ -1353,11 +1358,14 @@ class ChatViewModel(
     viewModelScope.launch {
       when (val res = repo.closePoll(messageId)) {
         is ApiResult.Success -> {
+          val updatedPoll = res.data.poll
           _uiState.update { st ->
             st.copy(
-              messages = st.messages.map { if (it.id == messageId) it.copy(poll = res.data.poll) else it }
+              messages = st.messages.map { if (it.id == messageId) it.copy(poll = updatedPoll) else it }
             )
           }
+          syncEngine?.applyLocalMessagePoll(messageId, updatedPoll)
+          repo.updateCachedMessagePoll(currentChatId, messageId, updatedPoll)
         }
         is ApiResult.Error -> _uiState.update { it.copy(errorMessage = res.message) }
       }

@@ -765,12 +765,12 @@ fun PollBubbleCard(
       horizontalArrangement = Arrangement.SpaceBetween,
     ) {
       Text(
-        text = "${Formatters.formatInt(poll.totalVotes)} رأی",
+        text = "${Formatters.formatInt(poll.effectiveTotalVoters)} رأی",
         style = MaterialTheme.typography.labelSmall,
         color = metaColor,
       )
       Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (!poll.isAnonymous && poll.totalVotes > 0) {
+        if (!poll.isAnonymous && poll.effectiveTotalVoters > 0) {
           TextButton(onClick = onViewVoters, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
             Text("مشاهده آرا", style = MaterialTheme.typography.labelSmall, color = accentColor)
           }

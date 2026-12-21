@@ -21,6 +21,7 @@ object CardinalNotificationHelper {
   const val CHANNEL_MESSAGES = "cardinal_messages"
   const val CHANNEL_SYNC_STATUS = "cardinal_sync_status"
   const val EXTRA_OPEN_CHAT_ID = "open_chat_id"
+  const val EXTRA_JUMP_MESSAGE_ID = "jump_message_id"
 
   fun ensureChannels(context: Context) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -143,6 +144,60 @@ object CardinalNotificationHelper {
 
     try {
       NotificationManagerCompat.from(context).notify(chatId.toInt(), notification)
+    } catch (_: SecurityException) {
+      // Permission revoked concurrently; ignore safely
+    }
+  }
+
+  fun showNewReactionNotification(
+    context: Context,
+    chat: ChatDto?,
+    chatId: Long,
+    messageId: Long,
+    emoji: String,
+    reactorName: String,
+  ) {
+    if (!hasNotificationPermission(context)) return
+    ensureChannels(context)
+
+    val chatTitle = if (chat != null) Formatters.chatDisplayTitle(chat) else "کاردینال"
+    val safeName = reactorName.ifBlank { "کاربر" }
+    val contentText = "$emoji $safeName به پیام شما واکنش نشان داد"
+
+    val intent =
+      Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        putExtra(EXTRA_OPEN_CHAT_ID, chatId)
+        if (messageId > 0L) {
+          putExtra(EXTRA_JUMP_MESSAGE_ID, messageId)
+        }
+      }
+
+    val notificationId = (chatId * 31L + 70000L).toInt()
+    val pendingIntent =
+      PendingIntent.getActivity(
+        context,
+        notificationId,
+        intent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val notification =
+      NotificationCompat.Builder(context, CHANNEL_MESSAGES)
+        .setSmallIcon(R.drawable.ic_notification_cardinal)
+        .setContentTitle(chatTitle)
+        .setContentText(contentText)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setDefaults(Notification.DEFAULT_ALL)
+        .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+        .setAutoCancel(true)
+        .setContentIntent(pendingIntent)
+        .build()
+
+    try {
+      NotificationManagerCompat.from(context).notify(notificationId, notification)
     } catch (_: SecurityException) {
       // Permission revoked concurrently; ignore safely
     }

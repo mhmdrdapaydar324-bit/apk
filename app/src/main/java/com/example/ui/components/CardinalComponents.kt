@@ -17,7 +17,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -44,12 +46,15 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
@@ -81,6 +86,7 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /**
@@ -182,7 +188,7 @@ fun PremiumYellowBadge(size: Dp = 16.dp) {
   )
 }
 
-private val dataUriBitmapCache = LruCache<String, ImageBitmap>(32)
+private val dataUriBitmapCache = LruCache<String, ImageBitmap>(64)
 
 fun decodeDataUriImageBitmap(url: String?): ImageBitmap? {
   if (url == null || !url.startsWith("data:image/", ignoreCase = true)) return null
@@ -343,19 +349,25 @@ fun CardinalAvatar(
       modifier
         .minimumInteractiveComponentSize()
         .size(size)
-        .clip(CircleShape)
-        .clickable(onClick = onClick)
     } else {
       modifier.size(size)
+    }
+
+  val clickLayerModifier =
+    if (onClick != null) {
+      Modifier.fillMaxSize().clip(CircleShape).clickable(onClick = onClick)
+    } else {
+      Modifier.fillMaxSize()
     }
 
   val innerRingPad = if (ringBrush != null) (if (size >= 48.dp) 2.5.dp else 2.dp) else 0.dp
 
   Box(modifier = outerModifier, contentAlignment = Alignment.Center) {
-    if (ringBrush != null) {
-      Box(
-        modifier = Modifier
-          .fillMaxSize()
+    Box(modifier = clickLayerModifier, contentAlignment = Alignment.Center) {
+      if (ringBrush != null) {
+        Box(
+          modifier = Modifier
+            .fillMaxSize()
           .border(width = if (size >= 48.dp) 2.2.dp else 1.8.dp, brush = ringBrush, shape = CircleShape)
           .padding(innerRingPad),
         contentAlignment = Alignment.Center,
@@ -431,13 +443,16 @@ fun CardinalAvatar(
         },
       )
     }
+    }
 
     if (isOnline && !isSavedMessages) {
       // In RTL, BottomEnd aligns to the bottom-LEFT corner of the avatar.
-      val dotSize = if (size >= 48.dp) 13.dp else (size * 0.26f).coerceAtLeast(10.dp)
+      // Drawn outside the clipped avatar layer with higher zIndex so it is never clipped.
+      val dotSize = if (size >= 48.dp) 14.dp else (size * 0.28f).coerceAtLeast(10.dp)
       Box(
         modifier =
           Modifier.align(Alignment.BottomEnd)
+            .zIndex(2f)
             .size(dotSize)
             .clip(CircleShape)
             .background(onlineBorderColor ?: extColors.listBackground)
@@ -1510,8 +1525,222 @@ fun extractGlassLinksFromBody(body: String): List<Pair<String, String>> =
  * Uses Text + onTextLayout + pointerInput so tapping plain text delegates to [onPlainTextClick]
  * while spoilers, @mentions, #join= codes, and URLs handle their own taps without triggering the menu.
  */
+private sealed interface RichMessageSegment {
+  data class Text(val value: String) : RichMessageSegment
+  data class CodeBlock(val language: String?, val code: String) : RichMessageSegment
+}
+
+private val FENCED_CODE_BLOCK_REGEX =
+  Regex("""```([a-zA-Z0-9_+#.-]*)[^\S\n]*\n?([\s\S]*?)```""")
+
+private val RICH_SEGMENTS_CACHE = LruCache<String, List<RichMessageSegment>>(250)
+
+private fun parseRichMessageSegments(raw: String): List<RichMessageSegment> {
+  if (!raw.contains("```")) return listOf(RichMessageSegment.Text(raw))
+  RICH_SEGMENTS_CACHE.get(raw)?.let { return it }
+  val out = mutableListOf<RichMessageSegment>()
+  var lastIdx = 0
+  for (match in FENCED_CODE_BLOCK_REGEX.findAll(raw)) {
+    if (match.range.first > lastIdx) {
+      val before = raw.substring(lastIdx, match.range.first).trim('\n')
+      if (before.isNotEmpty()) out.add(RichMessageSegment.Text(before))
+    }
+    val lang = match.groups[1]?.value?.trim()?.takeIf { it.isNotBlank() }
+    val code = match.groups[2]?.value?.trimEnd('\n').orEmpty()
+    out.add(RichMessageSegment.CodeBlock(language = lang, code = code))
+    lastIdx = match.range.last + 1
+  }
+  if (lastIdx < raw.length) {
+    val after = raw.substring(lastIdx).trim('\n')
+    if (after.isNotEmpty()) out.add(RichMessageSegment.Text(after))
+  }
+  val result = out.ifEmpty { listOf(RichMessageSegment.Text(raw)) }
+  RICH_SEGMENTS_CACHE.put(raw, result)
+  return result
+}
+
 @Composable
 fun RichMessageText(
+  text: String,
+  textColor: Color,
+  linkColor: Color = MaterialTheme.colorScheme.secondary,
+  fontSize: TextUnit = TextUnit.Unspecified,
+  onUsernameClick: (String) -> Unit,
+  onInviteCodeClick: (String) -> Unit,
+  onUrlClick: (String) -> Unit,
+  onHashtagClick: (String) -> Unit = {},
+  onPermalinkClick: ((handle: String, postId: Long) -> Unit)? = null,
+  onPlainTextClick: () -> Unit = {},
+  onDoubleTap: (() -> Unit)? = null,
+  onLongPress: () -> Unit = {},
+  highlightUsername: String? = null,
+  modifier: Modifier = Modifier,
+) {
+  val segments = remember(text) { parseRichMessageSegments(text) }
+  if (segments.size == 1 && segments[0] is RichMessageSegment.Text) {
+    RichTextParagraph(
+      text = (segments[0] as RichMessageSegment.Text).value,
+      textColor = textColor,
+      linkColor = linkColor,
+      fontSize = fontSize,
+      onUsernameClick = onUsernameClick,
+      onInviteCodeClick = onInviteCodeClick,
+      onUrlClick = onUrlClick,
+      onHashtagClick = onHashtagClick,
+      onPermalinkClick = onPermalinkClick,
+      onPlainTextClick = onPlainTextClick,
+      onDoubleTap = onDoubleTap,
+      onLongPress = onLongPress,
+      highlightUsername = highlightUsername,
+      modifier = modifier,
+    )
+    return
+  }
+
+  Column(
+    modifier = modifier,
+    verticalArrangement = Arrangement.spacedBy(6.dp),
+  ) {
+    segments.forEach { seg ->
+      when (seg) {
+        is RichMessageSegment.Text -> {
+          RichTextParagraph(
+            text = seg.value,
+            textColor = textColor,
+            linkColor = linkColor,
+            fontSize = fontSize,
+            onUsernameClick = onUsernameClick,
+            onInviteCodeClick = onInviteCodeClick,
+            onUrlClick = onUrlClick,
+            onHashtagClick = onHashtagClick,
+            onPermalinkClick = onPermalinkClick,
+            onPlainTextClick = onPlainTextClick,
+            onDoubleTap = onDoubleTap,
+            onLongPress = onLongPress,
+            highlightUsername = highlightUsername,
+          )
+        }
+        is RichMessageSegment.CodeBlock -> {
+          RichCodeBlockCard(
+            language = seg.language,
+            code = seg.code,
+            textColor = textColor,
+            linkColor = linkColor,
+            fontSize = fontSize,
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun RichCodeBlockCard(
+  language: String?,
+  code: String,
+  textColor: Color,
+  linkColor: Color,
+  fontSize: TextUnit,
+) {
+  val extColors = LocalCardinalColors.current
+  @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
+  val haptic = LocalHapticFeedback.current
+  val context = LocalContext.current
+  var copied by remember(code) { mutableStateOf(false) }
+
+  LaunchedEffect(copied) {
+    if (copied) {
+      delay(1500L)
+      copied = false
+    }
+  }
+
+  val cardBg = if (extColors.isDark) Color(0xFF0B0F17) else Color(0xFFEFF3F9)
+  val headerBg = if (extColors.isDark) Color(0xFF151C28) else Color(0xFFE2E8F0)
+  val borderColor = if (extColors.isDark) Color.White.copy(alpha = 0.08f) else Color(0xFFCBD5E1)
+  val codeTextColor = if (extColors.isDark) Color(0xFFE2E8F0) else Color(0xFF0F172A)
+  val codeFontSize =
+    if (fontSize != TextUnit.Unspecified) (fontSize.value * 0.86f).coerceIn(11.5f, 15.5f).sp
+    else 12.5.sp
+
+  CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+    Surface(
+      shape = RoundedCornerShape(10.dp),
+      color = cardBg,
+      border = BorderStroke(0.75.dp, borderColor),
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+          modifier =
+            Modifier.fillMaxWidth()
+              .background(headerBg)
+              .padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Text(
+            text = (language?.uppercase() ?: "CODE"),
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = linkColor.copy(alpha = 0.9f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier =
+              Modifier.minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(6.dp))
+                .clickable {
+                  clipboard.setText(AnnotatedString(code))
+                  haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                  copied = true
+                  Toast.makeText(context, "کد کپی شد", Toast.LENGTH_SHORT).show()
+                }
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Icon(
+              imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+              contentDescription = "کپی کد",
+              tint = if (copied) OnlineEmerald else textColor.copy(alpha = 0.72f),
+              modifier = Modifier.size(13.dp),
+            )
+            Text(
+              text = if (copied) "کپی شد" else "کپی",
+              fontSize = 11.sp,
+              color = if (copied) OnlineEmerald else textColor.copy(alpha = 0.72f),
+              fontWeight = FontWeight.Medium,
+            )
+          }
+        }
+        Box(
+          modifier =
+            Modifier.fillMaxWidth()
+              .horizontalScroll(rememberScrollState())
+              .padding(horizontal = 10.dp, vertical = 8.dp),
+        ) {
+          Text(
+            text = code,
+            style =
+              TextStyle(
+                fontFamily = FontFamily.Monospace,
+                color = codeTextColor,
+                fontSize = codeFontSize,
+                lineHeight = (codeFontSize.value * 1.48f).sp,
+                textDirection = TextDirection.Ltr,
+              ),
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun RichTextParagraph(
   text: String,
   textColor: Color,
   linkColor: Color = MaterialTheme.colorScheme.secondary,

@@ -220,17 +220,6 @@ fun HomeScreen(
     }
   }
 
-  val lifecycleOwner = LocalLifecycleOwner.current
-  DisposableEffect(lifecycleOwner) {
-    val observer = LifecycleEventObserver { _, event ->
-      if (event == Lifecycle.Event.ON_RESUME) {
-        viewModel.refreshActiveAdsAndSync()
-      }
-    }
-    lifecycleOwner.lifecycle.addObserver(observer)
-    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-  }
-
   val archivedChats = chatsSnapshot.archivedChats
   val archivedUnreadCount = chatsSnapshot.archivedUnreadCount
   val chatsByTab = chatsSnapshot.chatsByTab
@@ -925,6 +914,8 @@ fun HomeScreen(
                 val liveChatBadge = rowMeta.chatBadges[chat.id]
                 val unreadMentionsCount =
                   rowMeta.unreadMentionsByChat[chat.id]?.count ?: chat.unreadMentionsCount
+                val unreadReactionsCount =
+                  rowMeta.unreadReactionsByChat[chat.id]?.count ?: chat.unreadReactionsCount
                 Column {
                   ChatListRow(
                     chat = chat,
@@ -932,6 +923,8 @@ fun HomeScreen(
                     isPeerOnline = peerOnline,
                     unreadCount = unreadCount,
                     unreadMentionsCount = if (chat.type == "group") unreadMentionsCount else 0,
+                    unreadReactionsCount =
+                      if (chat.type == "private" || chat.type == "group") unreadReactionsCount else 0,
                     isManualUnread = chat.isMarkedUnread || chat.id in rowMeta.manualUnreadChats,
                     draftText = rowMeta.drafts[chat.id],
                     autoDeleteSeconds = rowMeta.chatAutoDelete[chat.id] ?: chat.autoDeleteSeconds,
@@ -1128,6 +1121,8 @@ fun HomeScreen(
                     val liveChatBadge = rowMeta.chatBadges[chat.id]
                     val unreadMentionsCount =
                       rowMeta.unreadMentionsByChat[chat.id]?.count ?: chat.unreadMentionsCount
+                    val unreadReactionsCount =
+                      rowMeta.unreadReactionsByChat[chat.id]?.count ?: chat.unreadReactionsCount
 
                     Column {
                       ChatListRow(
@@ -1136,6 +1131,8 @@ fun HomeScreen(
                         isPeerOnline = peerOnline,
                         unreadCount = unreadCount,
                         unreadMentionsCount = if (chat.type == "group") unreadMentionsCount else 0,
+                        unreadReactionsCount =
+                          if (chat.type == "private" || chat.type == "group") unreadReactionsCount else 0,
                         isManualUnread = chat.isMarkedUnread || chat.id in rowMeta.manualUnreadChats,
                         draftText = rowMeta.drafts[chat.id],
                         autoDeleteSeconds = rowMeta.chatAutoDelete[chat.id] ?: chat.autoDeleteSeconds,
@@ -2190,6 +2187,7 @@ private fun ChatListRow(
   isPeerOnline: Boolean,
   unreadCount: Int,
   unreadMentionsCount: Int = 0,
+  unreadReactionsCount: Int = 0,
   isManualUnread: Boolean = false,
   draftText: String? = null,
   autoDeleteSeconds: Int? = null,
@@ -2428,6 +2426,7 @@ private fun ChatListRow(
           chat.isPinned ||
           unreadCount > 0 ||
           unreadMentionsCount > 0 ||
+          unreadReactionsCount > 0 ||
           isManualUnread ||
           chat.isBanned
 
@@ -2533,6 +2532,25 @@ private fun ChatListRow(
                 tint = extColors.textDim,
                 modifier = Modifier.size(14.dp),
               )
+            }
+            if (unreadReactionsCount > 0) {
+              Box(
+                modifier =
+                  Modifier.size(22.dp)
+                    .clip(CircleShape)
+                    .background(
+                      Brush.linearGradient(listOf(Color(0xFFFB7185), Color(0xFFE11D48)))
+                    )
+                    .testTag("chat_reaction_badge_${chat.id}"),
+                contentAlignment = Alignment.Center,
+              ) {
+                Icon(
+                  imageVector = Icons.Filled.Favorite,
+                  contentDescription = "واکنش جدید",
+                  tint = Color.White,
+                  modifier = Modifier.size(12.dp),
+                )
+              }
             }
             if (unreadMentionsCount > 0) {
               Box(

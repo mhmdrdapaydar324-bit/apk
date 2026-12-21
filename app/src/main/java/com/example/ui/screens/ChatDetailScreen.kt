@@ -158,7 +158,7 @@ fun ChatDetailScreen(
   val effectiveChatId = state.activeChatId.takeIf { it > 0L } ?: chatId
   val mainState by remember(mainViewModel, effectiveChatId) {
     mainViewModel.observeChatLiveSlice(effectiveChatId)
-  }.collectAsStateWithLifecycle(initialValue = ActiveChatLiveSlice())
+  }.collectAsStateWithLifecycle(initialValue = mainViewModel.currentChatLiveSlice(effectiveChatId))
   val wallpaperKey by mainViewModel.wallpaper.collectAsStateWithLifecycle()
   val messageFontSize by mainViewModel.messageFontSize.collectAsStateWithLifecycle()
   val savedImeHeightPx by mainViewModel.imeHeightPx.collectAsStateWithLifecycle()
@@ -576,6 +576,20 @@ fun ChatDetailScreen(
     if (chat?.type == "group" && !state.isPreview) {
       if (hasLiveMentionEntry) liveMention?.count ?: 0
       else chat.unreadMentionsCount ?: unreadMentionIds.size
+    } else {
+      0
+    }
+  val hasLiveReactionEntry = mainState.hasLiveReactionEntry
+  val liveReaction = mainState.liveReaction
+  val unreadReactionIds =
+    remember(hasLiveReactionEntry, liveReaction, chat?.unreadReactionMessageIds) {
+      if (hasLiveReactionEntry) liveReaction?.messageIds.orEmpty()
+      else chat?.unreadReactionMessageIds.orEmpty()
+    }
+  val unreadReactionsCount =
+    if ((chat?.type == "private" || chat?.type == "group") && !state.isPreview) {
+      if (hasLiveReactionEntry) liveReaction?.count ?: 0
+      else chat.unreadReactionsCount ?: unreadReactionIds.size
     } else {
       0
     }
@@ -1682,6 +1696,23 @@ fun ChatDetailScreen(
           }
       }
 
+      LaunchedEffect(effectiveChatId, state.isPreview, chat?.type, unreadReactionIds) {
+        if (state.isPreview || (chat?.type != "private" && chat?.type != "group") || unreadReactionIds.isEmpty()) {
+          return@LaunchedEffect
+        }
+        snapshotFlow {
+          listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? Long }.toSet()
+        }
+          .distinctUntilChanged()
+          .debounce(350L)
+          .collect { visibleIds ->
+            val matchedIds = unreadReactionIds.filter { it in visibleIds }
+            if (matchedIds.isNotEmpty()) {
+              mainViewModel.markReactionRead(effectiveChatId, messageIds = matchedIds)
+            }
+          }
+      }
+
       if (state.isLoadingInitial && displayedMessages.isEmpty()) {
         CircularProgressIndicator(
           color = extColors.accent,
@@ -2048,6 +2079,61 @@ fun ChatDetailScreen(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
+        androidx.compose.animation.AnimatedVisibility(
+          visible = unreadReactionsCount > 0 && state.searchResults == null && !state.isPreview,
+          enter = fadeIn(),
+          exit = fadeOut(),
+        ) {
+          Box(modifier = Modifier.size(56.dp), contentAlignment = Alignment.BottomCenter) {
+            Surface(
+              onClick = {
+                val targetId = unreadReactionIds.firstOrNull()
+                if (targetId != null) {
+                  viewModel.jumpToMessage(targetId) { foundId ->
+                    val idx = displayedMessages.indexOfFirst { it.id == foundId }
+                    if (idx >= 0) {
+                      scope.launch {
+                        listState.animateScrollToItem(idx)
+                        highlightedMessageId = foundId
+                      }
+                    }
+                  }
+                  mainViewModel.markReactionRead(effectiveChatId, messageId = targetId)
+                }
+              },
+              shape = CircleShape,
+              color = extColors.topBarBackground,
+              border = BorderStroke(0.5.dp, extColors.divider),
+              shadowElevation = 3.dp,
+              modifier = Modifier.size(48.dp).testTag("jump_to_reaction_fab"),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = Icons.Filled.Favorite,
+                  contentDescription = "پرش به واکنش جدید",
+                  tint = Color(0xFFE11D48),
+                  modifier = Modifier.size(21.dp),
+                )
+              }
+            }
+            Surface(
+              color = Color(0xFFE11D48),
+              shape = RoundedCornerShape(999.dp),
+              shadowElevation = 2.dp,
+              modifier = Modifier.align(Alignment.TopCenter),
+            ) {
+              Text(
+                text = Formatters.formatInt(unreadReactionsCount.coerceAtMost(99)),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+              )
+            }
+          }
+        }
+
         androidx.compose.animation.AnimatedVisibility(
           visible = unreadMentionsCount > 0 && state.searchResults == null && !state.isPreview,
           enter = fadeIn(),

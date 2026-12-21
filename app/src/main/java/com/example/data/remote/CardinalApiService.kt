@@ -222,6 +222,12 @@ interface CardinalApiService {
     @Body body: MarkMentionReadRequest,
   ): Response<ApiEnvelope<MarkMentionReadResponseDto>>
 
+  @POST("chats/{id}/reactions/read")
+  suspend fun markReactionsRead(
+    @Path("id") id: Long,
+    @Body body: MarkReactionReadRequest,
+  ): Response<ApiEnvelope<MarkReactionReadResponseDto>>
+
   @POST("chats/{id}/typing")
   suspend fun sendTyping(
     @Path("id") id: Long,

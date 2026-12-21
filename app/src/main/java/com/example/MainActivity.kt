@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -15,7 +16,6 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -23,21 +23,29 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.ChatBubbleOutline
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -132,6 +140,9 @@ class MainActivity : ComponentActivity() {
           when (event) {
             Lifecycle.Event.ON_RESUME -> {
               mainViewModel.setForeground(true)
+              if (isAuthenticated) {
+                mainViewModel.refreshActiveAdsAndSync()
+              }
               // Zero permanent notification banner while app is in foreground.
               runCatching { context.stopService(Intent(context, CardinalSyncService::class.java)) }
             }
@@ -430,8 +441,12 @@ class MainActivity : ComponentActivity() {
     if (intent == null) return
     val openChatId = intent.getLongExtra(CardinalNotificationHelper.EXTRA_OPEN_CHAT_ID, -1L)
     if (openChatId > 0L) {
-      pendingDeepLink.value = "open_chat:$openChatId"
+      val jumpMsgId = intent.getLongExtra(CardinalNotificationHelper.EXTRA_JUMP_MESSAGE_ID, -1L)
+      pendingDeepLink.value =
+        if (jumpMsgId > 0L) "open_chat_jump:$openChatId:$jumpMsgId"
+        else "open_chat:$openChatId"
       intent.removeExtra(CardinalNotificationHelper.EXTRA_OPEN_CHAT_ID)
+      intent.removeExtra(CardinalNotificationHelper.EXTRA_JUMP_MESSAGE_ID)
       return
     }
     val dataStr = intent.data?.toString()
@@ -521,14 +536,15 @@ private fun CardinalMainNav(
     enterTransition = {
       slideIntoContainer(
         towards = AnimatedContentTransitionScope.SlideDirection.Start,
-        animationSpec = tween(200, easing = FastOutSlowInEasing),
+        animationSpec = tween(180, easing = FastOutSlowInEasing),
       )
     },
     exitTransition = {
       slideOutOfContainer(
         towards = AnimatedContentTransitionScope.SlideDirection.Start,
-        animationSpec = tween(200, easing = FastOutSlowInEasing),
-      ) + fadeOut(animationSpec = tween(160))
+        animationSpec = tween(180, easing = FastOutSlowInEasing),
+        targetOffset = { it / 4 },
+      )
     },
     popEnterTransition = {
       if (skipNextPopTransition) {
@@ -536,7 +552,8 @@ private fun CardinalMainNav(
       } else {
         slideIntoContainer(
           towards = AnimatedContentTransitionScope.SlideDirection.End,
-          animationSpec = tween(180, easing = FastOutSlowInEasing),
+          animationSpec = tween(165, easing = FastOutSlowInEasing),
+          initialOffset = { it / 4 },
         )
       }
     },
@@ -546,7 +563,7 @@ private fun CardinalMainNav(
       } else {
         slideOutOfContainer(
           towards = AnimatedContentTransitionScope.SlideDirection.End,
-          animationSpec = tween(180, easing = FastOutSlowInEasing),
+          animationSpec = tween(165, easing = FastOutSlowInEasing),
         )
       }
     },
@@ -752,12 +769,24 @@ private fun UserProfilePreviewDialog(
   onSendMessage: () -> Unit,
 ) {
   val extColors = LocalCardinalColors.current
+  val dialogBg = if (extColors.isDark) Color(0xFF1C2130) else Color.White
+  @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
+  val haptic = LocalHapticFeedback.current
+  val context = LocalContext.current
   val u = preview.user
   val isBot = u.isSupportBot || u.username.equals("support", ignoreCase = true)
   val yellowActive = Formatters.isYellowBadgeActive(u.isPremiumYellow, u.yellowBadgeExpiresAt)
   val statusEmoji =
     if (u.hasVipOrOfficialBadge()) u.statusEmoji?.takeIf { it.isNotBlank() } else null
   var zoomedAvatarUrl by remember { mutableStateOf<String?>(null) }
+  var copiedHandle by remember(u.id) { mutableStateOf(false) }
+
+  LaunchedEffect(copiedHandle) {
+    if (copiedHandle) {
+      delay(1500L)
+      copiedHandle = false
+    }
+  }
 
   val activeZoomUrl = zoomedAvatarUrl
   if (!activeZoomUrl.isNullOrBlank()) {
@@ -783,15 +812,11 @@ private fun UserProfilePreviewDialog(
           avatarColor = u.avatarColor,
           avatarIsHeavy = u.avatarIsHeavy,
           isOnline = u.isOnline,
+          onlineBorderColor = dialogBg,
           isSupportBot = isBot,
           ringStyle = resolveAvatarRingStyle(u.isVerifiedBlue || isBot, yellowActive, isSupportBot = isBot),
           size = 76.dp,
-          modifier =
-            if (!u.avatarUrl.isNullOrBlank()) {
-              Modifier.clickable { zoomedAvatarUrl = u.avatarUrl }
-            } else {
-              Modifier
-            },
+          onClick = if (!u.avatarUrl.isNullOrBlank()) ({ zoomedAvatarUrl = u.avatarUrl }) else null,
         )
         Row(
           verticalAlignment = Alignment.CenterVertically,
@@ -811,16 +836,35 @@ private fun UserProfilePreviewDialog(
         }
 
         if (!u.username.isNullOrBlank()) {
+          val formattedHandle = Formatters.formatHandle(u.username)
           Surface(
+            onClick = {
+              clipboard.setText(AnnotatedString(formattedHandle))
+              haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+              copiedHandle = true
+              Toast.makeText(context, "آیدی $formattedHandle کپی شد", Toast.LENGTH_SHORT).show()
+            },
             color = extColors.accentSoft,
             shape = RoundedCornerShape(999.dp),
+            modifier = Modifier.testTag("profile_preview_copy_username"),
           ) {
-            Text(
-              text = Formatters.formatHandle(u.username),
-              style = MaterialTheme.typography.labelMedium,
-              color = extColors.accentText,
-              modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-            )
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(5.dp),
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+            ) {
+              Text(
+                text = formattedHandle,
+                style = MaterialTheme.typography.labelMedium,
+                color = extColors.accentText,
+              )
+              Icon(
+                imageVector = if (copiedHandle) Icons.Default.Check else Icons.Outlined.ContentCopy,
+                contentDescription = "کپی آیدی",
+                tint = if (copiedHandle) OnlineEmerald else extColors.accentText,
+                modifier = Modifier.size(14.dp),
+              )
+            }
           }
         }
 

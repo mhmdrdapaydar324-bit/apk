@@ -63,6 +63,7 @@ data class HomeRowLiveMeta(
   val deliveryReceipts: Map<Long, Long> = emptyMap(),
   val chatBadges: Map<Long, BadgeStatusDto> = emptyMap(),
   val unreadMentionsByChat: Map<Long, UnreadMentionInfoDto> = emptyMap(),
+  val unreadReactionsByChat: Map<Long, UnreadReactionInfoDto> = emptyMap(),
   val manualUnreadChats: Set<Long> = emptySet(),
   val drafts: Map<Long, String> = emptyMap(),
   val chatAutoDelete: Map<Long, Int> = emptyMap(),
@@ -132,6 +133,8 @@ data class ActiveChatLiveSlice(
   val typingUsers: List<TypingUserDto>? = null,
   val hasLiveMentionEntry: Boolean = false,
   val liveMention: UnreadMentionInfoDto? = null,
+  val hasLiveReactionEntry: Boolean = false,
+  val liveReaction: UnreadReactionInfoDto? = null,
   val chatBadge: BadgeStatusDto? = null,
   val peerOnlineStatus: OnlineUserStatusDto? = null,
   val groupOnlineCount: Int? = null,
@@ -174,6 +177,7 @@ data class MainUiState(
   val deliveryReceipts: Map<Long, Long> = emptyMap(),
   val unreadOverrides: Map<Long, Int> = emptyMap(),
   val unreadMentionsByChat: Map<Long, UnreadMentionInfoDto> = emptyMap(),
+  val unreadReactionsByChat: Map<Long, UnreadReactionInfoDto> = emptyMap(),
   val bannerMessage: String? = null,
   val resolvedEntity: ResolveResponseDto? = null,
   val resolvedJumpPostId: Long? = null,
@@ -298,6 +302,7 @@ class MainViewModel(
           deliveryReceipts = st.deliveryReceipts,
           chatBadges = st.chatBadges,
           unreadMentionsByChat = st.unreadMentionsByChat,
+          unreadReactionsByChat = st.unreadReactionsByChat,
           manualUnreadChats = st.manualUnreadChats,
           drafts = st.drafts,
           chatAutoDelete = st.chatAutoDelete,
@@ -360,41 +365,48 @@ class MainViewModel(
     reorderHomeTabs(currentIds)
   }
 
+  private fun buildChatLiveSlice(st: MainUiState, chatId: Long): ActiveChatLiveSlice {
+    val matchedChat = if (chatId > 0L) st.chats.firstOrNull { it.id == chatId } else null
+    val peerId = matchedChat?.peer?.id
+    return ActiveChatLiveSlice(
+      chatForId = matchedChat,
+      activeThemeKey = if (chatId > 0L) st.chatThemes[chatId] else null,
+      autoDeleteSeconds = if (chatId > 0L) st.chatAutoDelete[chatId] else null,
+      bannerMessage = st.bannerMessage,
+      currentUser = st.currentUser,
+      meBadges = st.meBadges,
+      peerMaxReadId = if (chatId > 0L) st.readReceipts[chatId] else null,
+      peerMaxDeliveredId = if (chatId > 0L) st.deliveryReceipts[chatId] else null,
+      typingUsers = if (chatId > 0L) st.typingByChat[chatId] else null,
+      hasLiveMentionEntry = chatId > 0L && chatId in st.unreadMentionsByChat,
+      liveMention = if (chatId > 0L) st.unreadMentionsByChat[chatId] else null,
+      hasLiveReactionEntry = chatId > 0L && chatId in st.unreadReactionsByChat,
+      liveReaction = if (chatId > 0L) st.unreadReactionsByChat[chatId] else null,
+      chatBadge = if (chatId > 0L) st.chatBadges[chatId] else null,
+      peerOnlineStatus = if (peerId != null) st.onlineUsers[peerId] else null,
+      groupOnlineCount = if (chatId > 0L) st.groupOnlineCounts[chatId] else null,
+      activeChatHasPinnedSnapshot = st.activeChatHasPinnedSnapshot,
+      activeChatPinnedMessage = st.activeChatPinnedMessage,
+      activeChatReactions = st.activeChatReactions,
+      activeChatSenderBadges = st.activeChatSenderBadges,
+      activeChatViews = st.activeChatViews,
+      activeChatPolls = st.activeChatPolls,
+    )
+  }
+
+  fun currentChatLiveSlice(chatId: Long): ActiveChatLiveSlice =
+    buildChatLiveSlice(_uiState.value, chatId)
+
   fun observeChatLiveSlice(chatId: Long): Flow<ActiveChatLiveSlice> =
-    _uiState
-      .map { st ->
-        val matchedChat = if (chatId > 0L) st.chats.firstOrNull { it.id == chatId } else null
-        val peerId = matchedChat?.peer?.id
-        ActiveChatLiveSlice(
-          chatForId = matchedChat,
-          activeThemeKey = if (chatId > 0L) st.chatThemes[chatId] else null,
-          autoDeleteSeconds = if (chatId > 0L) st.chatAutoDelete[chatId] else null,
-          bannerMessage = st.bannerMessage,
-          currentUser = st.currentUser,
-          meBadges = st.meBadges,
-          peerMaxReadId = if (chatId > 0L) st.readReceipts[chatId] else null,
-          peerMaxDeliveredId = if (chatId > 0L) st.deliveryReceipts[chatId] else null,
-          typingUsers = if (chatId > 0L) st.typingByChat[chatId] else null,
-          hasLiveMentionEntry = chatId > 0L && chatId in st.unreadMentionsByChat,
-          liveMention = if (chatId > 0L) st.unreadMentionsByChat[chatId] else null,
-          chatBadge = if (chatId > 0L) st.chatBadges[chatId] else null,
-          peerOnlineStatus = if (peerId != null) st.onlineUsers[peerId] else null,
-          groupOnlineCount = if (chatId > 0L) st.groupOnlineCounts[chatId] else null,
-          activeChatHasPinnedSnapshot = st.activeChatHasPinnedSnapshot,
-          activeChatPinnedMessage = st.activeChatPinnedMessage,
-          activeChatReactions = st.activeChatReactions,
-          activeChatSenderBadges = st.activeChatSenderBadges,
-          activeChatViews = st.activeChatViews,
-          activeChatPolls = st.activeChatPolls,
-        )
-      }
-      .distinctUntilChanged()
+    _uiState.map { st -> buildChatLiveSlice(st, chatId) }.distinctUntilChanged()
 
   private var cacheJob: Job? = null
   private var foldersJob: Job? = null
   private var draftsJob: Job? = null
   private var globalSearchJob: Job? = null
   private var observedUserId: Long? = null
+  private var prewarmedUserId: Long? = null
+  @Volatile private var lastAdsAndSyncMs: Long = 0L
 
   val themeMode: StateFlow<ThemeMode> =
     repo.themeModeFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ThemeMode.DARK)
@@ -591,6 +603,7 @@ class MainViewModel(
               deliveryReceipts = live.deliveryReceipts,
               unreadOverrides = live.unreadOverrides,
               unreadMentionsByChat = live.unreadMentionsByChat,
+              unreadReactionsByChat = live.unreadReactionsByChat,
               activeAds = live.activeAds,
             )
           if (nextState == state) state else nextState
@@ -671,6 +684,11 @@ class MainViewModel(
         repo.observeCachedChats(userId).distinctUntilChanged().collect { cachedChats ->
           val deduped = cachedChats.distinctBy { c -> c.id }
           _uiState.update { if (it.chats == deduped) it else it.copy(chats = deduped) }
+          if (deduped.isNotEmpty() && prewarmedUserId != userId) {
+            prewarmedUserId = userId
+            val topIds = deduped.sortedByDescending { it.isPinned }.take(8).map { it.id }
+            viewModelScope.launch { repo.prewarmTopChats(userId, topIds) }
+          }
         }
       }
     foldersJob?.cancel()
@@ -747,7 +765,10 @@ class MainViewModel(
     }
   }
 
-  fun refreshActiveAdsAndSync() {
+  fun refreshActiveAdsAndSync(force: Boolean = false) {
+    val now = android.os.SystemClock.elapsedRealtime()
+    if (!force && now - lastAdsAndSyncMs < 30_000L) return
+    lastAdsAndSyncMs = now
     viewModelScope.launch {
       val adsRes = repo.getActiveAds()
       if (adsRes is ApiResult.Success) {
@@ -1313,6 +1334,58 @@ class MainViewModel(
           res.data.unreadMentionMessageIds,
         )
         repo.patchLocalChatMentions(chatId, res.data.unreadMentionMessageIds)
+      }
+    }
+  }
+
+  fun markReactionRead(
+    chatId: Long,
+    messageId: Long? = null,
+    messageIds: List<Long>? = null,
+  ) {
+    val removed = buildSet {
+      if (messageId != null && messageId > 0L) add(messageId)
+      messageIds?.forEach { if (it > 0L) add(it) }
+    }
+    if (removed.isEmpty()) return
+    val currentLive = _uiState.value.unreadReactionsByChat[chatId]
+    val chatFallback = _uiState.value.chats.firstOrNull { it.id == chatId }
+    val remaining =
+      (currentLive?.messageIds ?: chatFallback?.unreadReactionMessageIds.orEmpty())
+        .filter { it !in removed }
+    val nextCount = remaining.size
+    syncEngine.patchUnreadReactions(chatId, nextCount, remaining)
+    _uiState.update { st ->
+      val updatedChats =
+        st.chats.map { c ->
+          if (c.id == chatId) {
+            c.copy(unreadReactionsCount = nextCount, unreadReactionMessageIds = remaining)
+          } else c
+        }
+      val prevLive = st.unreadReactionsByChat[chatId]
+      val nextMap = st.unreadReactionsByChat.toMutableMap()
+      nextMap[chatId] =
+        (prevLive ?: UnreadReactionInfoDto()).copy(
+          count = nextCount,
+          messageIds = remaining,
+        )
+      st.copy(chats = updatedChats, unreadReactionsByChat = nextMap)
+    }
+    viewModelScope.launch {
+      repo.patchLocalChatReactions(chatId, remaining)
+      val res =
+        repo.markReactionsRead(
+          chatId = chatId,
+          messageId = if (removed.size == 1) removed.first() else null,
+          messageIds = if (removed.size > 1) removed.toList() else null,
+        )
+      if (res is ApiResult.Success) {
+        syncEngine.patchUnreadReactions(
+          chatId,
+          res.data.unreadReactionsCount,
+          res.data.unreadReactionMessageIds,
+        )
+        repo.patchLocalChatReactions(chatId, res.data.unreadReactionMessageIds)
       }
     }
   }

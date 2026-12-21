@@ -287,6 +287,8 @@ data class ChatDto(
   @Json(name = "unread_count") val unreadCount: Int = 0,
   @Json(name = "unread_mentions_count") val unreadMentionsCount: Int = 0,
   @Json(name = "unread_mention_message_ids") val unreadMentionMessageIds: List<Long> = emptyList(),
+  @Json(name = "unread_reactions_count") val unreadReactionsCount: Int = 0,
+  @Json(name = "unread_reaction_message_ids") val unreadReactionMessageIds: List<Long> = emptyList(),
   @Json(name = "last_read_message_id") val lastReadMessageId: Long? = null,
   @Json(name = "max_peer_read_id") val maxPeerReadId: Long? = null,
   @Json(name = "max_peer_delivered_id") val maxPeerDeliveredId: Long? = null,
@@ -385,6 +387,7 @@ data class PollDto(
   val id: Long? = null,
   val question: String = "",
   val options: List<PollOptionDto> = emptyList(),
+  @Json(name = "total_voters") val totalVoters: Int = 0,
   @Json(name = "total_votes") val totalVotes: Int = 0,
   @Json(name = "is_anonymous") val isAnonymous: Boolean = true,
   @Json(name = "allows_multiple") val allowsMultiple: Boolean = false,
@@ -393,7 +396,18 @@ data class PollDto(
   val explanation: String? = null,
   @Json(name = "is_closed") val isClosed: Boolean = false,
   @Json(name = "my_votes") val myVotes: List<Int> = emptyList(),
-)
+) {
+  val effectiveTotalVoters: Int
+    get() {
+      val explicit = maxOf(totalVoters, totalVotes)
+      if (explicit > 0) return explicit
+      return if (allowsMultiple) {
+        options.maxOfOrNull { it.votes } ?: 0
+      } else {
+        options.sumOf { it.votes }
+      }
+    }
+}
 
 @JsonClass(generateAdapter = true)
 data class MessageDto(
@@ -512,6 +526,30 @@ data class MarkMentionReadResponseDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class UnreadReactionInfoDto(
+  val count: Int = 0,
+  @Json(name = "total_reactions") val totalReactions: Int = 0,
+  @Json(name = "message_ids") val messageIds: List<Long> = emptyList(),
+  @Json(name = "latest_emoji") val latestEmoji: String = "❤️",
+  @Json(name = "latest_reactor_name") val latestReactorName: String = "",
+)
+
+@JsonClass(generateAdapter = true)
+data class MarkReactionReadRequest(
+  @Json(name = "message_id") val messageId: Long? = null,
+  @Json(name = "message_ids") val messageIds: List<Long>? = null,
+  @Json(name = "mark_all") val markAll: Boolean? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class MarkReactionReadResponseDto(
+  @Json(name = "chat_id") val chatId: Long? = null,
+  @Json(name = "unread_reactions_count") val unreadReactionsCount: Int = 0,
+  @Json(name = "total_unread_reactions") val totalUnreadReactions: Int = 0,
+  @Json(name = "unread_reaction_message_ids") val unreadReactionMessageIds: List<Long> = emptyList(),
+)
+
+@JsonClass(generateAdapter = true)
 data class SyncResponseDto(
   @Json(name = "new_messages") val newMessages: List<MessageDto> = emptyList(),
   @Json(name = "updated_messages") val updatedMessages: List<MessageDto> = emptyList(),
@@ -539,6 +577,8 @@ data class SyncResponseDto(
   @Json(name = "unread_counts") val unreadCounts: Map<String, Int> = emptyMap(),
   @Json(name = "unread_mentions_by_chat")
   val unreadMentionsByChat: Map<String, UnreadMentionInfoDto> = emptyMap(),
+  @Json(name = "unread_reactions_by_chat")
+  val unreadReactionsByChat: Map<String, UnreadReactionInfoDto> = emptyMap(),
   @Json(name = "online_users") val onlineUsers: Map<String, OnlineUserStatusDto> = emptyMap(),
   @Json(name = "group_online_counts") val groupOnlineCounts: Map<String, Int> = emptyMap(),
   @Json(name = "active_ads") val activeAds: List<AdDto>? = null,

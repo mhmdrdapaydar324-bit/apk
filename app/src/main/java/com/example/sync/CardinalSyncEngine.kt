@@ -8,6 +8,7 @@ import com.example.data.model.PollDto
 import com.example.data.model.ReactionDto
 import com.example.data.model.TypingUserDto
 import com.example.data.model.UnreadMentionInfoDto
+import com.example.data.model.UnreadReactionInfoDto
 import com.example.data.remote.ApiResult
 import com.example.data.repository.CardinalRepository
 import com.example.util.CardinalNotificationHelper
@@ -50,6 +51,7 @@ data class SyncLiveSnapshot(
   val deliveryReceipts: Map<Long, Long> = emptyMap(),
   val unreadOverrides: Map<Long, Int> = emptyMap(),
   val unreadMentionsByChat: Map<Long, UnreadMentionInfoDto> = emptyMap(),
+  val unreadReactionsByChat: Map<Long, UnreadReactionInfoDto> = emptyMap(),
   val activeAds: List<AdDto> = emptyList(),
 )
 
@@ -65,7 +67,9 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
 
   private val activeChatIdFlow = MutableStateFlow<Long?>(null)
   private val notifiedMessageIds: MutableSet<Long> = Collections.synchronizedSet(mutableSetOf())
+  private val notifiedReactionKeys: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
   private val localReactionLockUntilMs = ConcurrentHashMap<Long, Long>()
+  private val localPollLockUntilMs = ConcurrentHashMap<Long, Long>()
   @Volatile private var hasCompletedInitialSync = false
   @Volatile private var lastChatsRefreshMs = 0L
 
@@ -87,15 +91,27 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
     activeChatIdFlow.value = chatId
     if (previous != chatId) {
       localReactionLockUntilMs.clear()
-      _liveState.update {
-        it.copy(
-          activeChatReactions = emptyMap(),
-          activeChatViews = emptyMap(),
-          activeChatPolls = emptyMap(),
-          activeChatPinnedMessage = null,
-          activeChatHasPinnedSnapshot = false,
-          activeChatSenderBadges = emptyMap(),
-        )
+      localPollLockUntilMs.clear()
+      _liveState.update { st ->
+        if (
+          st.activeChatReactions.isEmpty() &&
+            st.activeChatViews.isEmpty() &&
+            st.activeChatPolls.isEmpty() &&
+            st.activeChatPinnedMessage == null &&
+            !st.activeChatHasPinnedSnapshot &&
+            st.activeChatSenderBadges.isEmpty()
+        ) {
+          st
+        } else {
+          st.copy(
+            activeChatReactions = emptyMap(),
+            activeChatViews = emptyMap(),
+            activeChatPolls = emptyMap(),
+            activeChatPinnedMessage = null,
+            activeChatHasPinnedSnapshot = false,
+            activeChatSenderBadges = emptyMap(),
+          )
+        }
       }
     }
     if (chatId != null) {
@@ -111,6 +127,17 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
     localReactionLockUntilMs[messageId] = SystemClock.elapsedRealtime() + lockMs
     _liveState.update { st ->
       st.copy(activeChatReactions = st.activeChatReactions + (messageId to reactions))
+    }
+  }
+
+  fun applyLocalMessagePoll(
+    messageId: Long,
+    poll: PollDto,
+    lockMs: Long = 3500L,
+  ) {
+    localPollLockUntilMs[messageId] = SystemClock.elapsedRealtime() + lockMs
+    _liveState.update { st ->
+      st.copy(activeChatPolls = st.activeChatPolls + (messageId to poll))
     }
   }
 
@@ -158,7 +185,9 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
     stopForegroundLoops()
     hasCompletedInitialSync = false
     notifiedMessageIds.clear()
+    notifiedReactionKeys.clear()
     localReactionLockUntilMs.clear()
+    localPollLockUntilMs.clear()
     activeChatIdFlow.value = null
     _liveState.value = SyncLiveSnapshot()
   }
@@ -195,6 +224,22 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
         messageIds = messageIds,
       )
       state.copy(unreadMentionsByChat = nextMap)
+    }
+  }
+
+  fun patchUnreadReactions(chatId: Long, count: Int, messageIds: List<Long>) {
+    _liveState.update { state ->
+      val prev = state.unreadReactionsByChat[chatId]
+      val nextMap = state.unreadReactionsByChat.toMutableMap()
+      nextMap[chatId] =
+        UnreadReactionInfoDto(
+          count = count.coerceAtLeast(0),
+          totalReactions = prev?.totalReactions ?: count.coerceAtLeast(0),
+          messageIds = messageIds,
+          latestEmoji = prev?.latestEmoji ?: "❤️",
+          latestReactorName = prev?.latestReactorName ?: "",
+        )
+      state.copy(unreadReactionsByChat = nextMap)
     }
   }
 
@@ -239,6 +284,48 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
               }
             }
             .toMap()
+
+        val rawReactions =
+          sync.unreadReactionsByChat
+            .mapNotNull { (k, v) ->
+              k.toLongOrNull()?.let { cId ->
+                val prunedIds =
+                  if (deletedIdSet.isEmpty()) v.messageIds
+                  else v.messageIds.filter { it !in deletedIdSet }
+                cId to v.copy(
+                  count = if (prunedIds.size < v.messageIds.size) prunedIds.size else v.count.coerceAtLeast(0),
+                  messageIds = prunedIds,
+                )
+              }
+            }
+            .toMap()
+
+        // Seed existing reaction keys on first sync to avoid spamming old reactions
+        if (!hadSyncedBefore) {
+          rawReactions.forEach { (cId, info) ->
+            info.messageIds.forEach { msgId ->
+              notifiedReactionKeys.add("$cId:$msgId:${info.totalReactions}")
+            }
+          }
+        } else if (rawReactions.isNotEmpty()) {
+          rawReactions.forEach { (cId, info) ->
+            val latestMsgId = info.messageIds.lastOrNull() ?: return@forEach
+            val key = "$cId:$latestMsgId:${info.totalReactions}"
+            if (info.count > 0 && notifiedReactionKeys.add(key) && !(inForeground && activeId == cId)) {
+              val chat = repo.getCachedChat(uid, cId)
+              if (chat == null || chat.type == "private" || chat.type == "group") {
+                CardinalNotificationHelper.showNewReactionNotification(
+                  context = repo.appContext,
+                  chat = chat,
+                  chatId = cId,
+                  messageId = latestMsgId,
+                  emoji = info.latestEmoji.ifBlank { "❤️" },
+                  reactorName = info.latestReactorName,
+                )
+              }
+            }
+          }
+        }
 
         // Notify for incoming non-system messages in unmuted chats — AND mentions/replies even in muted groups!
         if ((hadSyncedBefore || previousSinceId > 0L) && sync.newMessages.isNotEmpty()) {
@@ -315,6 +402,7 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
         val nextUnreadOverrides =
           sync.unreadCounts.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
         val nextUnreadMentions = rawMentions
+        val nextUnreadReactions = rawReactions
         val sameActiveChat = activeId != null && activeChatIdFlow.value == activeId
 
         _liveState.update { state ->
@@ -357,7 +445,22 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
                 } else state.activeChatViews,
               activeChatPolls =
                 if (sameActiveChat && nextPollsDelta.isNotEmpty()) {
-                  val merged = state.activeChatPolls + nextPollsDelta
+                  val nowElapsed = SystemClock.elapsedRealtime()
+                  val merged = HashMap<Long, PollDto>(state.activeChatPolls.size + nextPollsDelta.size)
+                  merged.putAll(state.activeChatPolls)
+                  nextPollsDelta.forEach { (msgId, incoming) ->
+                    val lockUntil = localPollLockUntilMs[msgId]
+                    val locked = state.activeChatPolls[msgId]
+                    if (lockUntil != null && lockUntil > nowElapsed && locked != null) {
+                      if (incoming.effectiveTotalVoters > locked.effectiveTotalVoters) {
+                        localPollLockUntilMs.remove(msgId)
+                        merged[msgId] = incoming
+                      }
+                    } else {
+                      if (lockUntil != null) localPollLockUntilMs.remove(msgId)
+                      merged[msgId] = incoming
+                    }
+                  }
                   if (merged == state.activeChatPolls) state.activeChatPolls else merged
                 } else state.activeChatPolls,
               activeChatPinnedMessage =
@@ -462,6 +565,26 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
                   }
                 }
                 if (state.unreadMentionsByChat == merged) state.unreadMentionsByChat else merged
+              },
+              unreadReactionsByChat = run {
+                val merged = state.unreadReactionsByChat.toMutableMap()
+                for ((cId, info) in nextUnreadReactions) {
+                  merged[cId] = info
+                }
+                for (existingChatId in state.unreadReactionsByChat.keys) {
+                  if (existingChatId !in nextUnreadReactions) {
+                    merged[existingChatId] = UnreadReactionInfoDto(count = 0, messageIds = emptyList())
+                  } else if (deletedIdSet.isNotEmpty()) {
+                    val prev = merged[existingChatId]
+                    if (prev != null) {
+                      val pruned = prev.messageIds.filter { it !in deletedIdSet }
+                      if (pruned.size != prev.messageIds.size) {
+                        merged[existingChatId] = prev.copy(count = pruned.size, messageIds = pruned)
+                      }
+                    }
+                  }
+                }
+                if (state.unreadReactionsByChat == merged) state.unreadReactionsByChat else merged
               },
               // Unconditionally replace activeAds whenever server includes the field (even emptyList()!).
               activeAds =
