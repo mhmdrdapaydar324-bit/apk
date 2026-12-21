@@ -1012,7 +1012,11 @@ fun ChatInfoScreen(
               )
             }
           } else {
-            items(mediaMessages, key = { "media_${mediaFilter}_${it.id}" }) { m ->
+            items(
+              items = mediaMessages,
+              key = { "media_${mediaFilter}_${it.id}" },
+              contentType = { "media_card" },
+            ) { m ->
               if (m.media != null) {
                 Spacer(modifier = Modifier.height(12.dp))
                 LinkMediaCard(
@@ -1035,47 +1039,61 @@ fun ChatInfoScreen(
         }
 
         if (selectedSection == 2 && canSeeBansTab) {
-          item(key = "bans_group", contentType = "section") {
-            Spacer(modifier = Modifier.height(12.dp))
-            CardinalGroupedSection {
-              if (bannedUsers.isEmpty()) {
+          if (bannedUsers.isEmpty()) {
+            item(key = "bans_empty", contentType = "section") {
+              Spacer(modifier = Modifier.height(12.dp))
+              CardinalGroupedSection {
                 Text(
                   text = "کاربر مسدودشده‌ای وجود ندارد.",
                   style = MaterialTheme.typography.bodySmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                   modifier = Modifier.padding(16.dp),
                 )
-              } else {
-                bannedUsers.forEachIndexed { idx, banned ->
-                  Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                  ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                      Text(banned.fullName, style = MaterialTheme.typography.titleSmall)
-                      Text(
-                        text = banned.reason ?: "بدون دلیل",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                      )
-                    }
-                    if (canRestrict) {
-                      TextButton(
-                        onClick = {
-                          scope.launch {
-                            val res = repo.unbanMember(chatId, banned.id)
-                            if (res is ApiResult.Success) loadAll()
-                            else if (res is ApiResult.Error) viewModel.setStatusMessage(res.message)
-                          }
+              }
+            }
+          } else {
+            item(key = "bans_spacer", contentType = "spacer") {
+              Spacer(modifier = Modifier.height(12.dp))
+            }
+            itemsIndexed(
+              items = bannedUsers,
+              key = { _, b -> "ban_${b.id}" },
+              contentType = { _, _ -> "banned_row" },
+            ) { idx, banned ->
+              Column(
+                modifier =
+                  Modifier.fillMaxWidth()
+                    .padding(horizontal = 14.dp)
+                    .background(MaterialTheme.colorScheme.surface)
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(banned.fullName, style = MaterialTheme.typography.titleSmall)
+                    Text(
+                      text = banned.reason ?: "بدون دلیل",
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                  if (canRestrict) {
+                    TextButton(
+                      onClick = {
+                        scope.launch {
+                          val res = repo.unbanMember(chatId, banned.id)
+                          if (res is ApiResult.Success) loadAll()
+                          else if (res is ApiResult.Error) viewModel.setStatusMessage(res.message)
                         }
-                      ) {
-                        Text("رفع مسدودیت")
                       }
+                    ) {
+                      Text("رفع مسدودیت")
                     }
                   }
-                  if (idx < bannedUsers.lastIndex) {
-                    CardinalRowDivider(startIndent = 16.dp)
-                  }
+                }
+                if (idx < bannedUsers.lastIndex) {
+                  CardinalRowDivider(startIndent = 16.dp)
                 }
               }
             }

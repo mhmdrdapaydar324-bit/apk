@@ -106,7 +106,7 @@ fun ContactsScreen(
         containerColor = extColors.accent,
         contentColor = Color.White,
         elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 3.dp),
-        modifier = Modifier.size(56.dp).testTag("contacts_add_fab"),
+        modifier = Modifier.navigationBarsPadding().size(56.dp).testTag("contacts_add_fab"),
       ) {
         Icon(Icons.Default.PersonAdd, contentDescription = "افزودن مخاطب")
       }

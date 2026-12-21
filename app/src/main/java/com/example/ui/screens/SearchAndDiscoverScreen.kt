@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -268,85 +269,109 @@ fun SearchAndDiscoverScreen(
       }
 
       if (users.isNotEmpty() && selectedFilter == DiscoverFilter.ALL) {
-        item(key = "users_section", contentType = "users_section") {
-          Column(modifier = Modifier.background(extColors.listBackground)) {
-            Text(
-              text = "کاربران و مخاطبین",
-              style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
-              fontWeight = FontWeight.SemiBold,
-              color = extColors.accentText,
-              modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-            )
-            users.forEachIndexed { idx, user ->
-              Row(
-                modifier =
-                  Modifier.fillMaxWidth()
-                    .heightIn(min = 66.dp)
-                    .clickable {
-                      mainViewModel.openUserProfilePreview(user.id)
-                    }
-                    .padding(horizontal = 14.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-              ) {
-                CardinalAvatar(
-                  title = user.customName ?: user.fullName,
-                  avatarUrl = user.avatarUrl,
-                  avatarColor = user.avatarColor,
-                  avatarIsHeavy = user.avatarIsHeavy,
-                  isOnline = user.isOnline,
-                  ringStyle = resolveAvatarRingStyle(user.isVerifiedBlue, user.isPremiumYellow),
-                  onlineBorderColor = extColors.listBackground,
-                  size = 48.dp,
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                  Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                  ) {
-                    Text(
-                      text = user.customName ?: user.fullName,
-                      style = MaterialTheme.typography.titleMedium,
-                      color = extColors.textPrimary,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
-                      modifier = Modifier.weight(1f, fill = false),
-                    )
-                    VerifiedBadgesRow(
-                      isVerifiedBlue = user.isVerifiedBlue,
-                      isPremiumYellow = user.isPremiumYellow,
-                      badgeSize = 15.dp,
-                    )
+        item(key = "hdr_users", contentType = "section_header") {
+          Text(
+            text = "کاربران و مخاطبین",
+            style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
+            fontWeight = FontWeight.SemiBold,
+            color = extColors.accentText,
+            modifier =
+              Modifier.fillMaxWidth()
+                .background(extColors.listBackground)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+          )
+        }
+        itemsIndexed(
+          items = users,
+          key = { _, u -> "u_${u.id}" },
+          contentType = { _, _ -> "user_row" },
+        ) { idx, user ->
+          Column(modifier = Modifier.fillMaxWidth().background(extColors.listBackground)) {
+            Row(
+              modifier =
+                Modifier.fillMaxWidth()
+                  .heightIn(min = 66.dp)
+                  .clickable {
+                    mainViewModel.openUserProfilePreview(user.id)
                   }
+                  .padding(horizontal = 14.dp, vertical = 9.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              CardinalAvatar(
+                title = user.customName ?: user.fullName,
+                avatarUrl = user.avatarUrl,
+                avatarColor = user.avatarColor,
+                avatarIsHeavy = user.avatarIsHeavy,
+                isOnline = user.isOnline,
+                ringStyle = resolveAvatarRingStyle(user.isVerifiedBlue, user.isPremiumYellow),
+                onlineBorderColor = extColors.listBackground,
+                size = 48.dp,
+              )
+              Column(modifier = Modifier.weight(1f)) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                   Text(
-                    text =
-                      listOfNotNull(
-                          user.username?.takeIf { it.isNotBlank() }?.let { Formatters.formatHandle(it) },
-                          user.phone?.takeIf { it.isNotBlank() }?.let { Formatters.formatPhone(it) },
-                        )
-                        .joinToString(" • "),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = extColors.textSecondary,
+                    text = user.customName ?: user.fullName,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = extColors.textPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                  )
+                  VerifiedBadgesRow(
+                    isVerifiedBlue = user.isVerifiedBlue,
+                    isPremiumYellow = user.isPremiumYellow,
+                    badgeSize = 15.dp,
                   )
                 }
-              }
-              if (idx < users.lastIndex) {
-                CardinalRowDivider(startIndent = 74.dp)
+                Text(
+                  text =
+                    listOfNotNull(
+                        user.username?.takeIf { it.isNotBlank() }?.let { Formatters.formatHandle(it) },
+                        user.phone?.takeIf { it.isNotBlank() }?.let { Formatters.formatPhone(it) },
+                      )
+                      .joinToString(" • "),
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = extColors.textSecondary,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
               }
             }
-            HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+            if (idx < users.lastIndex) {
+              CardinalRowDivider(startIndent = 74.dp)
+            } else {
+              HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+            }
           }
         }
       }
 
       if (groups.isNotEmpty() && selectedFilter != DiscoverFilter.CHANNEL) {
-        item(key = "groups_section", contentType = "discover_section") {
-          DiscoverSection(
-            title = "گروه‌های عمومی",
-            items = groups,
+        item(key = "hdr_groups", contentType = "section_header") {
+          Text(
+            text = "گروه‌های عمومی",
+            style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
+            fontWeight = FontWeight.SemiBold,
+            color = extColors.accentText,
+            modifier =
+              Modifier.fillMaxWidth()
+                .background(extColors.listBackground)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+          )
+        }
+        itemsIndexed(
+          items = groups,
+          key = { _, g -> "g_${g.id}" },
+          contentType = { _, _ -> "discover_row" },
+        ) { idx, item ->
+          DiscoverRow(
+            item = item,
             countUnit = "عضو",
+            showRowDivider = idx < groups.lastIndex,
             onOpenChat = onOpenChat,
             onJoin = { id -> onPreviewChat(id) },
           )
@@ -354,11 +379,27 @@ fun SearchAndDiscoverScreen(
       }
 
       if (channels.isNotEmpty() && selectedFilter != DiscoverFilter.GROUP) {
-        item(key = "channels_section", contentType = "discover_section") {
-          DiscoverSection(
-            title = "کانال‌های عمومی",
-            items = channels,
+        item(key = "hdr_channels", contentType = "section_header") {
+          Text(
+            text = "کانال‌های عمومی",
+            style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
+            fontWeight = FontWeight.SemiBold,
+            color = extColors.accentText,
+            modifier =
+              Modifier.fillMaxWidth()
+                .background(extColors.listBackground)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+          )
+        }
+        itemsIndexed(
+          items = channels,
+          key = { _, c -> "c_${c.id}" },
+          contentType = { _, _ -> "discover_row" },
+        ) { idx, item ->
+          DiscoverRow(
+            item = item,
             countUnit = "مشترک",
+            showRowDivider = idx < channels.lastIndex,
             onOpenChat = onOpenChat,
             onJoin = { id -> onPreviewChat(id) },
           )
@@ -384,114 +425,106 @@ fun SearchAndDiscoverScreen(
 }
 
 @Composable
-private fun DiscoverSection(
-  title: String,
-  items: List<DiscoverChannelDto>,
+private fun DiscoverRow(
+  item: DiscoverChannelDto,
   countUnit: String,
+  showRowDivider: Boolean,
   onOpenChat: (Long) -> Unit,
   onJoin: (Long) -> Unit,
 ) {
   val extColors = LocalCardinalColors.current
+  val count = item.memberCount ?: item.subscriberCount
   Column(modifier = Modifier.fillMaxWidth().background(extColors.listBackground)) {
-    Text(
-      text = title,
-      style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
-      fontWeight = FontWeight.SemiBold,
-      color = extColors.accentText,
-      modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-    )
-    items.forEachIndexed { idx, item ->
-      val count = item.memberCount ?: item.subscriberCount
-      Row(
-        modifier =
-          Modifier.fillMaxWidth()
-            .clickable {
-              if (item.isJoined) onOpenChat(item.id)
-              else if (!item.isBanned) onJoin(item.id)
-            }
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-      ) {
-        CardinalAvatar(
-          title = item.title,
-          avatarUrl = item.avatarUrl,
-          avatarColor = item.avatarColor,
-          avatarIsHeavy = item.avatarIsHeavy,
-          ringStyle = resolveAvatarRingStyle(item.isVerifiedBlue, item.isPremiumYellow),
-          size = 48.dp,
-        )
-        Column(modifier = Modifier.weight(1f)) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-          ) {
-            Text(
-              text = item.title,
-              style = MaterialTheme.typography.titleMedium,
-              color = extColors.textPrimary,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-              modifier = Modifier.weight(1f, fill = false),
-            )
-            VerifiedBadgesRow(
-              isVerifiedBlue = item.isVerifiedBlue,
-              isPremiumYellow = item.isPremiumYellow,
-              badgeSize = 15.dp,
-            )
-            if (item.isBanned) {
-              Text(
-                text = "مسدود",
-                style = MaterialTheme.typography.labelSmall,
-                color = BannedRed,
-              )
-            }
+    Row(
+      modifier =
+        Modifier.fillMaxWidth()
+          .clickable {
+            if (item.isJoined) onOpenChat(item.id)
+            else if (!item.isBanned) onJoin(item.id)
           }
+          .padding(horizontal = 14.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      CardinalAvatar(
+        title = item.title,
+        avatarUrl = item.avatarUrl,
+        avatarColor = item.avatarColor,
+        avatarIsHeavy = item.avatarIsHeavy,
+        ringStyle = resolveAvatarRingStyle(item.isVerifiedBlue, item.isPremiumYellow),
+        size = 48.dp,
+      )
+      Column(modifier = Modifier.weight(1f)) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
           Text(
-            text =
-              "${Formatters.formatInt(count)} $countUnit" +
-                (item.channelUsername?.takeIf { it.isNotBlank() }?.let { " • ${Formatters.formatHandle(it)}" } ?: ""),
-            style = MaterialTheme.typography.bodySmall,
-            color = extColors.textSecondary,
+            text = item.title,
+            style = MaterialTheme.typography.titleMedium,
+            color = extColors.textPrimary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
           )
-        }
-        if (item.isJoined) {
-          FilledTonalButton(
-            onClick = { onOpenChat(item.id) },
-            shape = RoundedCornerShape(999.dp),
-            colors =
-              ButtonDefaults.filledTonalButtonColors(
-                containerColor = extColors.accentSoft,
-                contentColor = extColors.accentText,
-              ),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-            modifier = Modifier.heightIn(min = 34.dp).minimumInteractiveComponentSize(),
-          ) {
-            Text("عضو شدید", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
-          }
-        } else {
-          FilledTonalButton(
-            onClick = { onJoin(item.id) },
-            enabled = !item.isBanned,
-            shape = RoundedCornerShape(999.dp),
-            colors =
-              ButtonDefaults.filledTonalButtonColors(
-                containerColor = extColors.accent,
-                contentColor = Color.White,
-              ),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-            modifier = Modifier.heightIn(min = 34.dp).minimumInteractiveComponentSize(),
-          ) {
-            Text("مشاهده", style = MaterialTheme.typography.labelMedium, color = Color.White, maxLines = 1, softWrap = false)
+          VerifiedBadgesRow(
+            isVerifiedBlue = item.isVerifiedBlue,
+            isPremiumYellow = item.isPremiumYellow,
+            badgeSize = 15.dp,
+          )
+          if (item.isBanned) {
+            Text(
+              text = "مسدود",
+              style = MaterialTheme.typography.labelSmall,
+              color = BannedRed,
+            )
           }
         }
+        Text(
+          text =
+            "${Formatters.formatInt(count)} $countUnit" +
+              (item.channelUsername?.takeIf { it.isNotBlank() }?.let { " • ${Formatters.formatHandle(it)}" } ?: ""),
+          style = MaterialTheme.typography.bodySmall,
+          color = extColors.textSecondary,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
       }
-      if (idx < items.lastIndex) {
-        CardinalRowDivider(startIndent = 74.dp)
+      if (item.isJoined) {
+        FilledTonalButton(
+          onClick = { onOpenChat(item.id) },
+          shape = RoundedCornerShape(999.dp),
+          colors =
+            ButtonDefaults.filledTonalButtonColors(
+              containerColor = extColors.accentSoft,
+              contentColor = extColors.accentText,
+            ),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+          modifier = Modifier.heightIn(min = 34.dp).minimumInteractiveComponentSize(),
+        ) {
+          Text("عضو شدید", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+        }
+      } else {
+        FilledTonalButton(
+          onClick = { onJoin(item.id) },
+          enabled = !item.isBanned,
+          shape = RoundedCornerShape(999.dp),
+          colors =
+            ButtonDefaults.filledTonalButtonColors(
+              containerColor = extColors.accent,
+              contentColor = Color.White,
+            ),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+          modifier = Modifier.heightIn(min = 34.dp).minimumInteractiveComponentSize(),
+        ) {
+          Text("مشاهده", style = MaterialTheme.typography.labelMedium, color = Color.White, maxLines = 1, softWrap = false)
+        }
       }
     }
-    HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+    if (showRowDivider) {
+      CardinalRowDivider(startIndent = 74.dp)
+    } else {
+      HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+    }
   }
 }

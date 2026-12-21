@@ -9,6 +9,7 @@ import com.example.data.model.MessageDto
 import com.example.data.model.UserDto
 import com.example.data.remote.ApiResult
 import com.example.data.repository.CardinalRepository
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -57,6 +58,7 @@ class ChatInfoViewModel(
   private var nextMediaBeforeId: Long? = null
   private var membersRequestInFlight = false
   private var mediaRequestInFlight = false
+  private var mediaLoadJob: Job? = null
 
   init {
     initialChat?.members?.takeIf { it.isNotEmpty() }?.let {
@@ -297,6 +299,7 @@ class ChatInfoViewModel(
   }
 
   fun setMediaFilter(filter: String) {
+    mediaLoadJob?.cancel()
     nextMediaBeforeId = null
     mediaRequestInFlight = false
     _uiState.update {
@@ -307,22 +310,28 @@ class ChatInfoViewModel(
         isLoadingMoreMedia = false,
       )
     }
-    viewModelScope.launch {
-      val mRes = repo.getChatMedia(chatId, filter, limit = pageSize, beforeId = null)
-      if (mRes is ApiResult.Success && _uiState.value.mediaFilter == filter) {
-        val items = mRes.data.mediaMessages.distinctBy { it.id }
-        val nextBefore = mRes.data.nextBeforeId ?: items.lastOrNull()?.id
-        val hasMore =
-          mRes.data.hasMore || (mRes.data.nextBeforeId != null && items.isNotEmpty())
-        nextMediaBeforeId = if (hasMore) nextBefore else null
-        _uiState.update {
-          it.copy(
-            mediaMessages = items,
-            hasMoreMedia = hasMore && nextBefore != null,
-          )
+    mediaLoadJob =
+      viewModelScope.launch {
+        mediaRequestInFlight = true
+        try {
+          val mRes = repo.getChatMedia(chatId, filter, limit = pageSize, beforeId = null)
+          if (mRes is ApiResult.Success && _uiState.value.mediaFilter == filter) {
+            val items = mRes.data.mediaMessages.distinctBy { it.id }
+            val nextBefore = mRes.data.nextBeforeId ?: items.lastOrNull()?.id
+            val hasMore =
+              mRes.data.hasMore || (mRes.data.nextBeforeId != null && items.isNotEmpty())
+            nextMediaBeforeId = if (hasMore) nextBefore else null
+            _uiState.update {
+              it.copy(
+                mediaMessages = items,
+                hasMoreMedia = hasMore && nextBefore != null,
+              )
+            }
+          }
+        } finally {
+          mediaRequestInFlight = false
         }
       }
-    }
   }
 
   fun loadContactsIfNeeded() {

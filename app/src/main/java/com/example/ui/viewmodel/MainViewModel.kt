@@ -121,6 +121,40 @@ data class ResolveModalState(
 )
 
 @Immutable
+data class ChatHeaderLiveSlice(
+  val typingDisplayText: String? = null,
+  val peerOnlineStatus: OnlineUserStatusDto? = null,
+  val groupOnlineCount: Int? = null,
+  val chatBadge: BadgeStatusDto? = null,
+  val autoDeleteSeconds: Int? = null,
+)
+
+@Immutable
+data class ChatBottomBadgesSlice(
+  val hasLiveMentionEntry: Boolean = false,
+  val liveMention: UnreadMentionInfoDto? = null,
+  val hasLiveReactionEntry: Boolean = false,
+  val liveReaction: UnreadReactionInfoDto? = null,
+)
+
+@Immutable
+data class ChatMessagesLiveSlice(
+  val chatForId: ChatDto? = null,
+  val activeThemeKey: String? = null,
+  val bannerMessage: String? = null,
+  val currentUser: UserDto? = null,
+  val meBadges: BadgeStatusDto? = null,
+  val peerMaxReadId: Long? = null,
+  val peerMaxDeliveredId: Long? = null,
+  val activeChatHasPinnedSnapshot: Boolean = false,
+  val activeChatPinnedMessage: PinnedMessageDto? = null,
+  val activeChatReactions: Map<Long, List<ReactionDto>> = emptyMap(),
+  val activeChatSenderBadges: Map<Long, BadgeStatusDto> = emptyMap(),
+  val activeChatViews: Map<Long, Int> = emptyMap(),
+  val activeChatPolls: Map<Long, PollDto> = emptyMap(),
+)
+
+@Immutable
 data class ActiveChatLiveSlice(
   val chatForId: ChatDto? = null,
   val activeThemeKey: String? = null,
@@ -394,6 +428,63 @@ class MainViewModel(
     )
   }
 
+  private fun buildChatHeaderLiveSlice(st: MainUiState, chatId: Long): ChatHeaderLiveSlice {
+    val matchedChat = if (chatId > 0L) st.chats.firstOrNull { it.id == chatId } else null
+    val peerId = matchedChat?.peer?.id
+    val typing = if (chatId > 0L) st.typingByChat[chatId] ?: matchedChat?.typingUsers else null
+    val typingText = typing?.firstOrNull()?.fullName?.takeIf { it.isNotBlank() }?.let { "$it در حال نوشتن..." }
+    return ChatHeaderLiveSlice(
+      typingDisplayText = typingText,
+      peerOnlineStatus = if (peerId != null) st.onlineUsers[peerId] else null,
+      groupOnlineCount = if (chatId > 0L) st.groupOnlineCounts[chatId] else null,
+      chatBadge = if (chatId > 0L) st.chatBadges[chatId] else null,
+      autoDeleteSeconds = if (chatId > 0L) st.chatAutoDelete[chatId] else null,
+    )
+  }
+
+  fun currentChatHeaderLiveSlice(chatId: Long): ChatHeaderLiveSlice =
+    buildChatHeaderLiveSlice(_uiState.value, chatId)
+
+  fun observeChatHeaderLiveSlice(chatId: Long): Flow<ChatHeaderLiveSlice> =
+    _uiState.map { st -> buildChatHeaderLiveSlice(st, chatId) }.distinctUntilChanged()
+
+  private fun buildChatBottomBadgesSlice(st: MainUiState, chatId: Long): ChatBottomBadgesSlice =
+    ChatBottomBadgesSlice(
+      hasLiveMentionEntry = chatId > 0L && chatId in st.unreadMentionsByChat,
+      liveMention = if (chatId > 0L) st.unreadMentionsByChat[chatId] else null,
+      hasLiveReactionEntry = chatId > 0L && chatId in st.unreadReactionsByChat,
+      liveReaction = if (chatId > 0L) st.unreadReactionsByChat[chatId] else null,
+    )
+
+  fun currentChatBottomBadgesSlice(chatId: Long): ChatBottomBadgesSlice =
+    buildChatBottomBadgesSlice(_uiState.value, chatId)
+
+  fun observeChatBottomBadgesSlice(chatId: Long): Flow<ChatBottomBadgesSlice> =
+    _uiState.map { st -> buildChatBottomBadgesSlice(st, chatId) }.distinctUntilChanged()
+
+  private fun buildChatMessagesLiveSlice(st: MainUiState, chatId: Long): ChatMessagesLiveSlice =
+    ChatMessagesLiveSlice(
+      chatForId = if (chatId > 0L) st.chats.firstOrNull { it.id == chatId } else null,
+      activeThemeKey = if (chatId > 0L) st.chatThemes[chatId] else null,
+      bannerMessage = st.bannerMessage,
+      currentUser = st.currentUser,
+      meBadges = st.meBadges,
+      peerMaxReadId = if (chatId > 0L) st.readReceipts[chatId] else null,
+      peerMaxDeliveredId = if (chatId > 0L) st.deliveryReceipts[chatId] else null,
+      activeChatHasPinnedSnapshot = st.activeChatHasPinnedSnapshot,
+      activeChatPinnedMessage = st.activeChatPinnedMessage,
+      activeChatReactions = st.activeChatReactions,
+      activeChatSenderBadges = st.activeChatSenderBadges,
+      activeChatViews = st.activeChatViews,
+      activeChatPolls = st.activeChatPolls,
+    )
+
+  fun currentChatMessagesLiveSlice(chatId: Long): ChatMessagesLiveSlice =
+    buildChatMessagesLiveSlice(_uiState.value, chatId)
+
+  fun observeChatMessagesLiveSlice(chatId: Long): Flow<ChatMessagesLiveSlice> =
+    _uiState.map { st -> buildChatMessagesLiveSlice(st, chatId) }.distinctUntilChanged()
+
   fun currentChatLiveSlice(chatId: Long): ActiveChatLiveSlice =
     buildChatLiveSlice(_uiState.value, chatId)
 
@@ -530,51 +621,28 @@ class MainViewModel(
           val senderMe = cur?.id?.let { live.activeChatSenderBadges[it] }
           val liveMe = live.meBadges
           val prevMe = state.meBadges
-          val hasBadgeSource = liveMe != null || senderMe != null || prevMe != null
-          val mergedBadge =
-            if (!hasBadgeSource) null
-            else {
-              val blue =
-                (cur?.isVerifiedBlue == true) ||
-                  (liveMe?.isVerifiedBlue == true) ||
-                  (senderMe?.isVerifiedBlue == true) ||
-                  (prevMe?.isVerifiedBlue == true)
-              val yellow =
-                (cur?.isPremiumYellow == true) ||
-                  (liveMe?.isPremiumYellow == true) ||
-                  (senderMe?.isPremiumYellow == true) ||
-                  (prevMe?.isPremiumYellow == true)
-              val expiry =
-                senderMe?.yellowBadgeExpiresAt
-                  ?: liveMe?.yellowBadgeExpiresAt
-                  ?: prevMe?.yellowBadgeExpiresAt
-                  ?: cur?.yellowBadgeExpiresAt
-              val emoji =
-                if (liveMe != null) liveMe.statusEmoji
-                else (senderMe?.statusEmoji ?: cur?.statusEmoji ?: prevMe?.statusEmoji)
-              BadgeStatusDto(
-                isVerifiedBlue = blue,
-                isPremiumYellow = yellow,
-                yellowBadgeExpiresAt = expiry,
-                yellowBadgeFromOwner =
-                  (liveMe?.yellowBadgeFromOwner == true) ||
-                    (senderMe?.yellowBadgeFromOwner == true),
-                statusEmoji = emoji,
-              )
-            }
+          val mergedBadge = liveMe ?: senderMe ?: prevMe
           val updatedUser =
             if (mergedBadge != null && cur != null) {
+              val nextBlue = mergedBadge.isVerifiedBlue ?: cur.isVerifiedBlue
+              val nextYellow = mergedBadge.isPremiumYellow ?: cur.isPremiumYellow
+              val nextExpiry =
+                if (liveMe != null) liveMe.yellowBadgeExpiresAt
+                else (senderMe?.yellowBadgeExpiresAt ?: cur.yellowBadgeExpiresAt)
+              val nextEmoji =
+                if (liveMe != null) liveMe.statusEmoji
+                else (senderMe?.statusEmoji ?: cur.statusEmoji)
               if (
-                cur.isVerifiedBlue != mergedBadge.isVerifiedBlue ||
-                  cur.isPremiumYellow != mergedBadge.isPremiumYellow ||
-                  cur.yellowBadgeExpiresAt != mergedBadge.yellowBadgeExpiresAt ||
-                  cur.statusEmoji != mergedBadge.statusEmoji
+                cur.isVerifiedBlue != nextBlue ||
+                  cur.isPremiumYellow != nextYellow ||
+                  cur.yellowBadgeExpiresAt != nextExpiry ||
+                  cur.statusEmoji != nextEmoji
               ) {
                 cur.copy(
-                  isVerifiedBlue = mergedBadge.isVerifiedBlue,
-                  isPremiumYellow = mergedBadge.isPremiumYellow,
-                  yellowBadgeExpiresAt = mergedBadge.yellowBadgeExpiresAt,
-                  statusEmoji = mergedBadge.statusEmoji,
+                  isVerifiedBlue = nextBlue,
+                  isPremiumYellow = nextYellow,
+                  yellowBadgeExpiresAt = nextExpiry,
+                  statusEmoji = nextEmoji,
                 ).also { userToPersist = it }
               } else {
                 cur
@@ -615,18 +683,21 @@ class MainViewModel(
     viewModelScope.launch {
       repo.currentUserFlow.collect { user ->
         _uiState.update { state ->
-          val merged = user?.let { mergeMeBadges(it, state.meBadges) }
+          val merged = user?.let { mergeMeBadges(it) }
+          val liveMe = syncEngine.liveState.value.meBadges
           state.copy(
             currentUser = merged,
             meBadges =
-              if (merged != null && (merged.isVerifiedBlue || merged.isPremiumYellow)) {
-                BadgeStatusDto(
-                  isVerifiedBlue = merged.isVerifiedBlue,
-                  isPremiumYellow = merged.isPremiumYellow,
-                  yellowBadgeExpiresAt = merged.yellowBadgeExpiresAt ?: state.meBadges?.yellowBadgeExpiresAt,
-                )
-              } else {
-                state.meBadges
+              when {
+                liveMe != null -> liveMe
+                merged != null ->
+                  BadgeStatusDto(
+                    isVerifiedBlue = merged.isVerifiedBlue,
+                    isPremiumYellow = merged.isPremiumYellow,
+                    yellowBadgeExpiresAt = merged.yellowBadgeExpiresAt,
+                    statusEmoji = merged.statusEmoji,
+                  )
+                else -> null
               },
           )
         }
@@ -637,39 +708,32 @@ class MainViewModel(
           }
         } else {
           observedUserId = null
+          prewarmedUserId = null
           syncEngine.resetSessionState()
           cacheJob?.cancel()
           foldersJob?.cancel()
           draftsJob?.cancel()
+          globalSearchJob?.cancel()
           _uiState.update { MainUiState() }
         }
       }
     }
   }
 
-  private fun mergeMeBadges(user: UserDto, stateMeBadges: BadgeStatusDto?): UserDto {
+  private fun mergeMeBadges(user: UserDto, @Suppress("UNUSED_PARAMETER") stateMeBadges: BadgeStatusDto? = null): UserDto {
     val live = syncEngine.liveState.value
     val liveMe = live.meBadges
     val senderMe = live.activeChatSenderBadges[user.id]
-    val blue =
-      user.isVerifiedBlue ||
-        (liveMe?.isVerifiedBlue == true) ||
-        (senderMe?.isVerifiedBlue == true) ||
-        (stateMeBadges?.isVerifiedBlue == true)
-    val yellow =
-      user.isPremiumYellow ||
-        (liveMe?.isPremiumYellow == true) ||
-        (senderMe?.isPremiumYellow == true) ||
-        (stateMeBadges?.isPremiumYellow == true)
-    val expiry =
-      user.yellowBadgeExpiresAt
-        ?: senderMe?.yellowBadgeExpiresAt
-        ?: liveMe?.yellowBadgeExpiresAt
-        ?: stateMeBadges?.yellowBadgeExpiresAt
+    val authoritative = liveMe ?: senderMe ?: return user
     return user.copy(
-      isVerifiedBlue = blue,
-      isPremiumYellow = yellow,
-      yellowBadgeExpiresAt = expiry,
+      isVerifiedBlue = authoritative.isVerifiedBlue ?: user.isVerifiedBlue,
+      isPremiumYellow = authoritative.isPremiumYellow ?: user.isPremiumYellow,
+      yellowBadgeExpiresAt =
+        if (liveMe != null) liveMe.yellowBadgeExpiresAt
+        else (senderMe?.yellowBadgeExpiresAt ?: user.yellowBadgeExpiresAt),
+      statusEmoji =
+        if (liveMe != null) liveMe.statusEmoji
+        else (senderMe?.statusEmoji ?: user.statusEmoji),
     )
   }
 
@@ -812,6 +876,10 @@ class MainViewModel(
 
   fun setActiveChatId(chatId: Long?) {
     syncEngine.setActiveChatId(chatId)
+  }
+
+  fun clearActiveChatIdIfMatches(chatId: Long) {
+    syncEngine.clearActiveChatIdIfMatches(chatId)
   }
 
   fun selectTab(tab: ChatFilterTab) {
@@ -1310,7 +1378,7 @@ class MainViewModel(
     val chatFallback = _uiState.value.chats.firstOrNull { it.id == chatId }
     val currentIds =
       (currentLive?.messageIds ?: chatFallback?.unreadMentionMessageIds.orEmpty())
-        .filter { it > messageId }
+        .filter { it != messageId }
     val nextCount = currentIds.size
     syncEngine.applyMentionReadUpdate(chatId, nextCount, currentIds)
     _uiState.update { st ->
@@ -1441,6 +1509,17 @@ class MainViewModel(
   fun markChatsReadBatch(chats: List<ChatDto>) {
     viewModelScope.launch {
       chats.forEach { c ->
+        val lastId = c.lastMessage?.id ?: 0L
+        syncEngine.applyLocalReadCursor(c.id, 0)
+        repo.patchCachedChat(c.id) { cached ->
+          cached.copy(
+            unreadCount = 0,
+            isMarkedUnread = false,
+            lastReadMessageId = maxOf(cached.lastReadMessageId ?: 0L, lastId).takeIf { it > 0L },
+          )
+        }
+      }
+      chats.forEach { c ->
         val lastId = c.lastMessage?.id
         repo.markRead(c.id, lastId)
         if (c.isMarkedUnread || c.id in _uiState.value.manualUnreadChats) {
@@ -1458,10 +1537,17 @@ class MainViewModel(
     repo.peekChatMessages(chatId, limit)
 
   fun logout() {
+    cacheJob?.cancel()
+    foldersJob?.cancel()
+    draftsJob?.cancel()
+    globalSearchJob?.cancel()
+    observedUserId = null
+    prewarmedUserId = null
+    _uiState.value = MainUiState()
+    syncEngine.resetSessionState()
+    runCatching { repo.appContext.stopService(Intent(repo.appContext, CardinalSyncService::class.java)) }
+    CardinalNotificationHelper.cancelAllNotifications(repo.appContext)
     viewModelScope.launch {
-      syncEngine.resetSessionState()
-      runCatching { repo.appContext.stopService(Intent(repo.appContext, CardinalSyncService::class.java)) }
-      CardinalNotificationHelper.cancelAllNotifications(repo.appContext)
       repo.logout()
     }
   }

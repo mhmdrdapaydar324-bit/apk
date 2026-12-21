@@ -56,7 +56,7 @@ class CardinalSyncService : Service() {
       return START_NOT_STICKY
     }
     val app = applicationContext as? CardinalApplication
-    if (app == null) {
+    if (app == null || app.syncEngine.isForeground.value) {
       stopSyncAndSelf(startId)
       return START_NOT_STICKY
     }

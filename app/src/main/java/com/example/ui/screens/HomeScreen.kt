@@ -150,6 +150,23 @@ fun HomeScreen(
       if (chat.id in selectedChatIds) selectedChatIds - chat.id
       else selectedChatIds + chat.id
   }
+  val latestIsSelectionMode by rememberUpdatedState(isSelectionMode)
+  val latestToggleChatSelection by rememberUpdatedState(toggleChatSelection)
+  val latestOnOpenChat by rememberUpdatedState(onOpenChat)
+  val chatRowActions = remember {
+    object : ChatRowActions {
+      override fun onClick(chat: ChatDto) {
+        if (latestIsSelectionMode) latestToggleChatSelection(chat)
+        else latestOnOpenChat(chat.id)
+      }
+      override fun onLongClick(chat: ChatDto) {
+        latestToggleChatSelection(chat)
+      }
+      override fun onAvatarLongClick(chat: ChatDto) {
+        if (!latestIsSelectionMode) peekTargetChat = chat
+      }
+    }
+  }
 
   fun closeSearch() {
     isSearchOpen = false
@@ -922,10 +939,14 @@ fun HomeScreen(
                   rowMeta.unreadMentionsByChat[chat.id]?.count ?: chat.unreadMentionsCount
                 val unreadReactionsCount =
                   rowMeta.unreadReactionsByChat[chat.id]?.count ?: chat.unreadReactionsCount
+                val typingText =
+                  typing.firstOrNull()?.fullName?.takeIf { it.isNotBlank() }?.let {
+                    "${Formatters.bidiIsolate(it)} در حال نوشتن..."
+                  }
                 Column {
                   ChatListRow(
                     chat = chat,
-                    typingNames = typing.map { it.fullName },
+                    typingText = typingText,
                     isPeerOnline = peerOnline,
                     unreadCount = unreadCount,
                     unreadMentionsCount = if (chat.type == "group") unreadMentionsCount else 0,
@@ -938,14 +959,7 @@ fun HomeScreen(
                     peerMaxDeliveredId = peerMaxDelivered,
                     liveBadge = liveChatBadge,
                     isSelected = chat.id in selectedChatIds,
-                    onClick = {
-                      if (isSelectionMode) toggleChatSelection(chat)
-                      else onOpenChat(chat.id)
-                    },
-                    onLongClick = { toggleChatSelection(chat) },
-                    onAvatarLongClick = {
-                      if (!isSelectionMode) peekTargetChat = chat
-                    },
+                    actions = chatRowActions,
                   )
                   CardinalRowDivider(startIndent = 81.dp)
                 }
@@ -1130,10 +1144,15 @@ fun HomeScreen(
                     val unreadReactionsCount =
                       rowMeta.unreadReactionsByChat[chat.id]?.count ?: chat.unreadReactionsCount
 
+                    val typingText =
+                      typing.firstOrNull()?.fullName?.takeIf { it.isNotBlank() }?.let {
+                        "${Formatters.bidiIsolate(it)} در حال نوشتن..."
+                      }
+
                     Column {
                       ChatListRow(
                         chat = chat,
-                        typingNames = typing.map { it.fullName },
+                        typingText = typingText,
                         isPeerOnline = peerOnline,
                         unreadCount = unreadCount,
                         unreadMentionsCount = if (chat.type == "group") unreadMentionsCount else 0,
@@ -1146,14 +1165,7 @@ fun HomeScreen(
                         peerMaxDeliveredId = peerMaxDelivered,
                         liveBadge = liveChatBadge,
                         isSelected = chat.id in selectedChatIds,
-                        onClick = {
-                          if (isSelectionMode) toggleChatSelection(chat)
-                          else onOpenChat(chat.id)
-                        },
-                        onLongClick = { toggleChatSelection(chat) },
-                        onAvatarLongClick = {
-                          if (!isSelectionMode) peekTargetChat = chat
-                        },
+                        actions = chatRowActions,
                       )
                       CardinalRowDivider(startIndent = 81.dp)
                     }
@@ -1828,16 +1840,22 @@ private fun UnifiedGlobalSearchList(
       items(localChats, key = { "loc_${it.id}" }, contentType = { "local_chat" }) { chat ->
         val peerOnline =
           chat.peer?.id?.let { onlineUsers[it]?.isOnline } ?: (chat.peer?.isOnline == true)
+        val localRowActions = remember(onOpenChat) {
+          object : ChatRowActions {
+            override fun onClick(chat: ChatDto) = onOpenChat(chat.id)
+            override fun onLongClick(chat: ChatDto) {}
+            override fun onAvatarLongClick(chat: ChatDto) {}
+          }
+        }
         ChatListRow(
           chat = chat,
-          typingNames = emptyList(),
+          typingText = null,
           isPeerOnline = peerOnline,
           unreadCount = 0,
           peerMaxReadId = null,
           peerMaxDeliveredId = null,
           liveBadge = chatBadges[chat.id],
-          onClick = { onOpenChat(chat.id) },
-          onLongClick = {},
+          actions = localRowActions,
         )
         CardinalRowDivider(startIndent = 81.dp)
       }
@@ -2185,11 +2203,18 @@ private fun QuickActionBentoTile(
   }
 }
 
+@Stable
+private interface ChatRowActions {
+  fun onClick(chat: ChatDto)
+  fun onLongClick(chat: ChatDto)
+  fun onAvatarLongClick(chat: ChatDto)
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatListRow(
   chat: ChatDto,
-  typingNames: List<String>,
+  typingText: String?,
   isPeerOnline: Boolean,
   unreadCount: Int,
   unreadMentionsCount: Int = 0,
@@ -2201,9 +2226,7 @@ private fun ChatListRow(
   peerMaxDeliveredId: Long?,
   liveBadge: BadgeStatusDto? = null,
   isSelected: Boolean = false,
-  onClick: () -> Unit,
-  onLongClick: () -> Unit,
-  onAvatarLongClick: () -> Unit = onLongClick,
+  actions: ChatRowActions,
 ) {
   val extColors = LocalCardinalColors.current
   val title = remember(chat) { Formatters.chatDisplayTitle(chat) }
@@ -2242,7 +2265,10 @@ private fun ChatListRow(
       Modifier.fillMaxWidth()
         .height(74.dp)
         .background(rowBgColor)
-        .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+        .combinedClickable(
+          onClick = { actions.onClick(chat) },
+          onLongClick = { actions.onLongClick(chat) },
+        )
         .padding(horizontal = 14.dp)
         .testTag("chat_item_${chat.id}"),
     verticalAlignment = Alignment.CenterVertically,
@@ -2253,8 +2279,8 @@ private fun ChatListRow(
       modifier =
         Modifier.size(54.dp)
           .combinedClickable(
-            onClick = onClick,
-            onLongClick = onAvatarLongClick,
+            onClick = { actions.onClick(chat) },
+            onLongClick = { actions.onAvatarLongClick(chat) },
           )
           .testTag("chat_avatar_${chat.id}"),
     ) {
@@ -2424,7 +2450,7 @@ private fun ChatListRow(
           else -> ""
         }
       val showPreviewRow =
-        typingNames.isNotEmpty() ||
+        !typingText.isNullOrBlank() ||
           cleanDraft.isNotEmpty() ||
           !isDeletedOrEmpty ||
           fallbackPreview.isNotEmpty() ||
@@ -2443,7 +2469,7 @@ private fun ChatListRow(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          if (typingNames.isNotEmpty()) {
+          if (!typingText.isNullOrBlank()) {
             Row(
               modifier = Modifier.weight(1f),
               verticalAlignment = Alignment.CenterVertically,
@@ -2451,7 +2477,7 @@ private fun ChatListRow(
             ) {
               CardinalTypingDots(color = extColors.accentText)
               Text(
-                text = "${Formatters.bidiIsolate(typingNames.first())} در حال نوشتن...",
+                text = typingText,
                 style = MaterialTheme.typography.bodyMedium,
                 color = extColors.accentText,
                 maxLines = 1,

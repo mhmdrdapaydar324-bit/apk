@@ -78,6 +78,7 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import coil.request.ImageRequest
+import coil.size.Precision
 import com.example.data.model.MediaDto
 import com.example.ui.theme.*
 import com.example.util.AdTargetParser
@@ -327,8 +328,6 @@ fun CardinalAvatar(
   var sessionRequestedHeavyLoad by remember(resolvedUrl) { mutableStateOf(false) }
   val userRequestedHeavyLoad =
     sessionRequestedHeavyLoad || (!resolvedUrl.isNullOrBlank() && resolvedUrl in downloadedHeavy)
-  var isImageLoading by remember(resolvedUrl) { mutableStateOf(false) }
-  var isImageLoaded by remember(resolvedUrl) { mutableStateOf(false) }
   val bgColor = remember(avatarColor) { Formatters.parseHexColor(avatarColor, fallback = VerifiedBlue) }
   val avatarBrush =
     remember(bgColor) {
@@ -404,17 +403,10 @@ fun CardinalAvatar(
             isSupportBot = isSupportBot,
             shouldLoadImage = shouldLoadImage,
             canRequestHeavy = canRequestHeavy,
-            userRequestedHeavyLoad = userRequestedHeavyLoad,
-            isImageLoading = isImageLoading,
-            isImageLoaded = isImageLoaded,
             size = size - innerRingPad * 2,
             onRequestHeavy = {
               sessionRequestedHeavyLoad = true
               if (!resolvedUrl.isNullOrBlank()) onMarkHeavyDownloaded(resolvedUrl)
-            },
-            onImageState = { loading, loaded ->
-              isImageLoading = loading
-              isImageLoaded = loaded
             },
           )
         }
@@ -440,17 +432,10 @@ fun CardinalAvatar(
         isSupportBot = isSupportBot,
         shouldLoadImage = shouldLoadImage,
         canRequestHeavy = canRequestHeavy,
-        userRequestedHeavyLoad = userRequestedHeavyLoad,
-        isImageLoading = isImageLoading,
-        isImageLoaded = isImageLoaded,
         size = size,
         onRequestHeavy = {
           sessionRequestedHeavyLoad = true
           if (!resolvedUrl.isNullOrBlank()) onMarkHeavyDownloaded(resolvedUrl)
-        },
-        onImageState = { loading, loaded ->
-          isImageLoading = loading
-          isImageLoaded = loaded
         },
       )
     }
@@ -484,12 +469,8 @@ private fun CardinalAvatarInner(
   isSupportBot: Boolean = false,
   shouldLoadImage: Boolean,
   canRequestHeavy: Boolean,
-  userRequestedHeavyLoad: Boolean,
-  isImageLoading: Boolean,
-  isImageLoaded: Boolean,
   size: Dp,
   onRequestHeavy: () -> Unit,
-  onImageState: (loading: Boolean, loaded: Boolean) -> Unit,
 ) {
   val context = LocalContext.current
   val initials = remember(title) { Formatters.chatInitials(title) }
@@ -537,6 +518,7 @@ private fun CardinalAvatarInner(
             .data(resolvedUrl)
             .memoryCacheKey("${resolvedUrl}_${targetPx}")
             .size(targetPx, targetPx)
+            .precision(Precision.EXACT)
             .crossfade(false)
             .build()
         }
@@ -544,44 +526,8 @@ private fun CardinalAvatarInner(
         model = imageRequest,
         contentDescription = title,
         contentScale = ContentScale.Crop,
-        onState = { st ->
-          val loading = st is AsyncImagePainter.State.Loading
-          val isValidSuccess =
-            if (st is AsyncImagePainter.State.Success) {
-              val sz = st.painter.intrinsicSize
-              sz == Size.Unspecified ||
-                !sz.width.isFinite() ||
-                !sz.height.isFinite() ||
-                (sz.width > 1f && sz.height > 1f)
-            } else {
-              false
-            }
-          onImageState(loading, isValidSuccess)
-          if (st is AsyncImagePainter.State.Error) {
-            Log.w(
-              "CardinalAvatar",
-              "Failed to load avatar ($resolvedUrl): ${st.result.throwable.message}",
-            )
-          }
-        },
-        modifier =
-          Modifier.fillMaxSize()
-            .clip(CircleShape)
-            .graphicsLayer { alpha = if (isImageLoaded) 1f else 0f },
+        modifier = Modifier.fillMaxSize().clip(CircleShape),
       )
-    }
-
-    if (userRequestedHeavyLoad && isImageLoading) {
-      Box(
-        modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.28f)),
-        contentAlignment = Alignment.Center,
-      ) {
-        CircularProgressIndicator(
-          strokeWidth = 2.dp,
-          color = Color.White,
-          modifier = Modifier.size((size * 0.36f).coerceIn(14.dp, 26.dp)),
-        )
-      }
     }
 
     if (canRequestHeavy) {
@@ -1049,6 +995,9 @@ fun LinkMediaCard(
     var imgError by remember(safeMediaUrl) { mutableStateOf(false) }
     var retryKey by remember(safeMediaUrl) { mutableIntStateOf(0) }
     val dataBitmap = rememberDataUriImageBitmap(safeMediaUrl)
+    val density = LocalDensity.current
+    val targetWidthPx = remember(density) { with(density) { 300.dp.roundToPx() }.coerceIn(240, 960) }
+    val targetHeightPx = remember(density) { with(density) { 260.dp.roundToPx() }.coerceIn(200, 780) }
 
     Box(
       modifier =
@@ -1057,12 +1006,10 @@ fun LinkMediaCard(
           .heightIn(min = 150.dp, max = 260.dp)
           .clip(RoundedCornerShape(14.dp))
           .background(MaterialTheme.colorScheme.surfaceVariant)
-          .clickable { if (!imgError) showLightbox = true },
+          .clickable { if (dataBitmap != null || !imgError) showLightbox = true },
       contentAlignment = Alignment.Center,
     ) {
       if (dataBitmap != null) {
-        imgLoading = false
-        imgError = false
         Image(
           bitmap = dataBitmap,
           contentDescription = media.filename ?: "تصویر",
@@ -1071,10 +1018,12 @@ fun LinkMediaCard(
         )
       } else {
         val mediaReq =
-          remember(safeMediaUrl, retryKey, context) {
+          remember(safeMediaUrl, retryKey, context, targetWidthPx, targetHeightPx) {
             ImageRequest.Builder(context)
               .data(safeMediaUrl)
-              .crossfade(200)
+              .size(targetWidthPx, targetHeightPx)
+              .precision(Precision.INEXACT)
+              .crossfade(false)
               .setParameter("retry_key", retryKey)
               .build()
           }
@@ -1093,9 +1042,9 @@ fun LinkMediaCard(
         )
       }
 
-      if (imgLoading) {
+      if (dataBitmap == null && imgLoading) {
         CircularProgressIndicator(strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
-      } else if (imgError) {
+      } else if (dataBitmap == null && imgError) {
         Column(
           horizontalAlignment = Alignment.CenterHorizontally,
           verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1767,10 +1716,37 @@ private fun RichTextParagraph(
   highlightUsername: String? = null,
   modifier: Modifier = Modifier,
 ) {
-  var revealedSpoilers by remember(text) { mutableStateOf<Set<Int>>(emptySet()) }
-  var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
-  val codeBg = textColor.copy(alpha = 0.13f)
+  val baseStyle = MaterialTheme.typography.bodyLarge.copy(
+    color = textColor,
+    fontSize = if (fontSize != TextUnit.Unspecified) fontSize else MaterialTheme.typography.bodyLarge.fontSize,
+    lineHeight = if (fontSize != TextUnit.Unspecified) (fontSize.value * 1.48f).sp else MaterialTheme.typography.bodyLarge.lineHeight,
+  )
   val cleanHighlightUser = highlightUsername?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }
+  val isPlainText =
+    remember(text, cleanHighlightUser) {
+      cleanHighlightUser == null && !hasPotentialRichTokens(text)
+    }
+  if (isPlainText) {
+    Text(
+      text = text,
+      style = baseStyle,
+      modifier = modifier,
+    )
+    return
+  }
+
+  var revealedSpoilers by remember(text) { mutableStateOf<Set<Int>>(emptySet()) }
+  val layoutHolder = remember(text) { TextLayoutResultHolder() }
+  val codeBg = textColor.copy(alpha = 0.13f)
+
+  val latestOnUsernameClick by rememberUpdatedState(onUsernameClick)
+  val latestOnInviteCodeClick by rememberUpdatedState(onInviteCodeClick)
+  val latestOnUrlClick by rememberUpdatedState(onUrlClick)
+  val latestOnHashtagClick by rememberUpdatedState(onHashtagClick)
+  val latestOnPermalinkClick by rememberUpdatedState(onPermalinkClick)
+  val latestOnPlainTextClick by rememberUpdatedState(onPlainTextClick)
+  val latestOnDoubleTap by rememberUpdatedState(onDoubleTap)
+  val latestOnLongPress by rememberUpdatedState(onLongPress)
 
   val annotated =
     remember(text, revealedSpoilers, textColor, linkColor, cleanHighlightUser) {
@@ -1784,23 +1760,17 @@ private fun RichTextParagraph(
       )
     }
 
-  val baseStyle = MaterialTheme.typography.bodyLarge.copy(
-    color = textColor,
-    fontSize = if (fontSize != TextUnit.Unspecified) fontSize else MaterialTheme.typography.bodyLarge.fontSize,
-    lineHeight = if (fontSize != TextUnit.Unspecified) (fontSize.value * 1.48f).sp else MaterialTheme.typography.bodyLarge.lineHeight,
-  )
-
   Text(
     text = annotated,
     style = baseStyle,
-    onTextLayout = { textLayoutResult = it },
+    onTextLayout = { layoutHolder.value = it },
     modifier =
       modifier.pointerInput(annotated) {
         detectTapGestures(
           onTap = { tapOffset ->
-            val layout = textLayoutResult
+            val layout = layoutHolder.value
             if (layout == null) {
-              onPlainTextClick()
+              latestOnPlainTextClick()
               return@detectTapGestures
             }
             val line = layout.getLineForVerticalPosition(tapOffset.y)
@@ -1811,7 +1781,7 @@ private fun RichTextParagraph(
               tapOffset.y >= layout.getLineTop(line) - 6f &&
                 tapOffset.y <= layout.getLineBottom(line) + 6f
             if (!withinLineX || !withinLineY) {
-              onPlainTextClick()
+              latestOnPlainTextClick()
               return@detectTapGestures
             }
             val charOffset = layout.getOffsetForPosition(tapOffset)
@@ -1833,24 +1803,37 @@ private fun RichTextParagraph(
                 val parts = ann.item.split('/')
                 val handle = parts.getOrNull(0)
                 val postId = parts.getOrNull(1)?.toLongOrNull()
-                if (!handle.isNullOrBlank() && postId != null && postId > 0L && onPermalinkClick != null) {
-                  onPermalinkClick(handle, postId)
+                val permalinkCb = latestOnPermalinkClick
+                if (!handle.isNullOrBlank() && postId != null && postId > 0L && permalinkCb != null) {
+                  permalinkCb(handle, postId)
                 } else if (!handle.isNullOrBlank()) {
-                  onUsernameClick(handle)
+                  latestOnUsernameClick(handle)
                 }
               }
-              "USERNAME" -> onUsernameClick(ann.item)
-              "INVITE" -> onInviteCodeClick(ann.item)
-              "HASHTAG" -> onHashtagClick(ann.item)
-              "URL" -> onUrlClick(ann.item)
-              else -> onPlainTextClick()
+              "USERNAME" -> latestOnUsernameClick(ann.item)
+              "INVITE" -> latestOnInviteCodeClick(ann.item)
+              "HASHTAG" -> latestOnHashtagClick(ann.item)
+              "URL" -> latestOnUrlClick(ann.item)
+              else -> latestOnPlainTextClick()
             }
           },
-          onDoubleTap = onDoubleTap?.let { cb -> { cb() } },
-          onLongPress = { onLongPress() },
+          onDoubleTap = { latestOnDoubleTap?.invoke() },
+          onLongPress = { latestOnLongPress() },
         )
       },
   )
+}
+
+private class TextLayoutResultHolder(var value: TextLayoutResult? = null)
+
+private fun hasPotentialRichTokens(text: String): Boolean {
+  for (i in text.indices) {
+    when (text[i]) {
+      '`', '@', '#', '*', '_', '~', '|', '>', '?' -> return true
+      'h', 'H' -> if (i + 6 < text.length && (text.startsWith("http://", i, ignoreCase = true) || text.startsWith("https://", i, ignoreCase = true))) return true
+    }
+  }
+  return false
 }
 
 // Supports 2..32 char @mentions, bare #join/?join invites BEFORE #hashtags, ZWNJ-aware #hashtags,

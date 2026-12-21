@@ -622,7 +622,12 @@ fun CreatePollDialog(
       }
     },
     confirmButton = {
-      val cleanOpts = options.map { it.trim() }.filter { it.isNotEmpty() }
+      val indexedClean =
+        options.mapIndexedNotNull { idx, raw ->
+          raw.trim().takeIf { it.isNotEmpty() }?.let { idx to it }
+        }
+      val cleanOpts = indexedClean.map { it.second }
+      val mappedCorrect = indexedClean.indexOfFirst { it.first == correctIndex }.takeIf { it >= 0 } ?: 0
       Button(
         enabled = question.isNotBlank() && cleanOpts.size >= 2,
         onClick = {
@@ -633,7 +638,7 @@ fun CreatePollDialog(
               isAnonymous = isAnonymous,
               allowsMultiple = allowsMultiple && !isQuiz,
               isQuiz = isQuiz,
-              correctOptionIndex = if (isQuiz) correctIndex.coerceIn(0, cleanOpts.lastIndex) else null,
+              correctOptionIndex = if (isQuiz) mappedCorrect else null,
               explanation = if (isQuiz) explanation.trim().ifBlank { null } else null,
             )
           )

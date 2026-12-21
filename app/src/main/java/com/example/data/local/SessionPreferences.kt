@@ -5,8 +5,10 @@ import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.UserDto
 import com.example.data.remote.NetworkModule
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
@@ -44,11 +46,16 @@ class SessionPreferences(private val context: Context) {
 
   private val userAdapter = NetworkModule.moshi.adapter(UserDto::class.java)
 
+  private val safeDataFlow: Flow<Preferences> =
+    context.dataStore.data.catch { e ->
+      if (e is IOException) emit(emptyPreferences()) else throw e
+    }
+
   val tokenFlow: Flow<String?> =
-    context.dataStore.data.map { it[tokenKey] }.distinctUntilChanged()
+    safeDataFlow.map { it[tokenKey] }.distinctUntilChanged()
 
   val currentUserFlow: Flow<UserDto?> =
-    context.dataStore.data
+    safeDataFlow
       .map { it[userJsonKey] }
       .distinctUntilChanged()
       .map { json -> json?.let { runCatching { userAdapter.fromJson(it) }.getOrNull() } }
@@ -56,7 +63,7 @@ class SessionPreferences(private val context: Context) {
       .flowOn(Dispatchers.Default)
 
   val themeModeFlow: Flow<ThemeMode> =
-    context.dataStore.data
+    safeDataFlow
       .map { prefs ->
         when (prefs[themeModeKey]) {
           ThemeMode.LIGHT.name -> ThemeMode.LIGHT
@@ -67,17 +74,17 @@ class SessionPreferences(private val context: Context) {
       .distinctUntilChanged()
 
   val wallpaperFlow: Flow<String> =
-    context.dataStore.data
+    safeDataFlow
       .map { prefs -> prefs[wallpaperKey] ?: "default" }
       .distinctUntilChanged()
 
   val messageFontSizeFlow: Flow<Float> =
-    context.dataStore.data
+    safeDataFlow
       .map { prefs -> (prefs[messageFontSizeKey] ?: 14.5f).coerceIn(12f, 20f) }
       .distinctUntilChanged()
 
   val recentEmojisFlow: Flow<List<String>> =
-    context.dataStore.data
+    safeDataFlow
       .map { prefs ->
         val raw = prefs[recentEmojisKey].orEmpty()
         if (raw.isBlank()) emptyList()
@@ -86,27 +93,27 @@ class SessionPreferences(private val context: Context) {
       .distinctUntilChanged()
 
   val downloadedHeavyAvatarsFlow: Flow<Set<String>> =
-    context.dataStore.data
+    safeDataFlow
       .map { prefs -> prefs[downloadedHeavyAvatarsKey] ?: emptySet() }
       .distinctUntilChanged()
 
   val backgroundSyncEnabledFlow: Flow<Boolean> =
-    context.dataStore.data
+    safeDataFlow
       .map { prefs -> prefs[backgroundSyncEnabledKey] ?: false }
       .distinctUntilChanged()
 
   val imeHeightPxFlow: Flow<Int> =
-    context.dataStore.data
+    safeDataFlow
       .map { prefs -> prefs[imeHeightPxKey] ?: 0 }
       .distinctUntilChanged()
 
   val hiddenDefaultTabsFlow: Flow<Set<String>> =
-    context.dataStore.data
+    safeDataFlow
       .map { prefs -> (prefs[hiddenDefaultTabsKey] ?: emptySet()).filterTo(mutableSetOf()) { it != "ALL" } }
       .distinctUntilChanged()
 
   val homeTabOrderFlow: Flow<List<String>> =
-    context.dataStore.data
+    safeDataFlow
       .map { prefs ->
         val raw = prefs[homeTabOrderKey].orEmpty()
         if (raw.isBlank()) emptyList()
@@ -114,13 +121,13 @@ class SessionPreferences(private val context: Context) {
       }
       .distinctUntilChanged()
 
-  suspend fun getToken(): String? = context.dataStore.data.first()[tokenKey]
+  suspend fun getToken(): String? = safeDataFlow.first()[tokenKey]
 
-  suspend fun getUserId(): Long? = context.dataStore.data.first()[userIdKey]
+  suspend fun getUserId(): Long? = safeDataFlow.first()[userIdKey]
 
   private suspend fun ensureSyncCursorHydrated() {
     if (syncCursorHydrated) return
-    val prefs = context.dataStore.data.first()
+    val prefs = safeDataFlow.first()
     cachedSinceMessageId = prefs[sinceMessageIdKey] ?: 0L
     cachedSinceEditedAt = prefs[sinceEditedAtKey]
     syncCursorHydrated = true
@@ -138,6 +145,16 @@ class SessionPreferences(private val context: Context) {
 
   suspend fun saveSession(token: String, user: UserDto) {
     context.dataStore.edit { prefs ->
+      val previousUserId = prefs[userIdKey]
+      if (previousUserId != null && previousUserId != user.id) {
+        prefs.remove(sinceMessageIdKey)
+        prefs.remove(sinceEditedAtKey)
+        cachedSinceMessageId = 0L
+        cachedSinceEditedAt = null
+        syncCursorHydrated = false
+        cursorDirty = false
+        lastCursorPersistMs = 0L
+      }
       prefs[tokenKey] = token
       prefs[userIdKey] = user.id
       prefs[userJsonKey] = userAdapter.toJson(user)
@@ -251,7 +268,7 @@ class SessionPreferences(private val context: Context) {
   }
 
   suspend fun isBackgroundSyncEnabled(): Boolean =
-    context.dataStore.data.first()[backgroundSyncEnabledKey] ?: false
+    safeDataFlow.first()[backgroundSyncEnabledKey] ?: false
 
   suspend fun setBackgroundSyncEnabled(enabled: Boolean) {
     context.dataStore.edit { prefs ->

@@ -21,6 +21,7 @@ import com.example.data.remote.ApiResult
 import com.example.data.repository.CardinalRepository
 import com.example.ui.components.VipGateCard
 import com.example.util.Formatters
+import com.example.util.GlassButtonParser
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -45,7 +46,7 @@ fun StarredMessagesScreen(
     isLoading = true
     when (val res = repo.getStarredMessages()) {
       is ApiResult.Success -> {
-        messages = res.data.allMessages
+        messages = res.data.allMessages.distinctBy { it.id }
         errorText = null
       }
       is ApiResult.Error -> {
@@ -103,7 +104,11 @@ fun StarredMessagesScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            items(messages, key = { it.id }) { msg ->
+            items(
+              items = messages,
+              key = { it.id },
+              contentType = { "starred_msg" },
+            ) { msg ->
               Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surface,
@@ -124,7 +129,11 @@ fun StarredMessagesScreen(
                       overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                      text = msg.body?.ifBlank { null } ?: msg.media?.filename ?: msg.poll?.question ?: "پیام",
+                      text =
+                        msg.body?.ifBlank { null }?.let { GlassButtonParser.formatPreview(it) }
+                          ?: msg.media?.filename
+                          ?: msg.poll?.question
+                          ?: "پیام",
                       style = MaterialTheme.typography.bodyMedium,
                       maxLines = 3,
                       overflow = TextOverflow.Ellipsis,

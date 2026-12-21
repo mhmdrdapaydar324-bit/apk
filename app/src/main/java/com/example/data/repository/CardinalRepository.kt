@@ -10,6 +10,7 @@ import com.example.util.AdTargetParser
 import com.example.util.Formatters
 import java.io.IOException
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +51,9 @@ class CardinalRepository(context: Context) {
   private val memoryMessagesCache = LruCache<Long, List<MessageDto>>(32)
   private val parsedChatCache = LruCache<Long, Pair<String, ChatDto>>(200)
   private val parsedMessageCache = LruCache<Long, Pair<String, MessageDto>>(1200)
+  private val lastSyncedAutoDelete = ConcurrentHashMap<Long, Int>()
+  private val lastSyncedThemes = ConcurrentHashMap<Long, String>()
+  private val lastSyncedReactionSignatures = ConcurrentHashMap<Long, String>()
 
   val tokenFlow: Flow<String?> = prefs.tokenFlow
   val authSessionState: StateFlow<AuthSessionState> =
@@ -240,6 +244,11 @@ class CardinalRepository(context: Context) {
     withContext(Dispatchers.IO) { draftDao.deleteDraft(uid, chatId) }
   }
 
+  suspend fun patchCachedChat(chatId: Long, transform: (ChatDto) -> ChatDto) {
+    val uid = prefs.getUserId() ?: return
+    patchCachedChat(uid, chatId, transform)
+  }
+
   private suspend fun patchCachedChat(
     ownerUserId: Long,
     chatId: Long,
@@ -309,6 +318,9 @@ class CardinalRepository(context: Context) {
     memoryMessagesCache.evictAll()
     parsedChatCache.evictAll()
     parsedMessageCache.evictAll()
+    lastSyncedAutoDelete.clear()
+    lastSyncedThemes.clear()
+    lastSyncedReactionSignatures.clear()
     tokenProvider.token = null
     prefs.clearSession()
   }
@@ -463,32 +475,45 @@ class CardinalRepository(context: Context) {
 
   private suspend fun cacheChats(ownerUserId: Long, chats: List<ChatDto>) {
     withContext(Dispatchers.IO) {
-      val existingById = chatDao.getAllChatsForUser(ownerUserId).associateBy { it.chatId }
-      val changedEntities = ArrayList<CachedChatEntity>(chats.size)
-      val currentIds = HashSet<Long>(chats.size)
-      for (chat in chats) {
-        currentIds.add(chat.id)
-        val existing = existingById[chat.id]
-        val sortTs = chat.lastMessageAt ?: chat.createdAt ?: ""
-        val json = chatAdapter.toJson(chat)
-        if (existing == null || existing.chatJson != json || existing.sortTimestamp != sortTs) {
-          changedEntities.add(
-            CachedChatEntity(
-              ownerUserId = ownerUserId,
-              chatId = chat.id,
-              chatJson = json,
-              sortTimestamp = sortTs,
-              lastSyncTime = existing?.lastSyncTime,
+      db.withTransaction {
+        val existingById = chatDao.getAllChatsForUser(ownerUserId).associateBy { it.chatId }
+        val changedEntities = ArrayList<CachedChatEntity>(chats.size)
+        val currentIds = HashSet<Long>(chats.size)
+        for (chat in chats) {
+          currentIds.add(chat.id)
+          val existing = existingById[chat.id]
+          val existingDto = existing?.let { decodeChatCached(chat.id, it.chatJson) }
+          val mergedChat =
+            if (existingDto != null && !chat.isMarkedUnread) {
+              val mergedReadId =
+                maxOf(existingDto.lastReadMessageId ?: 0L, chat.lastReadMessageId ?: 0L)
+                  .takeIf { it > 0L }
+              if (mergedReadId != chat.lastReadMessageId) chat.copy(lastReadMessageId = mergedReadId)
+              else chat
+            } else chat
+          val sortTs = mergedChat.lastMessageAt ?: mergedChat.createdAt ?: ""
+          val json = chatAdapter.toJson(mergedChat)
+          if (existing == null || existing.chatJson != json || existing.sortTimestamp != sortTs) {
+            changedEntities.add(
+              CachedChatEntity(
+                ownerUserId = ownerUserId,
+                chatId = mergedChat.id,
+                chatJson = json,
+                sortTimestamp = sortTs,
+                lastSyncTime = existing?.lastSyncTime,
+              )
             )
-          )
+          }
         }
-      }
-      if (changedEntities.isNotEmpty()) {
-        chatDao.upsertChats(changedEntities)
-      }
-      val staleIds = existingById.keys.filter { it !in currentIds }
-      if (staleIds.isNotEmpty()) {
-        chatDao.deleteChatsByIds(ownerUserId, staleIds)
+        if (changedEntities.isNotEmpty()) {
+          chatDao.upsertChats(changedEntities)
+        }
+        val staleIds = existingById.keys.filter { it !in currentIds }
+        if (staleIds.isNotEmpty()) {
+          staleIds.chunked(500).forEach { chunk ->
+            chatDao.deleteChatsByIds(ownerUserId, chunk)
+          }
+        }
       }
     }
   }
@@ -502,21 +527,32 @@ class CardinalRepository(context: Context) {
   suspend fun cacheSingleChat(chat: ChatDto) {
     val uid = prefs.getUserId() ?: return
     withContext(Dispatchers.IO) {
-      val existing = chatDao.getChat(uid, chat.id)
-      val sortTs = chat.lastMessageAt ?: chat.createdAt ?: ""
-      val json = chatAdapter.toJson(chat)
-      if (existing == null || existing.chatJson != json || existing.sortTimestamp != sortTs) {
-        chatDao.upsertChats(
-          listOf(
-            CachedChatEntity(
-              ownerUserId = uid,
-              chatId = chat.id,
-              chatJson = json,
-              sortTimestamp = sortTs,
-              lastSyncTime = existing?.lastSyncTime,
+      db.withTransaction {
+        val existing = chatDao.getChat(uid, chat.id)
+        val existingDto = existing?.let { decodeChatCached(chat.id, it.chatJson) }
+        val mergedChat =
+          if (existingDto != null && !chat.isMarkedUnread) {
+            val mergedReadId =
+              maxOf(existingDto.lastReadMessageId ?: 0L, chat.lastReadMessageId ?: 0L)
+                .takeIf { it > 0L }
+            if (mergedReadId != chat.lastReadMessageId) chat.copy(lastReadMessageId = mergedReadId)
+            else chat
+          } else chat
+        val sortTs = mergedChat.lastMessageAt ?: mergedChat.createdAt ?: ""
+        val json = chatAdapter.toJson(mergedChat)
+        if (existing == null || existing.chatJson != json || existing.sortTimestamp != sortTs) {
+          chatDao.upsertChats(
+            listOf(
+              CachedChatEntity(
+                ownerUserId = uid,
+                chatId = mergedChat.id,
+                chatJson = json,
+                sortTimestamp = sortTs,
+                lastSyncTime = existing?.lastSyncTime,
+              )
             )
           )
-        )
+        }
       }
     }
   }
@@ -587,8 +623,13 @@ class CardinalRepository(context: Context) {
     val res = safeCall { api.leaveChat(id) }
     val uid = prefs.getUserId()
     if (res is ApiResult.Success && uid != null) {
-      chatDao.deleteChat(uid, id)
-      messageDao.deleteMessagesForChat(uid, id)
+      memoryMessagesCache.remove(id)
+      withContext(Dispatchers.IO) {
+        db.withTransaction {
+          chatDao.deleteChat(uid, id)
+          messageDao.deleteMessagesForChat(uid, id)
+        }
+      }
     }
     return res
   }
@@ -621,8 +662,13 @@ class CardinalRepository(context: Context) {
     val res = safeCall { api.deleteChat(id) }
     val uid = prefs.getUserId()
     if (res is ApiResult.Success && uid != null) {
-      chatDao.deleteChat(uid, id)
-      messageDao.deleteMessagesForChat(uid, id)
+      memoryMessagesCache.remove(id)
+      withContext(Dispatchers.IO) {
+        db.withTransaction {
+          chatDao.deleteChat(uid, id)
+          messageDao.deleteMessagesForChat(uid, id)
+        }
+      }
     }
     return res
   }
@@ -718,10 +764,14 @@ class CardinalRepository(context: Context) {
       api.sendTyping(id, TypingRequest(isTyping))
     }
 
-  suspend fun toggleMute(id: Long, isMuted: Boolean? = null): ApiResult<MuteResponseDto> =
-    safeCall {
-      api.toggleMute(id, MuteRequest(isMuted))
+  suspend fun toggleMute(id: Long, isMuted: Boolean? = null): ApiResult<MuteResponseDto> {
+    val res = safeCall { api.toggleMute(id, MuteRequest(isMuted)) }
+    val uid = prefs.getUserId()
+    if (res is ApiResult.Success && uid != null) {
+      patchCachedChat(uid, id) { chat -> chat.copy(isMuted = res.data.isMuted) }
     }
+    return res
+  }
 
   suspend fun togglePinChat(
     id: Long,
@@ -880,8 +930,18 @@ class CardinalRepository(context: Context) {
     val res = safeCall { api.clearHistory(id, ClearHistoryRequest(forBoth)) }
     val uid = prefs.getUserId()
     if (res is ApiResult.Success && uid != null) {
-      messageDao.deleteClearedMessages(uid, id, res.data.clearedBeforeMessageId)
-      patchCachedChat(uid, id) { chat -> chat.copy(pinnedMessage = null) }
+      memoryMessagesCache.remove(id)
+      withContext(Dispatchers.IO) {
+        messageDao.deleteClearedMessages(uid, id, res.data.clearedBeforeMessageId)
+      }
+      patchCachedChat(uid, id) { chat ->
+        chat.copy(
+          pinnedMessage = null,
+          lastMessage = null,
+          unreadCount = 0,
+          isMarkedUnread = false,
+        )
+      }
     }
     return res
   }
@@ -909,17 +969,19 @@ class CardinalRepository(context: Context) {
     val uid = prefs.getUserId()
     if (res is ApiResult.Success && uid != null) {
       withContext(Dispatchers.IO) {
-        folderDao.deleteAllFoldersForUser(uid)
-        val entities =
-          res.data.folders.mapIndexed { idx, folder ->
-            CachedFolderEntity(
-              ownerUserId = uid,
-              folderId = folder.id,
-              sortOrder = if (folder.sortOrder != 0) folder.sortOrder else idx,
-              folderJson = folderAdapter.toJson(folder),
-            )
-          }
-        if (entities.isNotEmpty()) folderDao.upsertFolders(entities)
+        db.withTransaction {
+          folderDao.deleteAllFoldersForUser(uid)
+          val entities =
+            res.data.folders.mapIndexed { idx, folder ->
+              CachedFolderEntity(
+                ownerUserId = uid,
+                folderId = folder.id,
+                sortOrder = if (folder.sortOrder != 0) folder.sortOrder else idx,
+                folderJson = folderAdapter.toJson(folder),
+              )
+            }
+          if (entities.isNotEmpty()) folderDao.upsertFolders(entities)
+        }
       }
     }
     return res
@@ -978,18 +1040,35 @@ class CardinalRepository(context: Context) {
           messageDao.deleteClearedMessages(uid, chatId, data.clearedBeforeMessageId)
         }
         if (data.deletedMessageIds.isNotEmpty()) {
-          messageDao.deleteMessagesInChatByIds(uid, chatId, data.deletedMessageIds)
+          data.deletedMessageIds.chunked(500).forEach { chunk ->
+            messageDao.deleteMessagesInChatByIds(uid, chatId, chunk)
+          }
+          val delSet = data.deletedMessageIds.toHashSet()
+          memoryMessagesCache.get(chatId)?.let { cached ->
+            memoryMessagesCache.put(chatId, cached.filterNot { it.id in delSet })
+          }
         }
         if (data.hasMore) {
-          // Gap > 60 messages: replace fresh window of 40 messages
+          // Gap > 60 messages: replace fresh window of 40 messages atomically
           val freshRes = safeCall { api.getMessages(id = chatId, limit = 40) }
           if (freshRes is ApiResult.Success) {
-            messageDao.deleteMessagesForChat(uid, chatId)
-            cacheMessages(uid, chatId, freshRes.data.messages)
-            if (freshRes.data.activeChatReactions.isNotEmpty()) {
-              patchCachedChatReactionsMap(uid, chatId, freshRes.data.activeChatReactions)
+            withContext(Dispatchers.IO) {
+              db.withTransaction {
+                messageDao.deleteMessagesForChat(uid, chatId)
+                val entities =
+                  freshRes.data.messages.map { msg ->
+                    CachedMessageEntity(uid, chatId, msg.id, messageAdapter.toJson(msg))
+                  }
+                if (entities.isNotEmpty()) {
+                  messageDao.upsertMessages(entities)
+                }
+                if (freshRes.data.activeChatReactions.isNotEmpty()) {
+                  patchCachedChatReactionsMapInTx(uid, chatId, freshRes.data.activeChatReactions)
+                }
+                chatDao.updateChatSyncTime(uid, chatId, freshRes.data.syncTime)
+              }
             }
-            chatDao.updateChatSyncTime(uid, chatId, freshRes.data.syncTime)
+            putMemoryCachedMessages(chatId, freshRes.data.messages.sortedByDescending { it.id })
           }
           return freshRes
         } else {
@@ -1366,6 +1445,17 @@ class CardinalRepository(context: Context) {
     val res = safeCall { api.deleteMessage(messageId) }
     val uid = prefs.getUserId()
     if (res is ApiResult.Success && uid != null) {
+      if (chatId != null) {
+        memoryMessagesCache.get(chatId)?.let { cached ->
+          memoryMessagesCache.put(chatId, cached.filterNot { it.id == messageId })
+        }
+      } else {
+        memoryMessagesCache.snapshot().forEach { (cid, list) ->
+          if (list.any { it.id == messageId }) {
+            memoryMessagesCache.put(cid, list.filterNot { it.id == messageId })
+          }
+        }
+      }
       withContext(Dispatchers.IO) {
         messageDao.deleteMessageById(uid, messageId)
       }
@@ -1387,8 +1477,14 @@ class CardinalRepository(context: Context) {
     if (res is ApiResult.Success && uid != null) {
       val deletedIds = res.data.deletedMessageIds
       if (deletedIds.isNotEmpty()) {
+        val delSet = deletedIds.toHashSet()
+        memoryMessagesCache.get(chatId)?.let { cached ->
+          memoryMessagesCache.put(chatId, cached.filterNot { it.id in delSet })
+        }
         withContext(Dispatchers.IO) {
-          messageDao.deleteMessagesInChatByIds(uid, chatId, deletedIds)
+          deletedIds.chunked(500).forEach { chunk ->
+            messageDao.deleteMessagesInChatByIds(uid, chatId, chunk)
+          }
         }
         clearPinnedMessageIfMatches(uid, chatId, deletedIds)
       }
@@ -1411,60 +1507,111 @@ class CardinalRepository(context: Context) {
     if (res is ApiResult.Success) {
       val sync = res.data
       prefs.updateSyncCursor(sync.latestMessageId, sync.syncTime)
-      withContext(Dispatchers.IO) {
-        db.withTransaction {
-          val allMsgs = sync.newMessages + sync.updatedMessages
-          allMsgs
-            .groupBy { it.chatId }
-            .forEach { (cId, list) ->
-              val ids = list.map { it.id }.distinct()
-              val existing =
-                if (ids.size <= 500) {
-                  messageDao.getMessagesByIds(uid, cId, ids).associate { it.messageId to it.messageJson }
-                } else emptyMap()
-              val changed = list.mapNotNull { msg ->
-                val json = messageAdapter.toJson(msg)
-                if (existing[msg.id] == json) null
-                else CachedMessageEntity(uid, cId, msg.id, json)
-              }
-              if (changed.isNotEmpty()) {
-                messageDao.upsertMessages(changed)
-                if (messageDao.getMessageCount(uid, cId) > CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT) {
-                  messageDao.trimMessagesToLimit(uid, cId, CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT)
-                }
-              }
-            }
-          if (sync.deletedMessages.isNotEmpty() || sync.deletedMessageIds.isNotEmpty()) {
-            val handledIds = HashSet<Long>()
-            sync.deletedMessages
-              .groupBy { it.chatId }
-              .forEach { (cId, refs) ->
-                val ids = refs.map { it.id }
-                handledIds.addAll(ids)
-                messageDao.deleteMessagesInChatByIds(uid, cId, ids)
-                clearPinnedMessageIfMatches(uid, cId, ids)
-              }
-            val remainingIds = sync.deletedMessageIds.filter { it !in handledIds }
-            if (remainingIds.isNotEmpty()) {
-              messageDao.deleteMessagesByIds(uid, remainingIds)
-              clearPinnedMessageAcrossChats(uid, remainingIds.toHashSet())
+      val allMsgs = sync.newMessages + sync.updatedMessages
+      val changedAutoDelete =
+        sync.chatAutoDelete.mapNotNull { (k, secs) ->
+          val cid = k.toLongOrNull() ?: return@mapNotNull null
+          if (lastSyncedAutoDelete[cid] == secs) null else cid to secs
+        }
+      val changedThemes =
+        sync.chatThemes.mapNotNull { (k, theme) ->
+          val cid = k.toLongOrNull() ?: return@mapNotNull null
+          if (lastSyncedThemes[cid] == theme) null else cid to theme
+        }
+      val changedReactionSigs = HashMap<Long, String>()
+      val changedReactions =
+        if (activeChatId != null && activeChatId > 0L && sync.activeChatReactions.isNotEmpty()) {
+          sync.activeChatReactions.filter { (k, list) ->
+            val mid = k.toLongOrNull() ?: return@filter false
+            val sig =
+              list.joinToString(",") { "${it.emoji}:${it.count}:${if (it.reactedByMe) 1 else 0}" }
+            if (lastSyncedReactionSignatures[mid] == sig) {
+              false
+            } else {
+              changedReactionSigs[mid] = sig
+              true
             }
           }
-          // Patch synced auto-delete and theme updates into Room chat cache
-          sync.chatAutoDelete.forEach { (k, secs) ->
-            k.toLongOrNull()?.let { cId ->
+        } else {
+          emptyMap()
+        }
+      val hasDbChanges =
+        allMsgs.isNotEmpty() ||
+          sync.deletedMessages.isNotEmpty() ||
+          sync.deletedMessageIds.isNotEmpty() ||
+          changedAutoDelete.isNotEmpty() ||
+          changedThemes.isNotEmpty() ||
+          changedReactions.isNotEmpty()
+
+      if (hasDbChanges) {
+        withContext(Dispatchers.IO) {
+          db.withTransaction {
+            if (allMsgs.isNotEmpty()) {
+              allMsgs
+                .groupBy { it.chatId }
+                .forEach { (cId, list) ->
+                  val ids = list.map { it.id }.distinct()
+                  val existing =
+                    if (ids.size <= 500) {
+                      messageDao.getMessagesByIds(uid, cId, ids).associate { it.messageId to it.messageJson }
+                    } else emptyMap()
+                  val changed = list.mapNotNull { msg ->
+                    val json = messageAdapter.toJson(msg)
+                    if (existing[msg.id] == json) null
+                    else CachedMessageEntity(uid, cId, msg.id, json)
+                  }
+                  if (changed.isNotEmpty()) {
+                    messageDao.upsertMessages(changed)
+                    if (messageDao.getMessageCount(uid, cId) > CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT) {
+                      messageDao.trimMessagesToLimit(uid, cId, CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT)
+                    }
+                  }
+                }
+            }
+            if (sync.deletedMessages.isNotEmpty() || sync.deletedMessageIds.isNotEmpty()) {
+              val handledIds = HashSet<Long>()
+              sync.deletedMessages
+                .groupBy { it.chatId }
+                .forEach { (cId, refs) ->
+                  val ids = refs.map { it.id }
+                  handledIds.addAll(ids)
+                  val idSet = ids.toHashSet()
+                  memoryMessagesCache.get(cId)?.let { cached ->
+                    memoryMessagesCache.put(cId, cached.filterNot { it.id in idSet })
+                  }
+                  ids.chunked(500).forEach { chunk ->
+                    messageDao.deleteMessagesInChatByIds(uid, cId, chunk)
+                  }
+                  clearPinnedMessageIfMatches(uid, cId, ids)
+                }
+              val remainingIds = sync.deletedMessageIds.filter { it !in handledIds }
+              if (remainingIds.isNotEmpty()) {
+                val remSet = remainingIds.toHashSet()
+                memoryMessagesCache.snapshot().forEach { (cid, list) ->
+                  if (list.any { it.id in remSet }) {
+                    memoryMessagesCache.put(cid, list.filterNot { it.id in remSet })
+                  }
+                }
+                remainingIds.chunked(500).forEach { chunk ->
+                  messageDao.deleteMessagesByIds(uid, chunk)
+                }
+                clearPinnedMessageAcrossChats(uid, remSet)
+              }
+            }
+            changedAutoDelete.forEach { (cId, secs) ->
               patchCachedChat(uid, cId) { it.copy(autoDeleteSeconds = secs) }
             }
-          }
-          sync.chatThemes.forEach { (k, theme) ->
-            k.toLongOrNull()?.let { cId ->
+            changedThemes.forEach { (cId, theme) ->
               patchCachedChat(uid, cId) { it.copy(themeColor = theme) }
             }
-          }
-          if (activeChatId != null && activeChatId > 0L && sync.activeChatReactions.isNotEmpty()) {
-            patchCachedChatReactionsMapInTx(uid, activeChatId, sync.activeChatReactions)
+            if (activeChatId != null && activeChatId > 0L && changedReactions.isNotEmpty()) {
+              patchCachedChatReactionsMapInTx(uid, activeChatId, changedReactions)
+            }
           }
         }
+        changedAutoDelete.forEach { (cId, secs) -> lastSyncedAutoDelete[cId] = secs }
+        changedThemes.forEach { (cId, theme) -> lastSyncedThemes[cId] = theme }
+        changedReactionSigs.forEach { (mId, sig) -> lastSyncedReactionSignatures[mId] = sig }
       }
     }
     return res

@@ -155,6 +155,7 @@ class MainActivity : ComponentActivity() {
                 isRealBackgroundTransition &&
                   backgroundSyncEnabled &&
                   isAuthenticated &&
+                  !syncEngine.isForeground.value &&
                   CardinalNotificationHelper.hasNotificationPermission(context)
               ) {
                 runCatching {

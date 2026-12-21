@@ -146,7 +146,10 @@ private class LenientListAdapterFactory : JsonAdapter.Factory {
             val list = ArrayList<Any?>()
             reader.beginArray()
             while (reader.hasNext()) {
-              list.add(elementAdapter.fromJson(reader))
+              val item = elementAdapter.fromJson(reader)
+              if (item != null) {
+                list.add(item)
+              }
             }
             reader.endArray()
             list
@@ -196,12 +199,15 @@ object NetworkModule {
         original
           .newBuilder()
           .header("Accept", "application/json")
-          .header("Content-Type", "application/json; charset=UTF-8")
-          .header("User-Agent", "CardinalAndroid/3.5.1 (Android)")
+          .header("User-Agent", "CardinalAndroid/3.5.6 (Android)")
           .header("X-Platform", "android")
           .header("X-Device-Name", deviceName)
           .header("Cache-Control", "no-cache, no-store")
           .header("Pragma", "no-cache")
+      val reqBody = original.body
+      if (reqBody != null && original.header("Content-Type").isNullOrBlank() && reqBody.contentType() == null) {
+        builder.header("Content-Type", "application/json; charset=UTF-8")
+      }
 
       val currentToken = tokenProvider.token
       if (!currentToken.isNullOrBlank()) {

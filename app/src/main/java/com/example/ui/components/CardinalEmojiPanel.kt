@@ -300,7 +300,7 @@ fun CardinalEmojiPanel(
         modifier = Modifier.fillMaxSize(),
       ) {
         items(
-          items = activeEmojis,
+          items = activeEmojis.distinct(),
           key = { "${activeCategory.id}_$it" },
           contentType = { "emoji" },
         ) { emoji ->

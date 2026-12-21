@@ -14,7 +14,7 @@ import com.example.data.repository.CardinalRepository
 import com.example.util.CardinalNotificationHelper
 import android.os.SystemClock
 import android.util.Log
-import java.util.Collections
+import java.util.LinkedHashSet
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -71,12 +71,50 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
   val isForeground: StateFlow<Boolean> = _isForeground.asStateFlow()
 
   private val activeChatIdFlow = MutableStateFlow<Long?>(null)
-  private val notifiedMessageIds: MutableSet<Long> = Collections.synchronizedSet(mutableSetOf())
-  private val notifiedReactionKeys: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+  private val notifiedMsgLock = Any()
+  private val notifiedMessageIds: LinkedHashSet<Long> = LinkedHashSet()
+  private val notifiedReactionLock = Any()
+  private val notifiedReactionKeys: LinkedHashSet<String> = LinkedHashSet()
   private val localReactionLockUntilMs = ConcurrentHashMap<Long, Long>()
   private val localPollLockUntilMs = ConcurrentHashMap<Long, Long>()
+  private val localReadLockUntilMs = ConcurrentHashMap<Long, Long>()
   @Volatile private var hasCompletedInitialSync = false
   @Volatile private var lastChatsRefreshMs = 0L
+
+  private fun addNotifiedMessageId(id: Long): Boolean {
+    synchronized(notifiedMsgLock) {
+      if (!notifiedMessageIds.add(id)) return false
+      while (notifiedMessageIds.size > 1000) {
+        val it = notifiedMessageIds.iterator()
+        if (it.hasNext()) {
+          it.next()
+          it.remove()
+        }
+      }
+      return true
+    }
+  }
+
+  private fun addNotifiedReactionKey(key: String): Boolean {
+    synchronized(notifiedReactionLock) {
+      if (!notifiedReactionKeys.add(key)) return false
+      while (notifiedReactionKeys.size > 1000) {
+        val it = notifiedReactionKeys.iterator()
+        if (it.hasNext()) {
+          it.next()
+          it.remove()
+        }
+      }
+      return true
+    }
+  }
+
+  private fun clearReactionKeysForChat(chatId: Long) {
+    val prefix = "$chatId:"
+    synchronized(notifiedReactionLock) {
+      notifiedReactionKeys.removeAll { it.startsWith(prefix) }
+    }
+  }
 
   private var foregroundSyncJob: Job? = null
   private var heartbeatJob: Job? = null
@@ -124,6 +162,20 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
     }
   }
 
+  fun clearActiveChatIdIfMatches(chatId: Long) {
+    if (activeChatIdFlow.value == chatId) {
+      setActiveChatId(null)
+    }
+  }
+
+  fun patchPinnedMessage(chatId: Long, pinned: PinnedMessageDto?) {
+    if (activeChatIdFlow.value != chatId) return
+    _liveState.update { st ->
+      if (st.activeChatHasPinnedSnapshot && st.activeChatPinnedMessage == pinned) st
+      else st.copy(activeChatPinnedMessage = pinned, activeChatHasPinnedSnapshot = true)
+    }
+  }
+
   fun applyLocalMessageReactions(
     messageId: Long,
     reactions: List<ReactionDto>,
@@ -156,6 +208,9 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
 
   fun applyLocalReadCursor(chatId: Long, unreadCount: Int) {
     val safeUnread = unreadCount.coerceAtLeast(0)
+    if (safeUnread == 0) {
+      localReadLockUntilMs[chatId] = SystemClock.elapsedRealtime() + 4_500L
+    }
     _liveState.update { state ->
       val nextOverrides = state.unreadOverrides.toMutableMap().apply {
         put(chatId, safeUnread)
@@ -207,10 +262,11 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
   fun resetSessionState() {
     stopForegroundLoops()
     hasCompletedInitialSync = false
-    notifiedMessageIds.clear()
-    notifiedReactionKeys.clear()
+    synchronized(notifiedMsgLock) { notifiedMessageIds.clear() }
+    synchronized(notifiedReactionLock) { notifiedReactionKeys.clear() }
     localReactionLockUntilMs.clear()
     localPollLockUntilMs.clear()
+    localReadLockUntilMs.clear()
     activeChatIdFlow.value = null
     _liveState.value = SyncLiveSnapshot()
   }
@@ -225,17 +281,7 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
   fun updateMeBadgesIfPresent(badge: BadgeStatusDto) {
     _liveState.update { state ->
       val prev = state.meBadges
-      val merged =
-        if (prev == null) badge
-        else
-          BadgeStatusDto(
-            isVerifiedBlue = prev.isVerifiedBlue || badge.isVerifiedBlue,
-            isPremiumYellow = prev.isPremiumYellow || badge.isPremiumYellow,
-            yellowBadgeExpiresAt = badge.yellowBadgeExpiresAt ?: prev.yellowBadgeExpiresAt,
-            yellowBadgeFromOwner = prev.yellowBadgeFromOwner || badge.yellowBadgeFromOwner,
-            statusEmoji = badge.statusEmoji ?: prev.statusEmoji,
-          )
-      if (prev == merged) state else state.copy(meBadges = merged)
+      if (prev == badge) state else state.copy(meBadges = badge)
     }
   }
 
@@ -327,14 +373,18 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
         if (!hadSyncedBefore) {
           rawReactions.forEach { (cId, info) ->
             info.messageIds.forEach { msgId ->
-              notifiedReactionKeys.add("$cId:$msgId:${info.totalReactions}")
+              addNotifiedReactionKey("$cId:$msgId:${info.totalReactions}:${info.messageIds.hashCode()}")
             }
           }
         } else if (rawReactions.isNotEmpty()) {
           rawReactions.forEach { (cId, info) ->
+            if (info.count <= 0 || info.messageIds.isEmpty()) {
+              clearReactionKeysForChat(cId)
+              return@forEach
+            }
             val latestMsgId = info.messageIds.lastOrNull() ?: return@forEach
-            val key = "$cId:$latestMsgId:${info.totalReactions}"
-            if (info.count > 0 && notifiedReactionKeys.add(key) && !(inForeground && activeId == cId)) {
+            val key = "$cId:$latestMsgId:${info.totalReactions}:${info.messageIds.hashCode()}"
+            if (addNotifiedReactionKey(key) && !(inForeground && activeId == cId)) {
               val chat = repo.getCachedChat(uid, cId)
               if (chat == null || chat.type == "private" || chat.type == "group") {
                 CardinalNotificationHelper.showNewReactionNotification(
@@ -359,7 +409,7 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
                   !msg.isDeleted &&
                   msg.messageType != "system" &&
                   !(inForeground && activeId == msg.chatId) &&
-                  notifiedMessageIds.add(msg.id)
+                  addNotifiedMessageId(msg.id)
               }
               .groupBy { it.chatId }
 
@@ -422,8 +472,10 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
           sync.readReceipts.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
         val nextDeliveryDelta =
           sync.deliveryReceipts.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
-        val nextUnreadOverrides =
+        val nextUnreadOverridesRaw =
           sync.unreadCounts.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        val incomingChatIdsWithNewMsg =
+          sync.newMessages.asSequence().filter { !it.isMine }.map { it.chatId }.toHashSet()
         val nextUnreadMentions = rawMentions
         val nextUnreadReactions = rawReactions
         val sameActiveChat = activeId != null && activeChatIdFlow.value == activeId
@@ -504,36 +556,11 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
                 val serverMe = sync.meBadges
                 val senderMe =
                   if (sameActiveChat) sync.activeChatSenderBadges[uid.toString()] else null
-                val prev = state.meBadges
-                if (serverMe == null && senderMe == null && prev == null) {
-                  null
+                val authoritative = serverMe ?: senderMe
+                if (authoritative != null) {
+                  if (authoritative == state.meBadges) state.meBadges else authoritative
                 } else {
-                  val blue =
-                    (serverMe?.isVerifiedBlue == true) ||
-                      (senderMe?.isVerifiedBlue == true) ||
-                      (prev?.isVerifiedBlue == true && !(serverMe != null && senderMe != null))
-                  val yellow =
-                    (serverMe?.isPremiumYellow == true) ||
-                      (senderMe?.isPremiumYellow == true) ||
-                      (prev?.isPremiumYellow == true && !(serverMe != null && senderMe != null))
-                  val expiry =
-                    senderMe?.yellowBadgeExpiresAt
-                      ?: serverMe?.yellowBadgeExpiresAt
-                      ?: prev?.yellowBadgeExpiresAt
-                  val emoji =
-                    if (serverMe != null) serverMe.statusEmoji
-                    else (senderMe?.statusEmoji ?: prev?.statusEmoji)
-                  val merged =
-                    BadgeStatusDto(
-                      isVerifiedBlue = blue,
-                      isPremiumYellow = yellow,
-                      yellowBadgeExpiresAt = expiry,
-                      yellowBadgeFromOwner =
-                        (serverMe?.yellowBadgeFromOwner == true) ||
-                          (senderMe?.yellowBadgeFromOwner == true),
-                      statusEmoji = emoji,
-                    )
-                  if (merged == prev) prev else merged
+                  state.meBadges
                 }
               },
               chatBadges =
@@ -550,9 +577,16 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
                   val merged = state.chatThemes + nextThemesDelta
                   if (merged == state.chatThemes) state.chatThemes else merged
                 },
-              manualUnreadChats =
-                if (state.manualUnreadChats == nextManualUnread) state.manualUnreadChats
-                else nextManualUnread,
+              manualUnreadChats = run {
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val filteredManual =
+                  nextManualUnread.filterTo(HashSet()) { cid ->
+                    val lockUntil = localReadLockUntilMs[cid] ?: 0L
+                    !(lockUntil > nowElapsed && cid !in incomingChatIdsWithNewMsg)
+                  }
+                if (state.manualUnreadChats == filteredManual) state.manualUnreadChats
+                else filteredManual
+              },
               readReceipts =
                 if (nextReadDelta.isEmpty()) state.readReceipts
                 else {
@@ -565,9 +599,38 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
                   val merged = state.deliveryReceipts + nextDeliveryDelta
                   if (merged == state.deliveryReceipts) state.deliveryReceipts else merged
                 },
-              unreadOverrides =
-                if (state.unreadOverrides == nextUnreadOverrides) state.unreadOverrides
-                else nextUnreadOverrides,
+              unreadOverrides = run {
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val expiredLocks = mutableListOf<Long>()
+                val mergedUnread = HashMap<Long, Int>(state.unreadOverrides.size + nextUnreadOverridesRaw.size)
+                // Preserve explicit zero entries for previously tracked non-zero chats omitted by server
+                state.unreadOverrides.forEach { (cid, prevCount) ->
+                  if (cid !in nextUnreadOverridesRaw && prevCount > 0) {
+                    mergedUnread[cid] = 0
+                  } else if (cid !in nextUnreadOverridesRaw) {
+                    mergedUnread[cid] = 0
+                  }
+                }
+                nextUnreadOverridesRaw.forEach { (cid, serverCount) ->
+                  val lockUntil = localReadLockUntilMs[cid]
+                  if (lockUntil != null && lockUntil > nowElapsed) {
+                    if (cid in incomingChatIdsWithNewMsg) {
+                      localReadLockUntilMs.remove(cid)
+                      mergedUnread[cid] = serverCount
+                    } else if ((state.unreadOverrides[cid] ?: 0) == 0 && serverCount > 0) {
+                      mergedUnread[cid] = 0
+                    } else {
+                      mergedUnread[cid] = serverCount
+                    }
+                  } else {
+                    if (lockUntil != null) expiredLocks.add(cid)
+                    mergedUnread[cid] = serverCount
+                  }
+                }
+                expiredLocks.forEach { localReadLockUntilMs.remove(it) }
+                if (state.unreadOverrides == mergedUnread) state.unreadOverrides
+                else mergedUnread
+              },
               unreadMentionsByChat = run {
                 val merged = state.unreadMentionsByChat.toMutableMap()
                 for ((cId, info) in nextUnreadMentions) {
@@ -597,12 +660,14 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
                 for (existingChatId in state.unreadReactionsByChat.keys) {
                   if (existingChatId !in nextUnreadReactions) {
                     merged[existingChatId] = UnreadReactionInfoDto(count = 0, messageIds = emptyList())
+                    clearReactionKeysForChat(existingChatId)
                   } else if (deletedIdSet.isNotEmpty()) {
                     val prev = merged[existingChatId]
                     if (prev != null) {
                       val pruned = prev.messageIds.filter { it !in deletedIdSet }
                       if (pruned.size != prev.messageIds.size) {
                         merged[existingChatId] = prev.copy(count = pruned.size, messageIds = pruned)
+                        if (pruned.isEmpty()) clearReactionKeysForChat(existingChatId)
                       }
                     }
                   }

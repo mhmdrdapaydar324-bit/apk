@@ -85,7 +85,7 @@ fun ChatPeekPreviewDialog(
     }
     when (val res = fetchPeekMessages(chat.id)) {
       is ApiResult.Success -> {
-        messages = res.data.messages.distinctBy { it.id }.take(25)
+        messages = res.data.messages.distinctBy { it.id }.sortedByDescending { it.id }.take(25)
         res.data.myLastReadMessageId?.let { authoritativeLastReadId = it }
         res.data.myUnreadCount?.let { authoritativeUnread = it }
         errorMsg = null

@@ -104,6 +104,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import android.app.Activity
 import android.view.WindowManager
@@ -114,7 +117,10 @@ import com.example.data.model.MessageDto
 import com.example.data.model.ReactionDto
 import com.example.ui.components.CardinalAndroidTextToolbar
 import com.example.ui.components.TextFormatMenuItem
-import com.example.ui.viewmodel.ActiveChatLiveSlice
+import com.example.ui.components.rememberEffectiveImeOnlyBottomPx
+import com.example.ui.viewmodel.ChatBottomBadgesSlice
+import com.example.ui.viewmodel.ChatHeaderLiveSlice
+import com.example.ui.viewmodel.ChatMessagesLiveSlice
 import com.example.data.model.UserDto
 import com.example.data.model.canChangeChatSettings
 import com.example.ui.components.*
@@ -163,8 +169,8 @@ fun ChatDetailScreen(
   val state by viewModel.uiState.collectAsStateWithLifecycle()
   val effectiveChatId = state.activeChatId.takeIf { it > 0L } ?: chatId
   val mainState by remember(mainViewModel, effectiveChatId) {
-    mainViewModel.observeChatLiveSlice(effectiveChatId)
-  }.collectAsStateWithLifecycle(initialValue = mainViewModel.currentChatLiveSlice(effectiveChatId))
+    mainViewModel.observeChatMessagesLiveSlice(effectiveChatId)
+  }.collectAsStateWithLifecycle(initialValue = mainViewModel.currentChatMessagesLiveSlice(effectiveChatId))
   val wallpaperKey by mainViewModel.wallpaper.collectAsStateWithLifecycle()
   val messageFontSize by mainViewModel.messageFontSize.collectAsStateWithLifecycle()
   val savedImeHeightPx by mainViewModel.imeHeightPx.collectAsStateWithLifecycle()
@@ -179,7 +185,6 @@ fun ChatDetailScreen(
   val isSaved = chat?.isSavedChat() == true
   val activeThemeKey = mainState.activeThemeKey ?: chat?.themeColor ?: "default"
   val activeThemeSpec = remember(activeThemeKey) { CardinalChatThemes.forKey(activeThemeKey) }
-  val effectiveAutoDelete = mainState.autoDeleteSeconds ?: chat?.autoDeleteSeconds ?: 0
   val uniqueMessages = remember(state.messages) { state.messages.distinctBy { it.id } }
   val listState = rememberLazyListState()
 
@@ -428,11 +433,19 @@ fun ChatDetailScreen(
 
   val latestStateForDispose by rememberUpdatedState(state)
   val latestMessagesForDispose by rememberUpdatedState(uniqueMessages)
-  DisposableEffect(effectiveChatId) {
+  val lifecycleOwner = LocalLifecycleOwner.current
+  DisposableEffect(effectiveChatId, lifecycleOwner) {
     if (effectiveChatId > 0L) {
       mainViewModel.setActiveChatId(effectiveChatId)
     }
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME && effectiveChatId > 0L) {
+        mainViewModel.setActiveChatId(effectiveChatId)
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
     onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
       val s = latestStateForDispose
       val newestId = latestMessagesForDispose.firstOrNull { it.id > 0L }?.id
       if (
@@ -445,7 +458,11 @@ fun ChatDetailScreen(
       ) {
         viewModel.markVisibleUpToRead(newestId, reachedBottomOfChat = true)
       }
-      mainViewModel.setActiveChatId(null)
+      if (effectiveChatId > 0L) {
+        mainViewModel.clearActiveChatIdIfMatches(effectiveChatId)
+      } else {
+        mainViewModel.setActiveChatId(null)
+      }
     }
   }
 
@@ -520,6 +537,7 @@ fun ChatDetailScreen(
     }
 
   LaunchedEffect(isNearBottom) {
+    viewModel.setViewportAtBottom(isNearBottom)
     if (isNearBottom) pendingNewCount = 0
   }
 
@@ -609,57 +627,7 @@ fun ChatDetailScreen(
 
   val peerMaxReadId = mainState.peerMaxReadId ?: chat?.maxPeerReadId
   val peerMaxDeliveredId = mainState.peerMaxDeliveredId ?: chat?.maxPeerDeliveredId
-  val typingNames =
-    (mainState.typingUsers ?: chat?.typingUsers.orEmpty()).map { it.fullName }
-  val hasLiveMentionEntry = mainState.hasLiveMentionEntry
-  val liveMention = mainState.liveMention
-  val unreadMentionIds =
-    remember(hasLiveMentionEntry, liveMention, chat?.unreadMentionMessageIds) {
-      if (hasLiveMentionEntry) liveMention?.messageIds.orEmpty()
-      else chat?.unreadMentionMessageIds.orEmpty()
-    }
-  val unreadMentionsCount =
-    if (chat?.type == "group" && !state.isPreview) {
-      if (hasLiveMentionEntry) liveMention?.count ?: 0
-      else chat.unreadMentionsCount ?: unreadMentionIds.size
-    } else {
-      0
-    }
-  val hasLiveReactionEntry = mainState.hasLiveReactionEntry
-  val liveReaction = mainState.liveReaction
-  val unreadReactionIds =
-    remember(hasLiveReactionEntry, liveReaction, chat?.unreadReactionMessageIds) {
-      if (hasLiveReactionEntry) liveReaction?.messageIds.orEmpty()
-      else chat?.unreadReactionMessageIds.orEmpty()
-    }
-  val unreadReactionsCount =
-    if ((chat?.type == "private" || chat?.type == "group") && !state.isPreview) {
-      if (hasLiveReactionEntry) liveReaction?.count ?: 0
-      else chat.unreadReactionsCount ?: unreadReactionIds.size
-    } else {
-      0
-    }
-
   val title = chat?.let { Formatters.chatDisplayTitle(it) } ?: "گفت‌وگو"
-  val liveChatBadge = mainState.chatBadge
-  val isVerifiedBlue =
-    isSupportBot ||
-      isSaved ||
-      (liveChatBadge?.isVerifiedBlue ?: (chat?.effectiveIsVerifiedBlue() == true))
-  val yellowRaw =
-    !isSaved &&
-      (liveChatBadge?.isPremiumYellow
-        ?: (chat?.isPremiumYellow == true || chat?.peer?.isPremiumYellow == true))
-  val yellowExpiry =
-    liveChatBadge?.yellowBadgeExpiresAt ?: chat?.peer?.yellowBadgeExpiresAt ?: chat?.yellowBadgeExpiresAt
-  val isPremiumYellow =
-    remember(yellowRaw, yellowExpiry) {
-      Formatters.isYellowBadgeActive(yellowRaw, yellowExpiry)
-    }
-  val peerHasVip =
-    isVerifiedBlue || isPremiumYellow || (chat?.peer?.hasVipOrOfficialBadge() == true)
-  val peerStatusEmoji =
-    if (peerHasVip && !isSaved) (liveChatBadge?.statusEmoji ?: chat?.peer?.statusEmoji)?.takeIf { it.isNotBlank() } else null
 
   val meUser = mainState.currentUser
   val meBadge = mainState.meBadges
@@ -671,37 +639,6 @@ fun ChatDetailScreen(
         meBadge?.yellowBadgeExpiresAt ?: meUser?.yellowBadgeExpiresAt,
       ) ||
       (meUser?.hasVipOrOfficialBadge() == true)
-
-  val subtitle =
-    when {
-      isSupportBot -> "ربات رسمی اطلاعیه‌های امنیتی و مدیریت • ${Formatters.ltrIsolate("@support")}"
-      typingNames.isNotEmpty() -> "${typingNames.first()} در حال نوشتن..."
-      isSaved -> "فضای ذخیره شخصی شما • تأییدشده"
-      chat?.type == "private" -> {
-        val peer = chat.peer
-        val liveOnline = mainState.peerOnlineStatus
-        val isOnline = liveOnline?.isOnline ?: (peer?.isOnline == true)
-        val hidden = liveOnline?.lastSeenHidden ?: (peer?.lastSeenHidden == true)
-        val lastSeen = liveOnline?.lastSeenAt ?: peer?.lastSeenAt
-        when {
-          isOnline -> "آنلاین"
-          hidden -> "آخرین بازدید اخیراً"
-          !lastSeen.isNullOrBlank() -> "آخرین بازدید: ${Formatters.formatShortDateTime(lastSeen)}"
-          else -> "آفلاین"
-        }
-      }
-      chat?.type == "group" -> {
-        val online = mainState.groupOnlineCount ?: chat.onlineCount ?: 0
-        buildString {
-          append("${Formatters.formatInt(chat.memberCount)} عضو")
-          if (online > 0) {
-            append("، ${Formatters.formatInt(online)} آنلاین")
-          }
-        }
-      }
-      chat?.type == "channel" -> "${Formatters.formatInt(chat.memberCount)} مشترک"
-      else -> ""
-    }
 
   val canSendMessage =
     when {
@@ -908,6 +845,60 @@ fun ChatDetailScreen(
             translationX = getSwipeBackPx()
           },
         topBar = {
+      val headerSlice by remember(mainViewModel, effectiveChatId) {
+        mainViewModel.observeChatHeaderLiveSlice(effectiveChatId)
+      }.collectAsStateWithLifecycle(initialValue = mainViewModel.currentChatHeaderLiveSlice(effectiveChatId))
+      val effectiveAutoDelete = headerSlice.autoDeleteSeconds ?: chat?.autoDeleteSeconds ?: 0
+      val liveChatBadge = headerSlice.chatBadge
+      val isVerifiedBlue =
+        isSupportBot ||
+          isSaved ||
+          (liveChatBadge?.isVerifiedBlue ?: (chat?.effectiveIsVerifiedBlue() == true))
+      val yellowRaw =
+        !isSaved &&
+          (liveChatBadge?.isPremiumYellow
+            ?: (chat?.isPremiumYellow == true || chat?.peer?.isPremiumYellow == true))
+      val yellowExpiry =
+        liveChatBadge?.yellowBadgeExpiresAt ?: chat?.peer?.yellowBadgeExpiresAt ?: chat?.yellowBadgeExpiresAt
+      val isPremiumYellow =
+        remember(yellowRaw, yellowExpiry) {
+          Formatters.isYellowBadgeActive(yellowRaw, yellowExpiry)
+        }
+      val peerHasVip =
+        isVerifiedBlue || isPremiumYellow || (chat?.peer?.hasVipOrOfficialBadge() == true)
+      val peerStatusEmoji =
+        if (peerHasVip && !isSaved) (liveChatBadge?.statusEmoji ?: chat?.peer?.statusEmoji)?.takeIf { it.isNotBlank() } else null
+      val typingDisplayText = headerSlice.typingDisplayText
+      val subtitle =
+        when {
+          isSupportBot -> "ربات رسمی اطلاعیه‌های امنیتی و مدیریت • ${Formatters.ltrIsolate("@support")}"
+          !typingDisplayText.isNullOrBlank() -> typingDisplayText
+          isSaved -> "فضای ذخیره شخصی شما • تأییدشده"
+          chat?.type == "private" -> {
+            val peer = chat.peer
+            val liveOnline = headerSlice.peerOnlineStatus
+            val isOnline = liveOnline?.isOnline ?: (peer?.isOnline == true)
+            val hidden = liveOnline?.lastSeenHidden ?: (peer?.lastSeenHidden == true)
+            val lastSeen = liveOnline?.lastSeenAt ?: peer?.lastSeenAt
+            when {
+              isOnline -> "آنلاین"
+              hidden -> "آخرین بازدید اخیراً"
+              !lastSeen.isNullOrBlank() -> "آخرین بازدید: ${Formatters.formatShortDateTime(lastSeen)}"
+              else -> "آفلاین"
+            }
+          }
+          chat?.type == "group" -> {
+            val online = headerSlice.groupOnlineCount ?: chat.onlineCount ?: 0
+            buildString {
+              append("${Formatters.formatInt(chat.memberCount)} عضو")
+              if (online > 0) {
+                append("، ${Formatters.formatInt(online)} آنلاین")
+              }
+            }
+          }
+          chat?.type == "channel" -> "${Formatters.formatInt(chat.memberCount)} مشترک"
+          else -> ""
+        }
       Surface(color = extColors.topBarBackground, tonalElevation = 0.dp) {
         Column(modifier = Modifier.statusBarsPadding()) {
           AnimatedContent(
@@ -1127,7 +1118,7 @@ fun ChatDetailScreen(
                             overflow = TextOverflow.Ellipsis,
                           )
                         }
-                      } else if (typingNames.isNotEmpty()) {
+                      } else if (!typingDisplayText.isNullOrBlank()) {
                         Row(
                           verticalAlignment = Alignment.CenterVertically,
                           horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1642,6 +1633,8 @@ fun ChatDetailScreen(
             chatId = effectiveChatId,
             chat = chat,
             initialDraft = state.draftText,
+            composerSyncNonce = state.composerSyncNonce,
+            editingMessageId = state.editingMessage?.id,
             clearDraftSignal = clearDraftSignal,
             isEditing = state.editingMessage != null,
             isSilentSend = state.isSilentSend,
@@ -1781,38 +1774,7 @@ fun ChatDetailScreen(
           }
       }
 
-      LaunchedEffect(effectiveChatId, state.isPreview, chat?.type, unreadMentionIds) {
-        if (state.isPreview || chat?.type != "group" || unreadMentionIds.isEmpty()) return@LaunchedEffect
-        snapshotFlow {
-          listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? Long }.toSet()
-        }
-          .distinctUntilChanged()
-          .debounce(350L)
-          .collect { visibleIds ->
-            val matchedIds = unreadMentionIds.filter { it in visibleIds }
-            val newestVisibleMentionId = matchedIds.maxOrNull()
-            if (newestVisibleMentionId != null) {
-              mainViewModel.markMentionRead(effectiveChatId, newestVisibleMentionId)
-            }
-          }
-      }
-
-      LaunchedEffect(effectiveChatId, state.isPreview, chat?.type, unreadReactionIds) {
-        if (state.isPreview || (chat?.type != "private" && chat?.type != "group") || unreadReactionIds.isEmpty()) {
-          return@LaunchedEffect
-        }
-        snapshotFlow {
-          listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? Long }.toSet()
-        }
-          .distinctUntilChanged()
-          .debounce(350L)
-          .collect { visibleIds ->
-            val matchedIds = unreadReactionIds.filter { it in visibleIds }
-            if (matchedIds.isNotEmpty()) {
-              mainViewModel.markReactionRead(effectiveChatId, messageIds = matchedIds)
-            }
-          }
-      }
+      // Visible mention/reaction read tracking moved into ChatBottomFloatingBadges to isolate recompositions.
 
       if (state.isLoadingInitial && displayedMessages.isEmpty()) {
         CircularProgressIndicator(
@@ -1903,6 +1865,143 @@ fun ChatDetailScreen(
             else -> "❤️"
           }
 
+        val latestDisplayedMessages by rememberUpdatedState(displayedMessages)
+        val latestIsPreview by rememberUpdatedState(state.isPreview)
+        val latestQuickReactEmoji by rememberUpdatedState(quickReactEmoji)
+        val latestOpenMessageMenu by rememberUpdatedState(::openMessageMenu)
+        val latestEnterSelection by rememberUpdatedState(::enterSelectionMode)
+        val latestToggleSelect by rememberUpdatedState(::toggleSelectMessage)
+        val latestOnOpenChat by rememberUpdatedState(onOpenChat)
+        val latestOnOpenChatAtMessage by rememberUpdatedState(onOpenChatAtMessage)
+        val bubbleActions = remember(viewModel, mainViewModel, context, listState, scope, focusManager, keyboardController) {
+          object : MessageBubbleActions {
+            override fun onMenuClick(msg: MessageDto) = latestOpenMessageMenu(msg)
+            override fun onEnterSelection(msg: MessageDto) = latestEnterSelection(msg)
+            override fun onToggleSelect(msg: MessageDto) = latestToggleSelect(msg)
+            override fun onSwipeReply(msg: MessageDto) {
+              if (!latestIsPreview && msg.id > 0L && !isSupportBot) viewModel.setReplyTo(msg)
+            }
+            override fun onReplyQuoteClick(replyId: Long) {
+              viewModel.jumpToMessage(replyId) { foundId ->
+                val idx = latestDisplayedMessages.indexOfFirst { it.id == foundId }
+                if (idx >= 0) {
+                  scope.launch {
+                    listState.animateScrollToItem(idx)
+                    highlightedMessageId = foundId
+                  }
+                }
+              }
+            }
+            override fun onReactionToggle(msgId: Long, emoji: String) {
+              if (!latestIsPreview && msgId > 0L) viewModel.toggleReaction(msgId, emoji)
+            }
+            override fun onQuickReact(msg: MessageDto) {
+              val emoji = latestQuickReactEmoji
+              if (!latestIsPreview && msg.id > 0L && !msg.isDeleted && emoji != null) {
+                viewModel.toggleReaction(msg.id, emoji)
+              }
+            }
+            override fun onQuickForward(msg: MessageDto) {
+              forwardMessageIds = listOf(msg.id)
+            }
+            override fun onUsernameClick(uname: String) {
+              mainViewModel.resolveUsername(uname) { targetChatId, postId, isPreviewTarget ->
+                val cb = latestOnOpenChatAtMessage
+                if (cb != null) cb(targetChatId, postId, isPreviewTarget)
+                else latestOnOpenChat(targetChatId)
+              }
+            }
+            override fun onPermalinkClick(handle: String, postId: Long) {
+              mainViewModel.resolveUsername(handle, postId) { targetChatId, targetPostId, isPreviewTarget ->
+                val cb = latestOnOpenChatAtMessage
+                if (cb != null) cb(targetChatId, targetPostId, isPreviewTarget)
+                else latestOnOpenChat(targetChatId)
+              }
+            }
+            override fun onForwardedFromClick(ff: com.example.data.model.ForwardInfoDto) {
+              when {
+                ff.canOpen && ff.chatId != null && ff.chatId > 0L -> {
+                  val targetPostId = ff.messageId ?: 0L
+                  val isPreviewTarget = !ff.isMember && ff.isPublic
+                  val cb = latestOnOpenChatAtMessage
+                  if (cb != null) cb(ff.chatId, targetPostId, isPreviewTarget)
+                  else latestOnOpenChat(ff.chatId)
+                }
+                ff.canOpen && ff.targetKind == "user" && ff.userId != null && ff.userId > 0L -> {
+                  mainViewModel.openUserProfilePreview(ff.userId)
+                }
+                else -> {
+                  Toast.makeText(
+                    context,
+                    "امکان مشاهده منبع به دلیل تنظیمات حریم خصوصی وجود ندارد.",
+                    Toast.LENGTH_SHORT,
+                  ).show()
+                }
+              }
+            }
+            override fun onHashtagClick(tag: String) {
+              if (!latestIsPreview) {
+                showSearchBar = true
+                searchQuery = tag
+                viewModel.searchMessages(tag)
+              }
+            }
+            override fun onInviteCodeClick(code: String) {
+              mainViewModel.openInvitePreview(code) { id -> latestOnOpenChat(id) }
+            }
+            override fun onUrlClick(url: String) {
+              when (val target = AdTargetParser.parseRawUrl(url)) {
+                is ParsedTarget.Invite ->
+                  mainViewModel.openInvitePreview(target.code) { id -> latestOnOpenChat(id) }
+                is ParsedTarget.Mention ->
+                  mainViewModel.resolveUsername(target.handle, target.postId) { targetChatId, postId, isPreviewTarget ->
+                    val cb = latestOnOpenChatAtMessage
+                    if (cb != null) cb(targetChatId, postId, isPreviewTarget)
+                    else latestOnOpenChat(targetChatId)
+                  }
+                is ParsedTarget.External -> {
+                  val safeUrl = Formatters.resolveMediaUrl(target.url) ?: target.url
+                  runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))) }
+                }
+                null -> {
+                  val safeUrl = Formatters.resolveMediaUrl(url) ?: url
+                  runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))) }
+                }
+              }
+            }
+            override fun onContactClick(contactUserId: Long) {
+              if (!latestIsPreview && contactUserId > 0L) {
+                mainViewModel.openUserProfilePreview(contactUserId)
+              }
+            }
+            override fun onSenderClick(senderId: Long) {
+              if (!latestIsPreview && senderId > 0L) {
+                focusManager.clearFocus()
+                keyboardController?.hide()
+                mainViewModel.openUserProfilePreview(senderId)
+              }
+            }
+            override fun onSeenByClick(msgId: Long) {
+              if (!latestIsPreview && msgId > 0L) {
+                viewModel.loadReaders(msgId)
+                showSeenBySheet = true
+              }
+            }
+            override fun onVotePoll(msgId: Long, idxs: List<Int>) {
+              if (!latestIsPreview) viewModel.votePoll(msgId, idxs)
+            }
+            override fun onViewPollVoters(msgId: Long) {
+              if (!latestIsPreview) {
+                viewModel.loadPollVoters(msgId)
+                showPollVotersDialog = true
+              }
+            }
+            override fun onClosePoll(msgId: Long) {
+              if (!latestIsPreview) viewModel.closePoll(msgId)
+            }
+          }
+        }
+
         LazyColumn(
           state = listState,
           reverseLayout = isReversed,
@@ -1918,7 +2017,10 @@ fun ChatDetailScreen(
             val dayLabel = dayHeadersByIndex.getOrElse(index) { "" }
             val isFirstInGroup = firstInGroupByIndex.getOrElse(index) { true }
             val isLastInGroup = lastInGroupByIndex.getOrElse(index) { true }
-            val liveReactions = mainState.activeChatReactions[msg.id] ?: msg.reactions.orEmpty()
+            val liveReactions =
+              remember(mainState.activeChatReactions[msg.id], msg.reactions) {
+                ImmutableReactions(mainState.activeChatReactions[msg.id] ?: msg.reactions.orEmpty())
+              }
 
             Column(
               modifier =
@@ -1998,13 +2100,14 @@ fun ChatDetailScreen(
                 chatType = chat?.type ?: "private",
                 themeKey = activeThemeKey,
                 outgoingBrush = hoistedOutgoingBrush,
-                coroutineScope = scope,
                 messageFontSizeSp = messageFontSize,
                 signMessages = chat?.signMessages == true,
                 allowGlassMessages = chat?.allowGlassMessages == true,
                 protectContent = chat?.protectContent == true,
                 canReply = canSendMessage && !isSupportBot && msg.id > 0L,
                 canClosePoll = canClosePoll,
+                canQuickReact = !state.isPreview && msg.id > 0L && !msg.isDeleted && quickReactEmoji != null,
+                canQuickForward = !state.isPreview && chat?.type == "channel" && !msg.isDeleted && chat.protectContent != true && msg.id > 0L,
                 isFirstInGroup = isFirstInGroup,
                 isLastInGroup = isLastInGroup,
                 maxBubbleWidth = bubbleMaxWidth,
@@ -2018,133 +2121,7 @@ fun ChatDetailScreen(
                 isSelected = msg.id in selectedMessageIds,
                 isHighlighted = highlightedMessageId == msg.id,
                 highlightUsername = hoistedHighlightUsername,
-                onMenuClick = { openMessageMenu(msg) },
-                onEnterSelection = { enterSelectionMode(msg) },
-                onToggleSelect = { toggleSelectMessage(msg) },
-                onSwipeReply = {
-                  if (!state.isPreview && msg.id > 0L && !isSupportBot) viewModel.setReplyTo(msg)
-                },
-                onReplyQuoteClick = { replyId ->
-                  viewModel.jumpToMessage(replyId) { foundId ->
-                    val idx = displayedMessages.indexOfFirst { it.id == foundId }
-                    if (idx >= 0) {
-                      scope.launch {
-                        listState.animateScrollToItem(idx)
-                        highlightedMessageId = foundId
-                      }
-                    }
-                  }
-                },
-                onReactionToggle = { emoji ->
-                  if (!state.isPreview && msg.id > 0L) viewModel.toggleReaction(msg.id, emoji)
-                },
-                onQuickReact =
-                  if (!state.isPreview && msg.id > 0L && !msg.isDeleted && quickReactEmoji != null) {
-                    { viewModel.toggleReaction(msg.id, quickReactEmoji) }
-                  } else null,
-                onQuickForward =
-                  if (!state.isPreview && chat?.type == "channel" && !msg.isDeleted && chat.protectContent != true && msg.id > 0L) {
-                    { forwardMessageIds = listOf(msg.id) }
-                  } else null,
-                onUsernameClick = { uname ->
-                  mainViewModel.resolveUsername(uname) { targetChatId, postId, isPreviewTarget ->
-                    if (onOpenChatAtMessage != null) {
-                      onOpenChatAtMessage(targetChatId, postId, isPreviewTarget)
-                    } else {
-                      onOpenChat(targetChatId)
-                    }
-                  }
-                },
-                onPermalinkClick = { handle, postId ->
-                  mainViewModel.resolveUsername(handle, postId) { targetChatId, targetPostId, isPreviewTarget ->
-                    if (onOpenChatAtMessage != null) {
-                      onOpenChatAtMessage(targetChatId, targetPostId, isPreviewTarget)
-                    } else {
-                      onOpenChat(targetChatId)
-                    }
-                  }
-                },
-                onForwardedFromClick = { ff ->
-                  when {
-                    ff.canOpen && ff.chatId != null && ff.chatId > 0L -> {
-                      val targetPostId = ff.messageId ?: 0L
-                      val isPreviewTarget = !ff.isMember && ff.isPublic
-                      if (onOpenChatAtMessage != null) {
-                        onOpenChatAtMessage(ff.chatId, targetPostId, isPreviewTarget)
-                      } else {
-                        onOpenChat(ff.chatId)
-                      }
-                    }
-                    ff.canOpen && ff.targetKind == "user" && ff.userId != null && ff.userId > 0L -> {
-                      mainViewModel.openUserProfilePreview(ff.userId)
-                    }
-                    else -> {
-                      Toast.makeText(
-                        context,
-                        "امکان مشاهده منبع به دلیل تنظیمات حریم خصوصی وجود ندارد.",
-                        Toast.LENGTH_SHORT,
-                      ).show()
-                    }
-                  }
-                },
-                onHashtagClick = { tag ->
-                  if (!state.isPreview) {
-                    showSearchBar = true
-                    searchQuery = tag
-                    viewModel.searchMessages(tag)
-                  }
-                },
-                onInviteCodeClick = { code ->
-                  mainViewModel.openInvitePreview(code) { id -> onOpenChat(id) }
-                },
-                onUrlClick = { url ->
-                  when (val target = AdTargetParser.parseRawUrl(url)) {
-                    is ParsedTarget.Invite ->
-                      mainViewModel.openInvitePreview(target.code) { id -> onOpenChat(id) }
-                    is ParsedTarget.Mention ->
-                      mainViewModel.resolveUsername(target.handle, target.postId) { targetChatId, postId, isPreviewTarget ->
-                        if (onOpenChatAtMessage != null) {
-                          onOpenChatAtMessage(targetChatId, postId, isPreviewTarget)
-                        } else {
-                          onOpenChat(targetChatId)
-                        }
-                      }
-                    is ParsedTarget.External -> {
-                      val safeUrl = Formatters.resolveMediaUrl(target.url) ?: target.url
-                      runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))) }
-                    }
-                    null -> {
-                      val safeUrl = Formatters.resolveMediaUrl(url) ?: url
-                      runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))) }
-                    }
-                  }
-                },
-                onContactClick = { contactUserId ->
-                  if (!state.isPreview && contactUserId > 0L) {
-                    mainViewModel.openUserProfilePreview(contactUserId)
-                  }
-                },
-                onSenderClick = { senderId ->
-                  if (!state.isPreview && senderId > 0L) {
-                    focusManager.clearFocus()
-                    keyboardController?.hide()
-                    mainViewModel.openUserProfilePreview(senderId)
-                  }
-                },
-                onSeenByClick = {
-                  if (!state.isPreview && chat?.type == "group" && msg.id > 0L) {
-                    viewModel.loadReaders(msg.id)
-                    showSeenBySheet = true
-                  }
-                },
-                onVotePoll = { idxs -> if (!state.isPreview) viewModel.votePoll(msg.id, idxs) },
-                onViewPollVoters = {
-                  if (!state.isPreview) {
-                    viewModel.loadPollVoters(msg.id)
-                    showPollVotersDialog = true
-                  }
-                },
-                onClosePoll = { if (!state.isPreview) viewModel.closePoll(msg.id) },
+                actions = bubbleActions,
               )
             }
           }
@@ -2176,176 +2153,57 @@ fun ChatDetailScreen(
         }
       }
 
-      // Floating Mention Jump & Scroll-to-Bottom Buttons (bottom-left in RTL)
-      Column(
-        modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-      ) {
-        androidx.compose.animation.AnimatedVisibility(
-          visible = unreadReactionsCount > 0 && state.searchResults == null && !state.isPreview,
-          enter = fadeIn(),
-          exit = fadeOut(),
-        ) {
-          Box(modifier = Modifier.size(56.dp), contentAlignment = Alignment.BottomCenter) {
-            Surface(
-              onClick = {
-                val targetId = unreadReactionIds.firstOrNull()
-                if (targetId != null) {
-                  viewModel.jumpToMessage(targetId) { foundId ->
-                    val idx = displayedMessages.indexOfFirst { it.id == foundId }
-                    if (idx >= 0) {
-                      scope.launch {
-                        listState.animateScrollToItem(idx)
-                        highlightedMessageId = foundId
-                      }
-                    }
-                  }
-                  mainViewModel.markReactionRead(effectiveChatId, messageId = targetId)
-                }
-              },
-              shape = CircleShape,
-              color = extColors.topBarBackground,
-              border = BorderStroke(0.5.dp, extColors.divider),
-              shadowElevation = 3.dp,
-              modifier = Modifier.size(48.dp).testTag("jump_to_reaction_fab"),
-            ) {
-              Box(contentAlignment = Alignment.Center) {
-                Icon(
-                  imageVector = Icons.Filled.Favorite,
-                  contentDescription = "پرش به واکنش جدید",
-                  tint = Color(0xFFE11D48),
-                  modifier = Modifier.size(21.dp),
-                )
-              }
-            }
-            Surface(
-              color = Color(0xFFE11D48),
-              shape = RoundedCornerShape(999.dp),
-              shadowElevation = 2.dp,
-              modifier = Modifier.align(Alignment.TopCenter),
-            ) {
-              Text(
-                text = Formatters.formatInt(unreadReactionsCount.coerceAtMost(99)),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color.White,
-                maxLines = 1,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-              )
-            }
-          }
-        }
-
-        androidx.compose.animation.AnimatedVisibility(
-          visible = unreadMentionsCount > 0 && state.searchResults == null && !state.isPreview,
-          enter = fadeIn(),
-          exit = fadeOut(),
-        ) {
-          Box(modifier = Modifier.size(56.dp), contentAlignment = Alignment.BottomCenter) {
-            Surface(
-              onClick = {
-                val targetId = unreadMentionIds.firstOrNull()
-                if (targetId != null) {
-                  viewModel.jumpToMessage(targetId) { foundId ->
-                    val idx = displayedMessages.indexOfFirst { it.id == foundId }
-                    if (idx >= 0) {
-                      scope.launch {
-                        listState.animateScrollToItem(idx)
-                        highlightedMessageId = foundId
-                      }
-                    }
-                  }
-                  mainViewModel.markMentionRead(chatId, targetId)
-                }
-              },
-              shape = CircleShape,
-              color = extColors.topBarBackground,
-              border = BorderStroke(0.5.dp, extColors.divider),
-              shadowElevation = 3.dp,
-              modifier = Modifier.size(48.dp).testTag("jump_to_mention_fab"),
-            ) {
-              Box(contentAlignment = Alignment.Center) {
-                Icon(
-                  imageVector = Icons.Default.AlternateEmail,
-                  contentDescription = "پرش به منشن یا پاسخ بعدی",
-                  tint = extColors.accentText,
-                  modifier = Modifier.size(22.dp),
-                )
-              }
-            }
-            Surface(
-              color = extColors.accent,
-              shape = RoundedCornerShape(999.dp),
-              shadowElevation = 2.dp,
-              modifier = Modifier.align(Alignment.TopCenter),
-            ) {
-              Text(
-                text = Formatters.formatInt(unreadMentionsCount.coerceAtMost(99)),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color.White,
-                maxLines = 1,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-              )
-            }
-          }
-        }
-
-        androidx.compose.animation.AnimatedVisibility(
-          visible = (showScrollToBottom || pendingNewCount > 0) && state.searchResults == null,
-          enter = fadeIn(),
-          exit = fadeOut(),
-        ) {
-          Box(modifier = Modifier.size(56.dp), contentAlignment = Alignment.BottomCenter) {
-            Surface(
-              onClick = {
-                pendingNewCount = 0
-                if (state.isDetachedWindow) {
-                  viewModel.snapBackToLatest()
-                }
-                scope.launch { listState.animateScrollToItem(0) }
-              },
-              shape = CircleShape,
-              color = extColors.topBarBackground,
-              border = BorderStroke(0.5.dp, extColors.divider),
-              shadowElevation = 3.dp,
-              modifier = Modifier.size(48.dp).testTag("scroll_to_bottom_button"),
-            ) {
-              Box(contentAlignment = Alignment.Center) {
-                Icon(
-                  Icons.Default.KeyboardArrowDown,
-                  contentDescription = "رفتن به آخرین پیام",
-                  tint = extColors.textSecondary,
-                )
-              }
-            }
-            if (pendingNewCount > 0) {
-              Surface(
-                color = extColors.accent,
-                shape = RoundedCornerShape(999.dp),
-                shadowElevation = 2.dp,
-                modifier = Modifier.align(Alignment.TopCenter),
-              ) {
-                Text(
-                  text = Formatters.formatInt(pendingNewCount.coerceAtMost(999)),
-                  fontSize = 11.sp,
-                  fontWeight = FontWeight.Bold,
-                  color = Color.White,
-                  maxLines = 1,
-                  modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                )
+      ChatBottomFloatingBadges(
+        mainViewModel = mainViewModel,
+        effectiveChatId = effectiveChatId,
+        chat = chat,
+        isPreview = state.isPreview,
+        isDetachedWindow = state.isDetachedWindow,
+        hasSearchResults = state.searchResults != null,
+        showScrollToBottom = showScrollToBottom,
+        pendingNewCount = pendingNewCount,
+        listState = listState,
+        displayedMessages = displayedMessages,
+        scope = scope,
+        onJumpToMessage = { targetId ->
+          viewModel.jumpToMessage(targetId) { foundId ->
+            val idx = displayedMessages.indexOfFirst { it.id == foundId }
+            if (idx >= 0) {
+              scope.launch {
+                listState.animateScrollToItem(idx)
+                highlightedMessageId = foundId
               }
             }
           }
-        }
-      }
+        },
+        onScrollToBottom = {
+          pendingNewCount = 0
+          if (state.isDetachedWindow) {
+            viewModel.snapBackToLatest()
+          }
+          scope.launch { listState.animateScrollToItem(0) }
+        },
+        modifier = Modifier.align(Alignment.BottomEnd),
+      )
     }
   }
     }
   }
 
   if (showPreviewInfoSheet && state.isPreview && chat != null) {
+    val previewHeader = mainViewModel.currentChatHeaderLiveSlice(effectiveChatId)
+    val previewBadge = previewHeader.chatBadge
+    val isVerifiedBlue =
+      isSupportBot || isSaved || (previewBadge?.isVerifiedBlue ?: chat.effectiveIsVerifiedBlue())
+    val previewYellowRaw =
+      !isSaved &&
+        (previewBadge?.isPremiumYellow ?: (chat.isPremiumYellow || chat.peer?.isPremiumYellow == true))
+    val previewYellowExpiry =
+      previewBadge?.yellowBadgeExpiresAt ?: chat.peer?.yellowBadgeExpiresAt ?: chat.yellowBadgeExpiresAt
+    val isPremiumYellow =
+      remember(previewYellowRaw, previewYellowExpiry) {
+        Formatters.isYellowBadgeActive(previewYellowRaw, previewYellowExpiry)
+      }
     val previewSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
       onDismissRequest = { showPreviewInfoSheet = false },
@@ -3257,8 +3115,12 @@ fun ChatDetailScreen(
   }
 
   if (showAutoDeleteDialog) {
+    val currentAutoDelete =
+      mainViewModel.currentChatHeaderLiveSlice(effectiveChatId).autoDeleteSeconds
+        ?: chat?.autoDeleteSeconds
+        ?: 0
     AutoDeleteDialog(
-      currentSeconds = effectiveAutoDelete,
+      currentSeconds = currentAutoDelete,
       onSelectSeconds = { secs -> viewModel.setAutoDelete(secs) },
       onDismiss = { showAutoDeleteDialog = false },
     )
@@ -3428,6 +3290,256 @@ private enum class InputTrayMode {
   EMOJI,
 }
 
+@Immutable
+private data class ImmutableReactions(val items: List<ReactionDto>)
+
+@Stable
+private interface MessageBubbleActions {
+  fun onMenuClick(msg: MessageDto)
+  fun onEnterSelection(msg: MessageDto)
+  fun onToggleSelect(msg: MessageDto)
+  fun onSwipeReply(msg: MessageDto)
+  fun onReplyQuoteClick(replyId: Long)
+  fun onReactionToggle(msgId: Long, emoji: String)
+  fun onQuickReact(msg: MessageDto)
+  fun onQuickForward(msg: MessageDto)
+  fun onUsernameClick(uname: String)
+  fun onPermalinkClick(handle: String, postId: Long)
+  fun onForwardedFromClick(ff: com.example.data.model.ForwardInfoDto)
+  fun onHashtagClick(tag: String)
+  fun onInviteCodeClick(code: String)
+  fun onUrlClick(url: String)
+  fun onContactClick(contactUserId: Long)
+  fun onSenderClick(senderId: Long)
+  fun onSeenByClick(msgId: Long)
+  fun onVotePoll(msgId: Long, idxs: List<Int>)
+  fun onViewPollVoters(msgId: Long)
+  fun onClosePoll(msgId: Long)
+}
+
+@Composable
+private fun ChatBottomFloatingBadges(
+  mainViewModel: MainViewModel,
+  effectiveChatId: Long,
+  chat: ChatDto?,
+  isPreview: Boolean,
+  isDetachedWindow: Boolean,
+  hasSearchResults: Boolean,
+  showScrollToBottom: Boolean,
+  pendingNewCount: Int,
+  listState: androidx.compose.foundation.lazy.LazyListState,
+  displayedMessages: List<MessageDto>,
+  scope: CoroutineScope,
+  onJumpToMessage: (Long) -> Unit,
+  onScrollToBottom: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val extColors = LocalCardinalColors.current
+  val bottomSlice by remember(mainViewModel, effectiveChatId) {
+    mainViewModel.observeChatBottomBadgesSlice(effectiveChatId)
+  }.collectAsStateWithLifecycle(initialValue = mainViewModel.currentChatBottomBadgesSlice(effectiveChatId))
+
+  val unreadMentionIds =
+    remember(bottomSlice.hasLiveMentionEntry, bottomSlice.liveMention, chat?.unreadMentionMessageIds) {
+      if (bottomSlice.hasLiveMentionEntry) bottomSlice.liveMention?.messageIds.orEmpty()
+      else chat?.unreadMentionMessageIds.orEmpty()
+    }
+  val unreadMentionsCount =
+    if (chat?.type == "group" && !isPreview) {
+      if (bottomSlice.hasLiveMentionEntry) bottomSlice.liveMention?.count ?: 0
+      else chat.unreadMentionsCount ?: unreadMentionIds.size
+    } else {
+      0
+    }
+  val unreadReactionIds =
+    remember(bottomSlice.hasLiveReactionEntry, bottomSlice.liveReaction, chat?.unreadReactionMessageIds) {
+      if (bottomSlice.hasLiveReactionEntry) bottomSlice.liveReaction?.messageIds.orEmpty()
+      else chat?.unreadReactionMessageIds.orEmpty()
+    }
+  val unreadReactionsCount =
+    if ((chat?.type == "private" || chat?.type == "group") && !isPreview) {
+      if (bottomSlice.hasLiveReactionEntry) bottomSlice.liveReaction?.count ?: 0
+      else chat.unreadReactionsCount ?: unreadReactionIds.size
+    } else {
+      0
+    }
+
+  LaunchedEffect(effectiveChatId, isPreview, chat?.type, unreadMentionIds) {
+    if (isPreview || chat?.type != "group" || unreadMentionIds.isEmpty()) return@LaunchedEffect
+    snapshotFlow {
+      listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? Long }.toSet()
+    }
+      .distinctUntilChanged()
+      .debounce(350L)
+      .collect { visibleIds ->
+        val matchedIds = unreadMentionIds.filter { it in visibleIds }
+        val newestVisibleMentionId = matchedIds.maxOrNull()
+        if (newestVisibleMentionId != null) {
+          mainViewModel.markMentionRead(effectiveChatId, newestVisibleMentionId)
+        }
+      }
+  }
+
+  LaunchedEffect(effectiveChatId, isPreview, chat?.type, unreadReactionIds) {
+    if (isPreview || (chat?.type != "private" && chat?.type != "group") || unreadReactionIds.isEmpty()) {
+      return@LaunchedEffect
+    }
+    snapshotFlow {
+      listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? Long }.toSet()
+    }
+      .distinctUntilChanged()
+      .debounce(350L)
+      .collect { visibleIds ->
+        val matchedIds = unreadReactionIds.filter { it in visibleIds }
+        if (matchedIds.isNotEmpty()) {
+          mainViewModel.markReactionRead(effectiveChatId, messageIds = matchedIds)
+        }
+      }
+  }
+
+  Column(
+    modifier = modifier.padding(12.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    androidx.compose.animation.AnimatedVisibility(
+      visible = unreadReactionsCount > 0 && !hasSearchResults && !isPreview,
+      enter = fadeIn(),
+      exit = fadeOut(),
+    ) {
+      Box(modifier = Modifier.size(56.dp), contentAlignment = Alignment.BottomCenter) {
+        Surface(
+          onClick = {
+            val targetId = unreadReactionIds.firstOrNull()
+            if (targetId != null) {
+              onJumpToMessage(targetId)
+              mainViewModel.markReactionRead(effectiveChatId, messageId = targetId)
+            }
+          },
+          shape = CircleShape,
+          color = extColors.topBarBackground,
+          border = BorderStroke(0.5.dp, extColors.divider),
+          shadowElevation = 3.dp,
+          modifier = Modifier.size(48.dp).testTag("jump_to_reaction_fab"),
+        ) {
+          Box(contentAlignment = Alignment.Center) {
+            Icon(
+              imageVector = Icons.Filled.Favorite,
+              contentDescription = "پرش به واکنش جدید",
+              tint = Color(0xFFE11D48),
+              modifier = Modifier.size(21.dp),
+            )
+          }
+        }
+        Surface(
+          color = Color(0xFFE11D48),
+          shape = RoundedCornerShape(999.dp),
+          shadowElevation = 2.dp,
+          modifier = Modifier.align(Alignment.TopCenter),
+        ) {
+          Text(
+            text = Formatters.formatInt(unreadReactionsCount.coerceAtMost(99)),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            color = Color.White,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+          )
+        }
+      }
+    }
+
+    androidx.compose.animation.AnimatedVisibility(
+      visible = unreadMentionsCount > 0 && !hasSearchResults && !isPreview,
+      enter = fadeIn(),
+      exit = fadeOut(),
+    ) {
+      Box(modifier = Modifier.size(56.dp), contentAlignment = Alignment.BottomCenter) {
+        Surface(
+          onClick = {
+            val targetId = unreadMentionIds.firstOrNull()
+            if (targetId != null) {
+              onJumpToMessage(targetId)
+              mainViewModel.markMentionRead(effectiveChatId, targetId)
+            }
+          },
+          shape = CircleShape,
+          color = extColors.topBarBackground,
+          border = BorderStroke(0.5.dp, extColors.divider),
+          shadowElevation = 3.dp,
+          modifier = Modifier.size(48.dp).testTag("jump_to_mention_fab"),
+        ) {
+          Box(contentAlignment = Alignment.Center) {
+            Icon(
+              imageVector = Icons.Default.AlternateEmail,
+              contentDescription = "پرش به منشن یا پاسخ بعدی",
+              tint = extColors.accentText,
+              modifier = Modifier.size(22.dp),
+            )
+          }
+        }
+        Surface(
+          color = extColors.accent,
+          shape = RoundedCornerShape(999.dp),
+          shadowElevation = 2.dp,
+          modifier = Modifier.align(Alignment.TopCenter),
+        ) {
+          Text(
+            text = Formatters.formatInt(unreadMentionsCount.coerceAtMost(99)),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            color = Color.White,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+          )
+        }
+      }
+    }
+
+    androidx.compose.animation.AnimatedVisibility(
+      visible = (showScrollToBottom || pendingNewCount > 0) && !hasSearchResults,
+      enter = fadeIn(),
+      exit = fadeOut(),
+    ) {
+      Box(modifier = Modifier.size(56.dp), contentAlignment = Alignment.BottomCenter) {
+        Surface(
+          onClick = onScrollToBottom,
+          shape = CircleShape,
+          color = extColors.topBarBackground,
+          border = BorderStroke(0.5.dp, extColors.divider),
+          shadowElevation = 3.dp,
+          modifier = Modifier.size(48.dp).testTag("scroll_to_bottom_button"),
+        ) {
+          Box(contentAlignment = Alignment.Center) {
+            Icon(
+              Icons.Default.KeyboardArrowDown,
+              contentDescription = "رفتن به آخرین پیام",
+              tint = extColors.textSecondary,
+            )
+          }
+        }
+        if (pendingNewCount > 0) {
+          Surface(
+            color = extColors.accent,
+            shape = RoundedCornerShape(999.dp),
+            shadowElevation = 2.dp,
+            modifier = Modifier.align(Alignment.TopCenter),
+          ) {
+            Text(
+              text = Formatters.formatInt(pendingNewCount.coerceAtMost(999)),
+              fontSize = 11.sp,
+              fontWeight = FontWeight.Bold,
+              color = Color.White,
+              maxLines = 1,
+              modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
 @Composable
 private fun ImeHeightObserver(
   holdingHeightForImeOpen: Boolean,
@@ -3436,9 +3548,7 @@ private fun ImeHeightObserver(
   onImeOpenedEnough: () -> Unit,
 ) {
   val density = LocalDensity.current
-  val imeBottom = WindowInsets.ime.getBottom(density)
-  val navBottom = WindowInsets.navigationBars.getBottom(density)
-  val imeOnly = (imeBottom - navBottom).coerceAtLeast(0)
+  val imeOnly by rememberEffectiveImeOnlyBottomPx()
   val minImePx = remember(density) { with(density) { 140.dp.roundToPx() } }
   val defaultImePx = remember(density) { with(density) { 290.dp.roundToPx() } }
   val thresholdPx = ((if (savedImeHeightPx >= minImePx) savedImeHeightPx else defaultImePx) * 0.85f).roundToInt()
@@ -3454,7 +3564,7 @@ private fun ImeHeightObserver(
       if (imeOnly >= thresholdPx) {
         onImeOpenedEnough()
       } else {
-        delay(420L)
+        delay(260L)
         onImeOpenedEnough()
       }
     }
@@ -3471,8 +3581,7 @@ private fun UnifiedInputTray(
   onBackspace: () -> Unit,
 ) {
   val density = LocalDensity.current
-  val imeInsets = WindowInsets.ime
-  val navInsets = WindowInsets.navigationBars
+  val imeOnly by rememberEffectiveImeOnlyBottomPx()
   val defaultHeightPx = remember(density) { with(density) { 290.dp.roundToPx() } }
   val minHeightPx = remember(density) { with(density) { 140.dp.roundToPx() } }
   val fallbackHeightPx = if (savedImeHeightPx >= minHeightPx) savedImeHeightPx else defaultHeightPx
@@ -3483,7 +3592,6 @@ private fun UnifiedInputTray(
     modifier =
       Modifier.fillMaxWidth()
         .layout { measurable, constraints ->
-          val imeOnly = (imeInsets.getBottom(this) - navInsets.getBottom(this)).coerceAtLeast(0)
           val targetPx =
             when {
               trayMode == InputTrayMode.EMOJI -> maxOf(fallbackHeightPx, imeOnly)
@@ -3536,17 +3644,18 @@ private val BubbleShapePeerLast =
 @Composable
 private fun MessageBubbleItem(
   message: MessageDto,
-  reactions: List<ReactionDto>,
+  reactions: ImmutableReactions,
   chatType: String,
   themeKey: String = "default",
   outgoingBrush: Brush,
-  coroutineScope: CoroutineScope,
   messageFontSizeSp: Float = 15f,
   signMessages: Boolean,
   allowGlassMessages: Boolean,
   protectContent: Boolean = false,
   canReply: Boolean,
   canClosePoll: Boolean = false,
+  canQuickReact: Boolean = false,
+  canQuickForward: Boolean = false,
   isFirstInGroup: Boolean = true,
   isLastInGroup: Boolean = true,
   maxBubbleWidth: androidx.compose.ui.unit.Dp = 300.dp,
@@ -3560,30 +3669,32 @@ private fun MessageBubbleItem(
   isSelected: Boolean = false,
   isHighlighted: Boolean = false,
   highlightUsername: String? = null,
-  onMenuClick: () -> Unit,
-  onEnterSelection: () -> Unit,
-  onToggleSelect: () -> Unit,
-  onSwipeReply: () -> Unit,
-  onReplyQuoteClick: (Long) -> Unit,
-  onReactionToggle: (String) -> Unit,
-  onQuickReact: (() -> Unit)? = null,
-  onQuickForward: (() -> Unit)? = null,
-  onUsernameClick: (String) -> Unit,
-  onPermalinkClick: ((handle: String, postId: Long) -> Unit)? = null,
-  onForwardedFromClick: ((com.example.data.model.ForwardInfoDto) -> Unit)? = null,
-  onHashtagClick: (String) -> Unit = {},
-  onInviteCodeClick: (String) -> Unit,
-  onUrlClick: (String) -> Unit,
-  onContactClick: (Long) -> Unit,
-  onSenderClick: (Long) -> Unit = {},
-  onSeenByClick: () -> Unit = {},
-  onVotePoll: (List<Int>) -> Unit = {},
-  onViewPollVoters: () -> Unit = {},
-  onClosePoll: () -> Unit = {},
+  actions: MessageBubbleActions,
 ) {
   val extColors = LocalCardinalColors.current
   val bubbleHaptic = LocalHapticFeedback.current
+  val coroutineScope = rememberCoroutineScope()
   var heartBurstTrigger by remember(message.id) { mutableIntStateOf(0) }
+  val onMenuClick = { actions.onMenuClick(message) }
+  val onEnterSelection = { actions.onEnterSelection(message) }
+  val onToggleSelect = { actions.onToggleSelect(message) }
+  val onSwipeReply = { actions.onSwipeReply(message) }
+  val onReplyQuoteClick: (Long) -> Unit = { actions.onReplyQuoteClick(it) }
+  val onReactionToggle: (String) -> Unit = { actions.onReactionToggle(message.id, it) }
+  val onQuickReact: (() -> Unit)? = if (canQuickReact) ({ actions.onQuickReact(message) }) else null
+  val onQuickForward: (() -> Unit)? = if (canQuickForward) ({ actions.onQuickForward(message) }) else null
+  val onUsernameClick: (String) -> Unit = { actions.onUsernameClick(it) }
+  val onPermalinkClick: (String, Long) -> Unit = { h, p -> actions.onPermalinkClick(h, p) }
+  val onForwardedFromClick: (com.example.data.model.ForwardInfoDto) -> Unit = { actions.onForwardedFromClick(it) }
+  val onHashtagClick: (String) -> Unit = { actions.onHashtagClick(it) }
+  val onInviteCodeClick: (String) -> Unit = { actions.onInviteCodeClick(it) }
+  val onUrlClick: (String) -> Unit = { actions.onUrlClick(it) }
+  val onContactClick: (Long) -> Unit = { actions.onContactClick(it) }
+  val onSenderClick: (Long) -> Unit = { actions.onSenderClick(it) }
+  val onSeenByClick: () -> Unit = { actions.onSeenByClick(message.id) }
+  val onVotePoll: (List<Int>) -> Unit = { actions.onVotePoll(message.id, it) }
+  val onViewPollVoters: () -> Unit = { actions.onViewPollVoters(message.id) }
+  val onClosePoll: () -> Unit = { actions.onClosePoll(message.id) }
 
   if (message.messageType == "system") {
     Box(
@@ -3937,25 +4048,19 @@ private fun MessageBubbleItem(
       horizontalAlignment = if (isMine) Alignment.Start else Alignment.End,
       modifier = Modifier.widthIn(min = 72.dp, max = effectiveMaxWidth),
     ) {
-      val bubbleElevation = if (!isMine && !extColors.isDark && !isJumboEmoji) 1.dp else 0.dp
       Box {
-        Surface(
-          shape = bubbleShape,
-          color = Color.Transparent,
-          shadowElevation = bubbleElevation,
-        ) {
-          Box(
-            modifier =
-              Modifier.widthIn(min = if (isJumboEmoji) 56.dp else 72.dp, max = effectiveMaxWidth)
-                .clip(bubbleShape)
-                .let { mod ->
-                  if (isJumboEmoji) return@let mod
-                  val withBg =
-                    if (isMine) mod.background(outgoingBrush)
-                    else mod.background(extColors.incomingBubble)
-                  when {
-                    isGroupBubbleWithDualBadge ->
-                      withBg.border(1.25.dp, DUAL_BADGE_BORDER_BRUSH, bubbleShape)
+        Box(
+          modifier =
+            Modifier.widthIn(min = if (isJumboEmoji) 56.dp else 72.dp, max = effectiveMaxWidth)
+              .clip(bubbleShape)
+              .let { mod ->
+                if (isJumboEmoji) return@let mod
+                val withBg =
+                  if (isMine) mod.background(outgoingBrush)
+                  else mod.background(extColors.incomingBubble)
+                when {
+                  isGroupBubbleWithDualBadge ->
+                    withBg.border(1.25.dp, DUAL_BADGE_BORDER_BRUSH, bubbleShape)
                     isGroupBubbleWithGoldBadge ->
                       withBg.border(1.25.dp, GOLD_BADGE_BORDER_BRUSH, bubbleShape)
                     isGroupBubbleWithBlueBadge ->
@@ -4079,8 +4184,12 @@ private fun MessageBubbleItem(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                   )
+                  val replyPreviewText =
+                    remember(message.replyTo.body) {
+                      GlassButtonParser.formatPreview(message.replyTo.body ?: "رسانه")
+                    }
                   Text(
-                    text = GlassButtonParser.formatPreview(message.replyTo.body ?: "رسانه"),
+                    text = replyPreviewText,
                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
                     color = textColor.copy(alpha = 0.85f),
                     maxLines = 1,
@@ -4446,7 +4555,6 @@ private fun MessageBubbleItem(
           }
         }
           }
-        }
         if (heartBurstTrigger > 0) {
           HeartBurstOverlay(
             trigger = heartBurstTrigger,
@@ -4456,20 +4564,15 @@ private fun MessageBubbleItem(
         }
       }
 
-      if (reactions.isNotEmpty()) {
+      val reactionItems = reactions.items
+      if (reactionItems.isNotEmpty()) {
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
           FlowRow(
             modifier = Modifier.padding(top = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
           ) {
-            reactions.forEach { reaction ->
-              val pillScale by
-                animateFloatAsState(
-                  targetValue = if (reaction.reactedByMe) 1.04f else 1f,
-                  animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
-                  label = "reactionPillScale_${reaction.emoji}",
-                )
+            reactionItems.forEach { reaction ->
               Surface(
                 onClick = { onReactionToggle(reaction.emoji) },
                 shape = RoundedCornerShape(50),
@@ -4480,11 +4583,7 @@ private fun MessageBubbleItem(
                 border =
                   if (reaction.reactedByMe) BorderStroke(0.9.dp, extColors.accent.copy(alpha = 0.65f))
                   else BorderStroke(0.5.dp, extColors.divider),
-                modifier =
-                  Modifier.height(26.dp).graphicsLayer {
-                    scaleX = pillScale
-                    scaleY = pillScale
-                  },
+                modifier = Modifier.height(26.dp),
               ) {
                 Row(
                   modifier = Modifier.padding(horizontal = 8.dp),
@@ -4740,6 +4839,8 @@ private fun ChatComposerBar(
   chatId: Long,
   chat: ChatDto?,
   initialDraft: String,
+  composerSyncNonce: Long,
+  editingMessageId: Long?,
   clearDraftSignal: Int,
   isEditing: Boolean,
   isSilentSend: Boolean,
@@ -4775,10 +4876,11 @@ private fun ChatComposerBar(
         onDraftSnapshot(latestText)
       }
   }
-  LaunchedEffect(initialDraft, textFieldState) {
-    val cur = textFieldState.text.toString()
-    if (initialDraft != cur && cur.isEmpty()) {
-      textFieldState.setTextAndPlaceCursorAtEnd(initialDraft)
+  LaunchedEffect(composerSyncNonce, editingMessageId, textFieldState) {
+    if (composerSyncNonce > 0L || editingMessageId != null) {
+      if (textFieldState.text.toString() != initialDraft) {
+        textFieldState.setTextAndPlaceCursorAtEnd(initialDraft)
+      }
     }
   }
   LaunchedEffect(clearDraftSignal, textFieldState) {
@@ -4925,6 +5027,7 @@ private fun ChatComposerBar(
           Modifier.size(48.dp)
             .clip(CircleShape)
             .pointerInput(isEditing) {
+              val slopPx = 16.dp.toPx()
               awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 down.consume()
@@ -4932,55 +5035,63 @@ private fun ChatComposerBar(
                 val pressStart = System.currentTimeMillis()
                 var holdJob: kotlinx.coroutines.Job? = null
                 var firedSchedule = false
-                if (!isEditing) {
-                  holdJob =
-                    scope.launch {
-                      delay(250L)
-                      val remaining = 1750L
-                      val startRing = System.currentTimeMillis()
-                      while (true) {
-                        val elapsed = System.currentTimeMillis() - startRing
-                        val frac = (elapsed.toFloat() / remaining.toFloat()).coerceIn(0f, 1f)
-                        holdProgress = frac
-                        if (frac >= 1f) {
-                          firedSchedule = true
-                          holdProgress = 0f
-                          haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                          if (latestDraftText.isNotBlank()) {
-                            onOpenSchedulePicker()
-                          } else {
-                            onSetShowSendOptionsMenu(true)
+                try {
+                  if (!isEditing) {
+                    holdJob =
+                      scope.launch {
+                        delay(250L)
+                        val remaining = 1750L
+                        val startRing = System.currentTimeMillis()
+                        while (true) {
+                          val elapsed = System.currentTimeMillis() - startRing
+                          val frac = (elapsed.toFloat() / remaining.toFloat()).coerceIn(0f, 1f)
+                          holdProgress = frac
+                          if (frac >= 1f) {
+                            firedSchedule = true
+                            holdProgress = 0f
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            if (latestDraftText.isNotBlank()) {
+                              onOpenSchedulePicker()
+                            } else {
+                              onSetShowSendOptionsMenu(true)
+                            }
+                            break
                           }
-                          break
+                          delay(16L)
                         }
-                        delay(16L)
                       }
-                    }
-                }
-                while (true) {
-                  val event = awaitPointerEvent()
-                  val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                  if (!change.pressed || change.changedToUpIgnoreConsumed()) {
-                    holdJob?.cancel()
-                    isSendPressed = false
-                    val heldMs = System.currentTimeMillis() - pressStart
-                    holdProgress = 0f
-                    if (!firedSchedule) {
-                      if (heldMs < 450L) {
-                        if (latestCanTapSend) {
-                          val textToSend = latestDraftText
-                          textFieldState.clearText()
-                          onSend(textToSend)
-                        }
-                      } else if (!isEditing) {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onSetShowSendOptionsMenu(true)
-                      }
-                    }
-                    break
                   }
+                  while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed || change.changedToUpIgnoreConsumed()) {
+                      val heldMs = System.currentTimeMillis() - pressStart
+                      val pos = change.position
+                      val insideBounds =
+                        pos.x >= -slopPx &&
+                          pos.x <= size.width + slopPx &&
+                          pos.y >= -slopPx &&
+                          pos.y <= size.height + slopPx
+                      if (!firedSchedule && insideBounds) {
+                        if (heldMs < 450L) {
+                          if (latestCanTapSend) {
+                            val textToSend = latestDraftText
+                            textFieldState.clearText()
+                            onSend(textToSend)
+                          }
+                        } else if (!isEditing) {
+                          haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                          onSetShowSendOptionsMenu(true)
+                        }
+                      }
+                      break
+                    }
+                  }
+                } finally {
+                  holdJob?.cancel()
+                  isSendPressed = false
+                  holdProgress = 0f
                 }
-                isSendPressed = false
               }
             }
             .testTag("chat_send_button"),

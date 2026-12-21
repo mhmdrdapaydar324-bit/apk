@@ -97,17 +97,26 @@ object CardinalNotificationHelper {
       if (chat != null) Formatters.chatDisplayTitle(chat)
       else message.sender?.fullName ?: "پیام جدید در کاردینال"
 
+    val formattedBody = message.body?.let { GlassButtonParser.formatPreview(it) }?.ifBlank { null }
     val rawPreview =
       when (message.messageType) {
         "image_link" ->
-          if (!message.body.isNullOrBlank()) "تصویر: ${message.body}" else "لینک تصویر جدید"
+          if (formattedBody != null) "تصویر: $formattedBody" else "لینک تصویر جدید"
         "video_link" ->
-          if (!message.body.isNullOrBlank()) "ویدیو: ${message.body}" else "لینک ویدیوی جدید"
+          if (formattedBody != null) "ویدیو: $formattedBody" else "لینک ویدیوی جدید"
+        "audio_link" ->
+          if (formattedBody != null) "🎵 پیام صوتی: $formattedBody" else "🎵 پیام صوتی"
         "file_link" ->
-          if (!message.body.isNullOrBlank()) "فایل: ${message.body}"
+          if (formattedBody != null) "فایل: $formattedBody"
           else "فایل: ${message.media?.filename ?: "پیوست"}"
-        "contact" -> "مخاطب: ${message.contact?.fullName ?: message.body ?: "کارت مخاطب"}"
-        else -> message.body?.ifBlank { null } ?: "پیام جدید"
+        "poll" -> {
+          val q = message.poll?.question?.trim().orEmpty()
+          if (q.isNotEmpty()) "📊 نظرسنجی: $q" else "📊 نظرسنجی"
+        }
+        "sticker" -> "استیکر"
+        "deleted" -> "پیام حذف شده"
+        "contact" -> "مخاطب: ${message.contact?.fullName ?: formattedBody ?: "کارت مخاطب"}"
+        else -> formattedBody ?: "پیام جدید"
       }
 
     val senderPrefix =
