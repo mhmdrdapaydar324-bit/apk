@@ -30,6 +30,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -59,6 +61,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.AbsoluteAlignment
@@ -85,6 +88,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -121,6 +125,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import com.example.CardinalApplication
+import com.example.data.media.GifItem
 import com.example.data.media.RecordedVoiceFile
 import com.example.data.media.VoiceRecorderManager
 import com.example.data.media.VoiceStopResult
@@ -390,6 +395,22 @@ fun ChatDetailScreen(
       selectedMessageIds = next
     }
   }
+
+  val localGifPicker =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      if (uri != null) {
+        viewModel.enqueueMediaUpload(
+          context = context,
+          uri = uri,
+          caption = null,
+          chatTitle = chat?.let { Formatters.chatDisplayTitle(it) },
+          sendAsFile = false,
+        )
+        if (state.searchResults == null) {
+          scope.launch { listState.animateScrollToItem(0) }
+        }
+      }
+    }
 
   BackHandler(enabled = isSelectionMode) { exitSelectionMode() }
 
@@ -1298,6 +1319,33 @@ fun ChatDetailScreen(
                             viewModel.toggleMute()
                           },
                         )
+                        if (canSendMessage && !isSupportBot) {
+                          DropdownMenuItem(
+                            text = {
+                              Text(
+                                if (state.isSilentSend) "خاموش کردن ارسال بی‌صدا"
+                                else "ارسال بی‌صدا 🔕"
+                              )
+                            },
+                            leadingIcon = {
+                              Icon(
+                                if (state.isSilentSend) Icons.Outlined.NotificationsActive
+                                else Icons.Outlined.NotificationsOff,
+                                contentDescription = null,
+                              )
+                            },
+                            onClick = {
+                              showTopMenu = false
+                              viewModel.toggleSilentSend()
+                              Toast.makeText(
+                                context,
+                                if (!state.isSilentSend) "حالت ارسال بی‌صدا فعال شد."
+                                else "حالت ارسال بی‌صدا خاموش شد.",
+                                Toast.LENGTH_SHORT,
+                              ).show()
+                            },
+                          )
+                        }
                         if (!isSupportBot) {
                           DropdownMenuItem(
                             text = { Text("پاک کردن تاریخچه") },
@@ -1725,6 +1773,13 @@ fun ChatDetailScreen(
                 scope.launch { listState.animateScrollToItem(0) }
               }
             },
+            onSendSilentOnce = { textToSend ->
+              val isEditing = state.editingMessage != null
+              viewModel.sendTextOrEdit(rawBodyOverride = textToSend, forceSilent = true)
+              if (!isEditing && state.searchResults == null) {
+                scope.launch { listState.animateScrollToItem(0) }
+              }
+            },
             onOpenSchedulePicker = {
               trayMode = InputTrayMode.NONE
               holdingHeightForImeOpen = false
@@ -1747,6 +1802,18 @@ fun ChatDetailScreen(
               holdingHeightForImeOpen = holdHeight
             },
             onRecordRecentEmoji = { emoji -> mainViewModel.recordRecentEmoji(emoji) },
+            onGifSelected = { gif ->
+              viewModel.sendGifMessage(context = context, gif = gif)
+              if (state.searchResults == null) {
+                scope.launch { listState.animateScrollToItem(0) }
+              }
+            },
+            onPickLocalGif = {
+              runCatching { localGifPicker.launch(arrayOf("image/gif")) }
+                .onFailure {
+                  Toast.makeText(context, "باز کردن انتخابگر گیف امکان‌پذیر نشد.", Toast.LENGTH_SHORT).show()
+                }
+            },
             onVoiceRecorded = { recordedVoice ->
               viewModel.enqueueVoiceUpload(
                 context = context,
@@ -2112,6 +2179,11 @@ fun ChatDetailScreen(
         val swipeMaxDragPx = remember(density) { with(density) { 82.dp.toPx() } }
         val canSwipeGlobally = canSendMessage && !isSupportBot && !isSelectionMode && !state.isPreview
         val latestBubbleActions by rememberUpdatedState(bubbleActions)
+        val latestIsSelectionMode by rememberUpdatedState(isSelectionMode)
+        val latestSelectedIds by rememberUpdatedState(selectedMessageIds)
+        var listViewportHeightPx by remember { mutableIntStateOf(0) }
+        val edgeScrollZonePx = remember(density) { with(density) { 64.dp.toPx() } }
+        val edgeScrollStepPx = remember(density) { with(density) { 10.dp.toPx() } }
 
         LazyColumn(
           state = listState,
@@ -2120,6 +2192,119 @@ fun ChatDetailScreen(
           verticalArrangement = Arrangement.spacedBy(0.dp),
           modifier =
             Modifier.fillMaxSize()
+              .onSizeChanged { listViewportHeightPx = it.height }
+              .pointerInput(effectiveChatId, isReversed, listState) {
+                fun findMessageIdAtY(y: Float): Long? {
+                  val layoutInfo = listState.layoutInfo
+                  val mainAxisPos =
+                    if (isReversed) {
+                      (listViewportHeightPx.toFloat() - y) + layoutInfo.viewportStartOffset
+                    } else {
+                      y + layoutInfo.viewportStartOffset
+                    }
+                  val visible = layoutInfo.visibleItemsInfo
+                  for (i in visible.indices) {
+                    val info = visible[i]
+                    if (mainAxisPos >= info.offset && mainAxisPos <= info.offset + info.size) {
+                      return (info.key as? Long)?.takeIf { it > 0L }
+                    }
+                  }
+                  return null
+                }
+
+                var dragAnchorIndex = -1
+                var dragBaseSelection: Set<Long> = emptySet()
+                var lastCrossedId: Long? = null
+                var dragFingerY = 0f
+                var autoScrollJob: kotlinx.coroutines.Job? = null
+
+                fun applyRangeAtY(y: Float) {
+                  val hitId = findMessageIdAtY(y) ?: return
+                  val msgs = latestDisplayedMessages
+                  val hitIdx = msgs.indexOfFirst { it.id == hitId }
+                  if (hitIdx < 0 || dragAnchorIndex < 0) return
+                  val lo = minOf(dragAnchorIndex, hitIdx)
+                  val hi = maxOf(dragAnchorIndex, hitIdx)
+                  val rangeIds =
+                    msgs.subList(lo, hi + 1)
+                      .filter { isSelectableMessage(it) }
+                      .map { it.id }
+                      .toSet()
+                  val next = dragBaseSelection + rangeIds
+                  if (next != latestSelectedIds) {
+                    selectedMessageIds = next
+                    if (hitId != lastCrossedId) {
+                      lastCrossedId = hitId
+                      haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                  }
+                }
+
+                detectDragGesturesAfterLongPress(
+                  onDragStart = { startOffset ->
+                    if (latestIsPreview) return@detectDragGesturesAfterLongPress
+                    val hitId = findMessageIdAtY(startOffset.y) ?: return@detectDragGesturesAfterLongPress
+                    val msgs = latestDisplayedMessages
+                    val hitIdx = msgs.indexOfFirst { it.id == hitId }
+                    val hitMsg = msgs.getOrNull(hitIdx) ?: return@detectDragGesturesAfterLongPress
+                    if (!isSelectableMessage(hitMsg)) return@detectDragGesturesAfterLongPress
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    dragAnchorIndex = hitIdx
+                    dragFingerY = startOffset.y
+                    lastCrossedId = hitId
+                    if (!latestIsSelectionMode) {
+                      isSelectionMode = true
+                      dragBaseSelection = setOf(hitId)
+                      selectedMessageIds = dragBaseSelection
+                    } else {
+                      dragBaseSelection =
+                        if (hitId in latestSelectedIds) latestSelectedIds
+                        else latestSelectedIds + hitId
+                      selectedMessageIds = dragBaseSelection
+                    }
+                    autoScrollJob?.cancel()
+                    autoScrollJob =
+                      scope.launch {
+                        while (true) {
+                          val h = listViewportHeightPx.toFloat()
+                          if (h > 0f) {
+                            val scrollDelta =
+                              when {
+                                dragFingerY < edgeScrollZonePx -> if (isReversed) edgeScrollStepPx else -edgeScrollStepPx
+                                dragFingerY > h - edgeScrollZonePx -> if (isReversed) -edgeScrollStepPx else edgeScrollStepPx
+                                else -> 0f
+                              }
+                            if (scrollDelta != 0f) {
+                              listState.scrollBy(scrollDelta)
+                              applyRangeAtY(dragFingerY)
+                            }
+                          }
+                          delay(16L)
+                        }
+                      }
+                  },
+                  onDrag = { change, _ ->
+                    if (dragAnchorIndex < 0) return@detectDragGesturesAfterLongPress
+                    change.consume()
+                    dragFingerY = change.position.y
+                    applyRangeAtY(dragFingerY)
+                  },
+                  onDragEnd = {
+                    autoScrollJob?.cancel()
+                    autoScrollJob = null
+                    dragAnchorIndex = -1
+                    lastCrossedId = null
+                  },
+                  onDragCancel = {
+                    autoScrollJob?.cancel()
+                    autoScrollJob = null
+                    dragAnchorIndex = -1
+                    lastCrossedId = null
+                  },
+                )
+              }
               .pointerInput(effectiveChatId, canSwipeGlobally, listState, swipeTriggerPx, swipeMaxDragPx) {
                 if (!canSwipeGlobally) return@pointerInput
                 val touchSlop = viewConfiguration.touchSlop
@@ -2584,6 +2769,7 @@ fun ChatDetailScreen(
     TelegramStyleAttachSheet(
       canCreatePoll = chat?.type == "group" || chat?.type == "channel",
       contacts = state.contacts,
+      initialSilent = state.isSilentSend,
       onDismiss = { showAttachSheet = false },
       onLoadContacts = { viewModel.loadContactsForShare() },
       onOpenCreatePoll = {
@@ -2601,12 +2787,14 @@ fun ChatDetailScreen(
           scope.launch { listState.animateScrollToItem(0) }
         }
       },
-      onEnqueueUploads = { uris, caption ->
+      onEnqueueUploads = { uris, caption, sendAsFile, isSilent ->
         viewModel.enqueueMultipleMediaUploads(
           context = context,
           uris = uris,
           caption = caption,
           chatTitle = chat?.let { Formatters.chatDisplayTitle(it) },
+          sendAsFile = sendAsFile,
+          forceSilent = isSilent,
         )
         if (state.searchResults == null) {
           scope.launch { listState.animateScrollToItem(0) }
@@ -2974,6 +3162,33 @@ fun ChatDetailScreen(
                   onClick = {
                     selectedMessageForMenu = null
                     enterSelectionMode(menuMsg)
+                  },
+                )
+              }
+              if (menuMsg.media?.isGifMedia == true) {
+                val gifMedia = menuMsg.media
+                val safeGifUrl = Formatters.resolveMediaUrl(gifMedia.url) ?: gifMedia.url
+                if (hasPrev) HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+                hasPrev = true
+                MessageMenuActionRow(
+                  icon = Icons.Rounded.Star,
+                  title = "ذخیره در گیف‌های من ⭐",
+                  tint = Color(0xFFF59E0B),
+                  onClick = {
+                    selectedMessageForMenu = null
+                    val app = context.applicationContext as CardinalApplication
+                    app.gifRepository.saveGif(
+                      GifItem(
+                        id = "saved_${safeGifUrl.hashCode()}",
+                        url = safeGifUrl,
+                        previewUrl = safeGifUrl,
+                        title = gifMedia.filename.orEmpty(),
+                        isVideo =
+                          gifMedia.type.equals("video", ignoreCase = true) ||
+                            gifMedia.mime?.lowercase()?.startsWith("video/") == true,
+                      )
+                    )
+                    Toast.makeText(context, "در گیف‌های من ذخیره شد ⭐", Toast.LENGTH_SHORT).show()
                   },
                 )
               }
@@ -3823,6 +4038,8 @@ private fun UnifiedInputTray(
   recentEmojis: List<String>,
   onEmojiSelected: (String) -> Unit,
   onBackspace: () -> Unit,
+  onGifSelected: (GifItem) -> Unit = {},
+  onPickLocalGif: () -> Unit = {},
 ) {
   val density = LocalDensity.current
   val defaultHeightPx = remember(density) { with(density) { 290.dp.roundToPx() } }
@@ -3855,6 +4072,8 @@ private fun UnifiedInputTray(
         height = fallbackHeightDp,
         onEmojiSelected = onEmojiSelected,
         onBackspace = onBackspace,
+        onGifSelected = onGifSelected,
+        onPickLocalGif = onPickLocalGif,
         modifier = Modifier.fillMaxSize(),
       )
     }
@@ -4052,8 +4271,12 @@ private fun MessageBubbleItem(
       Modifier.fillMaxWidth()
         .let { base -> if (rowHighlightBg != Color.Transparent) base.background(rowHighlightBg) else base }
         .let { base ->
-          if (isSelectionMode && isSelectable) {
-            base.clickable(onClick = onToggleSelect)
+          if (isSelectable) {
+            base.clickable(
+              interactionSource = remember { MutableInteractionSource() },
+              indication = null,
+              onClick = { if (isSelectionMode) onToggleSelect() else onMenuClick() },
+            )
           } else {
             base
           }
@@ -4229,7 +4452,7 @@ private fun MessageBubbleItem(
                 }
                 .combinedClickable(
                   onClick = { if (isSelectionMode) onToggleSelect() else onMenuClick() },
-                  onLongClick = { if (isSelectionMode) onToggleSelect() else onEnterSelection() },
+                  onLongClick = null,
                   onDoubleClick = {
                     if (!isSelectionMode && !message.isDeleted && message.id > 0L && onQuickReact != null) {
                       bubbleHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -4243,7 +4466,19 @@ private fun MessageBubbleItem(
                   vertical = if (isJumboEmoji) 2.dp else 7.dp,
                 )
           ) {
-            Column(modifier = Modifier.widthIn(min = 48.dp, max = effectiveMaxWidth)) {
+            val hasFullWidthChild =
+              pendingUpload != null ||
+                message.media != null ||
+                message.poll != null ||
+                (message.messageType == "contact" && message.contact != null) ||
+                (allowGlassMessages && GlassButtonParser.parse(message.body.orEmpty()).buttons.isNotEmpty()) ||
+                extractInviteCodesFromBody(message.body.orEmpty()).isNotEmpty()
+            val useIntrinsicReplyWidth = message.replyTo != null && !hasFullWidthChild
+            Column(
+              modifier =
+                Modifier.widthIn(min = 48.dp, max = effectiveMaxWidth)
+                  .then(if (useIntrinsicReplyWidth) Modifier.width(IntrinsicSize.Max) else Modifier)
+            ) {
             if (showGroupAvatarSlot && isFirstInGroup && message.sender != null && !isJumboEmoji) {
               val senderColor =
                 remember(message.sender.id, extColors.isDark) {
@@ -4315,6 +4550,7 @@ private fun MessageBubbleItem(
             Row(
               modifier =
                 Modifier.fillMaxWidth()
+                  .widthIn(min = 96.dp, max = (effectiveMaxWidth - 20.dp).coerceAtLeast(110.dp))
                   .padding(bottom = 4.dp)
                   .clip(ReplyQuoteShape)
                   .background(if (isMine) extColors.outgoingReplyBg else extColors.incomingReplyBg)
@@ -4332,7 +4568,10 @@ private fun MessageBubbleItem(
                       )
                 )
                 Spacer(modifier = Modifier.width(7.dp))
-                Column {
+                Column(
+                  modifier =
+                    Modifier.widthIn(max = (effectiveMaxWidth - 48.dp).coerceAtLeast(80.dp))
+                ) {
                   Text(
                     text = message.replyTo.senderName ?: "پیام",
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
@@ -4515,7 +4754,7 @@ private fun MessageBubbleItem(
                   onInviteCodeClick = onInviteCodeClickRef,
                   onUrlClick = onUrlClickRef,
                   onPlainTextClick = onPlainTextClickRef,
-                  onLongPress = onLongPressRef,
+                  onLongPress = null,
                   onDoubleTap = onDoubleTapRef,
                 )
               }
@@ -5044,6 +5283,7 @@ private fun ChatComposerBar(
   sendFabColor: Color,
   onDraftSnapshot: (String) -> Unit,
   onSend: (String) -> Unit,
+  onSendSilentOnce: (String) -> Unit = {},
   onOpenSchedulePicker: () -> Unit,
   onSetShowSendOptionsMenu: (Boolean) -> Unit,
   onToggleSilentSend: () -> Unit,
@@ -5051,6 +5291,8 @@ private fun ChatComposerBar(
   onOpenSpoilerDialog: () -> Unit = {},
   onTrayModeChange: (InputTrayMode, Boolean) -> Unit,
   onRecordRecentEmoji: (String) -> Unit,
+  onGifSelected: (GifItem) -> Unit = {},
+  onPickLocalGif: () -> Unit = {},
   onVoiceRecorded: (RecordedVoiceFile) -> Unit = {},
 ) {
   val extColors = LocalCardinalColors.current
@@ -5173,33 +5415,39 @@ private fun ChatComposerBar(
   }
 
   if (isSilentSend && !isEditing) {
-    Row(
-      modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-      verticalAlignment = Alignment.CenterVertically,
+    Surface(
+      color = extColors.accentSoft,
+      modifier = Modifier.fillMaxWidth().testTag("silent_send_active_pill"),
     ) {
-      Surface(
-        color = extColors.accentSoft,
-        shape = RoundedCornerShape(999.dp),
-        onClick = onToggleSilentSend,
-        modifier = Modifier.testTag("silent_send_active_pill"),
+      Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
       ) {
-        Row(
-          modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(4.dp),
+        Icon(
+          imageVector = Icons.Outlined.NotificationsOff,
+          contentDescription = null,
+          tint = extColors.accentText,
+          modifier = Modifier.size(15.dp),
+        )
+        Text(
+          text = "ارسال بی‌صدا فعال است — پیام‌ها بدون اعلان ارسال می‌شوند",
+          style = MaterialTheme.typography.labelSmall,
+          color = extColors.accentText,
+          fontWeight = FontWeight.Medium,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f),
+        )
+        IconButton(
+          onClick = onToggleSilentSend,
+          modifier = Modifier.minimumInteractiveComponentSize().size(32.dp),
         ) {
-          Text(text = "🔕", fontSize = 11.sp)
-          Text(
-            text = "ارسال بی‌صدا فعال",
-            style = MaterialTheme.typography.labelSmall,
-            color = extColors.accentText,
-            fontWeight = FontWeight.Medium,
-          )
           Icon(
             Icons.Default.Close,
             contentDescription = "لغو ارسال بی‌صدا",
             tint = extColors.accentText,
-            modifier = Modifier.size(13.dp),
+            modifier = Modifier.size(16.dp),
           )
         }
       }
@@ -5295,8 +5543,8 @@ private fun ChatComposerBar(
                   if (!isEditing && !latestIsVoiceMode) {
                     holdJob =
                       scope.launch {
-                        delay(250L)
-                        val remaining = 1750L
+                        delay(180L)
+                        val remaining = 270L
                         val startRing = System.currentTimeMillis()
                         while (true) {
                           val elapsed = System.currentTimeMillis() - startRing
@@ -5306,11 +5554,7 @@ private fun ChatComposerBar(
                             firedSchedule = true
                             holdProgress = 0f
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            if (latestDraftText.isNotBlank()) {
-                              onOpenSchedulePicker()
-                            } else {
-                              onSetShowSendOptionsMenu(true)
-                            }
+                            onSetShowSendOptionsMenu(true)
                             break
                           }
                           delay(16L)
@@ -5446,9 +5690,35 @@ private fun ChatComposerBar(
         expanded = showSendOptionsMenu,
         onDismissRequest = { onSetShowSendOptionsMenu(false) },
       ) {
+        if (draftTextSnapshot.isNotBlank() && waitSec == 0) {
+          DropdownMenuItem(
+            text = { Text("ارسال بدون صدا 🔕") },
+            leadingIcon = { Icon(Icons.Outlined.NotificationsOff, contentDescription = null) },
+            onClick = {
+              onSetShowSendOptionsMenu(false)
+              val textToSend = draftTextSnapshot
+              textFieldState.clearText()
+              onSendSilentOnce(textToSend)
+            },
+            modifier = Modifier.testTag("send_options_silent_once"),
+          )
+        }
+        if (draftTextSnapshot.isNotBlank()) {
+          DropdownMenuItem(
+            text = { Text("ارسال زمان‌بندی‌شده ⏰") },
+            leadingIcon = { Icon(Icons.Outlined.Schedule, contentDescription = null) },
+            onClick = {
+              onSetShowSendOptionsMenu(false)
+              onOpenSchedulePicker()
+            },
+          )
+        }
         DropdownMenuItem(
           text = {
-            Text(if (isSilentSend) "خاموش کردن ارسال بی‌صدا" else "ارسال بی‌صدا 🔕")
+            Text(
+              if (isSilentSend) "حالت ارسال بی‌صدا (روشن)"
+              else "حالت ارسال بی‌صدا (مداوم)"
+            )
           },
           leadingIcon = {
             Icon(
@@ -5462,16 +5732,6 @@ private fun ChatComposerBar(
             onToggleSilentSend()
           },
         )
-        if (draftTextSnapshot.isNotBlank()) {
-          DropdownMenuItem(
-            text = { Text("ارسال زمان‌بندی‌شده ⏰") },
-            leadingIcon = { Icon(Icons.Outlined.Schedule, contentDescription = null) },
-            onClick = {
-              onSetShowSendOptionsMenu(false)
-              onOpenSchedulePicker()
-            },
-          )
-        }
         DropdownMenuItem(
           text = { Text("ارسال پیام اسپویلر (متن مخفی)") },
           leadingIcon = { Icon(Icons.Default.VisibilityOff, contentDescription = null) },
@@ -5513,6 +5773,28 @@ private fun ChatComposerBar(
               tint = extColors.textSecondary,
               modifier = Modifier.size(22.dp),
             )
+          }
+          if (chat?.type == "channel") {
+            IconButton(
+              onClick = {
+                onToggleSilentSend()
+                Toast.makeText(
+                  context,
+                  if (!isSilentSend) "ارسال بی‌صدا فعال شد." else "ارسال بی‌صدا خاموش شد.",
+                  Toast.LENGTH_SHORT,
+                ).show()
+              },
+              modifier = Modifier.size(44.dp).minimumInteractiveComponentSize().testTag("channel_silent_bell_button"),
+            ) {
+              Icon(
+                imageVector =
+                  if (isSilentSend) Icons.Outlined.NotificationsOff
+                  else Icons.Outlined.Notifications,
+                contentDescription = if (isSilentSend) "خاموش کردن ارسال بی‌صدا" else "ارسال بی‌صدا در کانال",
+                tint = if (isSilentSend) extColors.accentText else extColors.textSecondary,
+                modifier = Modifier.size(20.dp),
+              )
+            }
           }
         }
         Box(
@@ -5616,6 +5898,8 @@ private fun ChatComposerBar(
       val updated = deleteGraphemeFromState(textFieldState)
       onDraftSnapshot(updated)
     },
+    onGifSelected = onGifSelected,
+    onPickLocalGif = onPickLocalGif,
   )
 }
 

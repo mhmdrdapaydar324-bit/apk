@@ -12,11 +12,15 @@ import coil.Coil
 import coil.EventListener
 import coil.ImageLoader
 import coil.ImageLoaderFactory
+import coil.decode.GifDecoder
+import coil.decode.ImageDecoderDecoder
+import coil.decode.VideoFrameDecoder
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.request.ErrorResult
 import coil.request.ImageRequest
 import com.example.data.media.CardinalDownloadManager
+import com.example.data.media.CardinalGifRepository
 import com.example.data.media.PomfUploadService
 import com.example.data.media.VoicePlayerManager
 import com.example.data.repository.CardinalRepository
@@ -51,6 +55,9 @@ class CardinalApplication : Application(), ImageLoaderFactory {
   lateinit var voicePlayerManager: VoicePlayerManager
     private set
 
+  lateinit var gifRepository: CardinalGifRepository
+    private set
+
   private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
   @Volatile private var isLowRamProfile: Boolean = false
@@ -68,6 +75,7 @@ class CardinalApplication : Application(), ImageLoaderFactory {
     pomfUploadService = PomfUploadService()
     downloadManager = CardinalDownloadManager(this)
     voicePlayerManager = VoicePlayerManager(this, downloadManager)
+    gifRepository = CardinalGifRepository(this)
     registerNetworkCallbackSafely()
     appScope.launch {
       runCatching {
@@ -157,6 +165,14 @@ class CardinalApplication : Application(), ImageLoaderFactory {
 
     return ImageLoader.Builder(this)
       .okHttpClient(okHttpClient)
+      .components {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+          add(ImageDecoderDecoder.Factory())
+        } else {
+          add(GifDecoder.Factory())
+        }
+        add(VideoFrameDecoder.Factory())
+      }
       .allowHardware(Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
       .allowRgb565(true)
       .memoryCache {

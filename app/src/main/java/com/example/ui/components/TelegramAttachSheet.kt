@@ -82,12 +82,13 @@ private const val MAX_MULTI_GALLERY_SELECT = 5
 fun TelegramStyleAttachSheet(
   canCreatePoll: Boolean,
   contacts: List<UserDto>,
+  initialSilent: Boolean = false,
   onDismiss: () -> Unit,
   onLoadContacts: () -> Unit,
   onOpenCreatePoll: () -> Unit,
   onSendContact: (Long) -> Unit,
   onSendLink: (url: String, type: String, caption: String) -> Unit,
-  onEnqueueUploads: (uris: List<Uri>, caption: String) -> Unit,
+  onEnqueueUploads: (uris: List<Uri>, caption: String, sendAsFile: Boolean, isSilent: Boolean) -> Unit,
 ) {
   val context = LocalContext.current
   val app = remember(context) { context.applicationContext as CardinalApplication }
@@ -96,6 +97,8 @@ fun TelegramStyleAttachSheet(
   val extColors = LocalCardinalColors.current
 
   var activeTab by remember { mutableStateOf(AttachTab.GALLERY) }
+  var isSilent by remember(initialSilent) { mutableStateOf(initialSilent) }
+  var sendGalleryAsFile by remember { mutableStateOf(false) }
 
   // Visual gallery state
   var hasVisualPerm by remember { mutableStateOf(DeviceMediaLoader.hasVisualMediaPermission(context)) }
@@ -158,7 +161,7 @@ fun TelegramStyleAttachSheet(
       pendingCameraUri = null
       if (saved && captured != null) {
         onDismiss()
-        onEnqueueUploads(listOf(captured), "")
+        onEnqueueUploads(listOf(captured), "", false, isSilent)
       }
     }
 
@@ -526,12 +529,15 @@ fun TelegramStyleAttachSheet(
                 InstantSelectedFileCard(
                   info = fInfo,
                   caption = fileCaption,
+                  isSilent = isSilent,
+                  onToggleSilent = { isSilent = !isSilent },
                   onCaptionChange = { if (it.length <= 1024) fileCaption = it },
                   onClear = { selectedFileInfo = null },
                   onSendClick = {
                     val cap = fileCaption
+                    val silentNow = isSilent
                     onDismiss()
-                    onEnqueueUploads(listOf(fInfo.uri), cap)
+                    onEnqueueUploads(listOf(fInfo.uri), cap, true, silentNow)
                   },
                 )
               } else if (recentDownloaded.isNotEmpty()) {
@@ -640,12 +646,15 @@ fun TelegramStyleAttachSheet(
                 InstantSelectedFileCard(
                   info = aInfo,
                   caption = audioCaption,
+                  isSilent = isSilent,
+                  onToggleSilent = { isSilent = !isSilent },
                   onCaptionChange = { if (it.length <= 1024) audioCaption = it },
                   onClear = { selectedAudioInfo = null },
                   onSendClick = {
                     val cap = audioCaption
+                    val silentNow = isSilent
                     onDismiss()
-                    onEnqueueUploads(listOf(aInfo.uri), cap)
+                    onEnqueueUploads(listOf(aInfo.uri), cap, true, silentNow)
                   },
                 )
               } else if (!hasAudioPerm) {
@@ -922,13 +931,22 @@ fun TelegramStyleAttachSheet(
         GallerySendSelectionBar(
           selectedCount = selectedGalleryUris.size,
           caption = galleryCaption,
+          isSilent = isSilent,
+          sendAsFile = sendGalleryAsFile,
+          onToggleSilent = { isSilent = !isSilent },
+          onToggleSendAsFile = { sendGalleryAsFile = !sendGalleryAsFile },
           onCaptionChange = { if (it.length <= 1024) galleryCaption = it },
-          onClearSelection = { selectedGalleryUris = emptyList() },
+          onClearSelection = {
+            selectedGalleryUris = emptyList()
+            sendGalleryAsFile = false
+          },
           onSendClick = {
             val queue = selectedGalleryUris.toList()
             val cap = galleryCaption
+            val asFile = sendGalleryAsFile
+            val silentNow = isSilent
             onDismiss()
-            onEnqueueUploads(queue, cap)
+            onEnqueueUploads(queue, cap, asFile, silentNow)
           },
           backgroundColor = bottomBarBg,
         )
@@ -954,18 +972,58 @@ fun TelegramStyleAttachSheet(
 private fun GallerySendSelectionBar(
   selectedCount: Int,
   caption: String,
+  isSilent: Boolean,
+  sendAsFile: Boolean,
+  onToggleSilent: () -> Unit,
+  onToggleSendAsFile: () -> Unit,
   onCaptionChange: (String) -> Unit,
   onClearSelection: () -> Unit,
   onSendClick: () -> Unit,
   backgroundColor: Color,
 ) {
   val extColors = LocalCardinalColors.current
+  Column(modifier = Modifier.fillMaxWidth().background(backgroundColor)) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      FilterChip(
+        selected = sendAsFile,
+        onClick = onToggleSendAsFile,
+        label = {
+          Text(
+            text = if (sendAsFile) "ارسال به‌صورت فایل" else "ارسال با پیش‌نمایش",
+            fontSize = 11.sp,
+          )
+        },
+        leadingIcon = {
+          Icon(
+            imageVector = if (sendAsFile) Icons.Rounded.InsertDriveFile else Icons.Rounded.Image,
+            contentDescription = null,
+            modifier = Modifier.size(15.dp),
+          )
+        },
+      )
+      Spacer(Modifier.weight(1f))
+      FilterChip(
+        selected = isSilent,
+        onClick = onToggleSilent,
+        label = { Text(if (isSilent) "بی‌صدا 🔕" else "با صدا", fontSize = 11.sp) },
+        leadingIcon = {
+          Icon(
+            imageVector = if (isSilent) Icons.Rounded.NotificationsOff else Icons.Rounded.Notifications,
+            contentDescription = null,
+            modifier = Modifier.size(15.dp),
+          )
+        },
+      )
+    }
   Row(
     modifier =
       Modifier.fillMaxWidth()
-        .heightIn(min = 72.dp)
-        .background(backgroundColor)
-        .padding(horizontal = 10.dp, vertical = 10.dp),
+        .heightIn(min = 64.dp)
+        .padding(start = 10.dp, end = 10.dp, bottom = 10.dp, top = 2.dp),
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.spacedBy(8.dp),
   ) {
@@ -1054,6 +1112,7 @@ private fun GallerySendSelectionBar(
         modifier = Modifier.size(20.dp),
       )
     }
+  }
   }
 }
 
@@ -1198,6 +1257,8 @@ private fun GalleryPermissionPrompt(
 private fun InstantSelectedFileCard(
   info: SelectedLocalFileInfo,
   caption: String,
+  isSilent: Boolean,
+  onToggleSilent: () -> Unit,
   onCaptionChange: (String) -> Unit,
   onClear: () -> Unit,
   onSendClick: () -> Unit,
@@ -1290,20 +1351,36 @@ private fun InstantSelectedFileCard(
       modifier = Modifier.fillMaxWidth(),
     )
 
-    Button(
-      onClick = onSendClick,
-      enabled = info.validation !is PomfValidationResult.Rejected,
-      modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("attach_instant_send_button"),
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+      IconButton(
+        onClick = onToggleSilent,
+        modifier = Modifier.size(48.dp),
+      ) {
         Icon(
-          Icons.AutoMirrored.Rounded.Send,
-          contentDescription = null,
-          modifier = Modifier.size(18.dp),
+          imageVector = if (isSilent) Icons.Rounded.NotificationsOff else Icons.Rounded.Notifications,
+          contentDescription = if (isSilent) "خاموش کردن ارسال بی‌صدا" else "ارسال بی‌صدا",
+          tint = if (isSilent) extColors.accentText else extColors.textSecondary,
         )
       }
-      Spacer(modifier = Modifier.width(6.dp))
-      Text("ارسال", fontWeight = FontWeight.Bold)
+      Button(
+        onClick = onSendClick,
+        enabled = info.validation !is PomfValidationResult.Rejected,
+        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("attach_instant_send_button"),
+      ) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+          Icon(
+            Icons.AutoMirrored.Rounded.Send,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+        }
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(if (isSilent) "ارسال بی‌صدا 🔕" else "ارسال", fontWeight = FontWeight.Bold)
+      }
     }
   }
 }

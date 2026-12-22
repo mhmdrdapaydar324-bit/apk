@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.CardinalApplication
 import com.example.data.media.CardinalDownloadManager
 import com.example.data.media.DownloadCategory
+import com.example.data.media.GifItem
 import com.example.data.media.PomfUploadResult
 import com.example.data.media.PomfValidationResult
 import com.example.data.media.RecordedVoiceFile
@@ -58,6 +59,8 @@ data class PendingMediaUploadState(
   val replyToId: Long? = null,
   val isSilent: Boolean = false,
   val isVoice: Boolean = false,
+  val sendAsFile: Boolean = false,
+  val isGif: Boolean = false,
   val durationSec: Int? = null,
   val waveform: List<Int>? = null,
 )
@@ -976,7 +979,11 @@ class ChatViewModel(
     }
   }
 
-  fun sendTextOrEdit(rawBodyOverride: String? = null, scheduledAtIso: String? = null) {
+  fun sendTextOrEdit(
+    rawBodyOverride: String? = null,
+    scheduledAtIso: String? = null,
+    forceSilent: Boolean? = null,
+  ) {
     val state = _uiState.value
     val rawBody = (rawBodyOverride ?: state.draftText).trim()
     if (rawBody.isEmpty()) return
@@ -1026,7 +1033,8 @@ class ChatViewModel(
 
     val replyTarget = state.replyTo?.takeIf { it.id > 0L }
     val previousDraft = rawBodyOverride ?: state.draftText
-    val isSilent = state.isSilentSend
+    val isSilent = forceSilent ?: state.isSilentSend
+    val shouldClearSilent = forceSilent == null
     draftSaveJob?.cancel()
 
     if (!scheduledAtIso.isNullOrBlank()) {
@@ -1034,7 +1042,7 @@ class ChatViewModel(
         it.copy(
           draftText = "",
           replyTo = null,
-          isSilentSend = false,
+          isSilentSend = if (shouldClearSilent) false else it.isSilentSend,
           composerSyncNonce = it.composerSyncNonce + 1L,
         )
       }
@@ -1106,7 +1114,7 @@ class ChatViewModel(
       it.copy(
         draftText = "",
         replyTo = null,
-        isSilentSend = false,
+        isSilentSend = if (shouldClearSilent) false else it.isSilentSend,
         composerSyncNonce = it.composerSyncNonce + 1L,
       )
     }
@@ -1287,8 +1295,15 @@ class ChatViewModel(
       .apply { timeZone = TimeZone.getTimeZone("UTC") }
       .format(Date())
 
-  fun sendMediaLink(mediaUrl: String, messageType: String, caption: String?) {
+  fun sendMediaLink(
+    mediaUrl: String,
+    messageType: String,
+    caption: String?,
+    forceSilent: Boolean? = null,
+  ) {
     if (mediaUrl.isBlank()) return
+    val isSilent = forceSilent ?: _uiState.value.isSilentSend
+    val shouldClearSilent = forceSilent == null
     viewModelScope.launch {
       val targetId = ensureRealChatCreated() ?: return@launch
       val req =
@@ -1297,11 +1312,60 @@ class ChatViewModel(
           mediaUrl = mediaUrl.trim(),
           body = caption?.trim()?.ifBlank { null },
           replyToId = _uiState.value.replyTo?.id,
+          isSilent = isSilent,
           clientMsgId = nextClientMsgId(),
         )
       when (val res = repo.sendMessage(targetId, req)) {
         is ApiResult.Success -> {
-          _uiState.update { it.copy(replyTo = null) }
+          _uiState.update {
+            it.copy(
+              replyTo = null,
+              isSilentSend = if (shouldClearSilent) false else it.isSilentSend,
+            )
+          }
+          if (_uiState.value.isDetachedWindow) snapBackToLatest()
+        }
+        is ApiResult.Error -> {
+          if (res.errorCode == "SLOW_MODE_ACTIVE" && res.waitSeconds != null) {
+            startSlowModeCountdown(res.waitSeconds)
+          }
+          _uiState.update { it.copy(errorMessage = res.message) }
+        }
+      }
+    }
+  }
+
+  fun sendGifMessage(
+    context: Context,
+    gif: GifItem,
+    forceSilent: Boolean? = null,
+  ) {
+    val cleanUrl = gif.url.trim()
+    if (cleanUrl.isBlank()) return
+    val app = context.applicationContext as CardinalApplication
+    val isSilent = forceSilent ?: _uiState.value.isSilentSend
+    val shouldClearSilent = forceSilent == null
+    app.gifRepository.saveGif(gif)
+    viewModelScope.launch {
+      val targetId = ensureRealChatCreated() ?: return@launch
+      val req =
+        SendMessageRequest(
+          messageType = "gif_link",
+          mediaUrl = cleanUrl,
+          mediaFilename = gif.title.ifBlank { "animation.gif" },
+          isGif = true,
+          replyToId = _uiState.value.replyTo?.id,
+          isSilent = isSilent,
+          clientMsgId = nextClientMsgId(),
+        )
+      when (val res = repo.sendMessage(targetId, req)) {
+        is ApiResult.Success -> {
+          _uiState.update {
+            it.copy(
+              replyTo = null,
+              isSilentSend = if (shouldClearSilent) false else it.isSilentSend,
+            )
+          }
           if (_uiState.value.isDetachedWindow) snapBackToLatest()
         }
         is ApiResult.Error -> {
@@ -1320,8 +1384,11 @@ class ChatViewModel(
     filename: String,
     sizeBytes: Long,
     caption: String?,
+    forceSilent: Boolean? = null,
   ) {
     if (mediaUrl.isBlank()) return
+    val isSilent = forceSilent ?: _uiState.value.isSilentSend
+    val shouldClearSilent = forceSilent == null
     viewModelScope.launch {
       val targetId = ensureRealChatCreated() ?: return@launch
       val req =
@@ -1332,12 +1399,17 @@ class ChatViewModel(
           mediaSizeBytes = sizeBytes.takeIf { it > 0L },
           body = caption?.trim()?.ifBlank { null },
           replyToId = _uiState.value.replyTo?.id,
-          isSilent = _uiState.value.isSilentSend,
+          isSilent = isSilent,
           clientMsgId = nextClientMsgId(),
         )
       when (val res = repo.sendMessage(targetId, req)) {
         is ApiResult.Success -> {
-          _uiState.update { it.copy(replyTo = null, isSilentSend = false) }
+          _uiState.update {
+            it.copy(
+              replyTo = null,
+              isSilentSend = if (shouldClearSilent) false else it.isSilentSend,
+            )
+          }
           if (_uiState.value.isDetachedWindow) snapBackToLatest()
         }
         is ApiResult.Error -> {
@@ -1359,8 +1431,11 @@ class ChatViewModel(
     localTempFile: File? = null,
     downloadManager: CardinalDownloadManager? = null,
     chatTitle: String? = null,
+    forceSilent: Boolean? = null,
   ) {
     if (mediaUrl.isBlank()) return
+    val isSilent = forceSilent ?: _uiState.value.isSilentSend
+    val shouldClearSilent = forceSilent == null
     viewModelScope.launch {
       val targetId = ensureRealChatCreated() ?: return@launch
       val req =
@@ -1373,7 +1448,7 @@ class ChatViewModel(
           durationSec = durationSec.coerceAtLeast(1),
           waveform = waveform,
           replyToId = _uiState.value.replyTo?.id,
-          isSilent = _uiState.value.isSilentSend,
+          isSilent = isSilent,
           clientMsgId = nextClientMsgId(),
         )
       when (val res = repo.sendMessage(targetId, req)) {
@@ -1393,7 +1468,12 @@ class ChatViewModel(
               runCatching { localTempFile.delete() }
             }
           }
-          _uiState.update { it.copy(replyTo = null, isSilentSend = false) }
+          _uiState.update {
+            it.copy(
+              replyTo = null,
+              isSilentSend = if (shouldClearSilent) false else it.isSilentSend,
+            )
+          }
           if (_uiState.value.isDetachedWindow) snapBackToLatest()
         }
         is ApiResult.Error -> {
@@ -1409,6 +1489,7 @@ class ChatViewModel(
   private fun mediaKindFromMessageType(messageType: String): String =
     when (messageType) {
       "image_link" -> "image"
+      "gif_link" -> "gif"
       "video_link" -> "video"
       "voice_link" -> "voice"
       else -> "file"
@@ -1416,7 +1497,7 @@ class ChatViewModel(
 
   private fun downloadCategoryFromMessageType(messageType: String): DownloadCategory =
     when (messageType) {
-      "image_link" -> DownloadCategory.IMAGE
+      "image_link", "gif_link" -> DownloadCategory.IMAGE
       "video_link" -> DownloadCategory.VIDEO
       "voice_link" -> DownloadCategory.VOICE
       else -> DownloadCategory.FILE
@@ -1426,7 +1507,8 @@ class ChatViewModel(
     if (isVoice) return "voice_link"
     val ext = extRaw.lowercase(Locale.US).trim().removePrefix(".")
     return when (ext) {
-      "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "avif", "heic" -> "image_link"
+      "gif" -> "gif_link"
+      "png", "jpg", "jpeg", "webp", "bmp", "ico", "tif", "tiff", "avif", "heic" -> "image_link"
       "mp4", "webm", "mov", "mkv", "avi", "m4v", "3gp", "wmv", "mpg", "mpeg", "flv" -> "video_link"
       else -> "file_link"
     }
@@ -1487,8 +1569,17 @@ class ChatViewModel(
     uri: Uri,
     caption: String?,
     chatTitle: String? = null,
+    sendAsFile: Boolean = false,
+    forceSilent: Boolean? = null,
   ) {
-    enqueueMultipleMediaUploads(context, listOf(uri), caption, chatTitle)
+    enqueueMultipleMediaUploads(
+      context = context,
+      uris = listOf(uri),
+      caption = caption,
+      chatTitle = chatTitle,
+      sendAsFile = sendAsFile,
+      forceSilent = forceSilent,
+    )
   }
 
   fun enqueueMultipleMediaUploads(
@@ -1496,16 +1587,24 @@ class ChatViewModel(
     uris: List<Uri>,
     caption: String?,
     chatTitle: String? = null,
+    sendAsFile: Boolean = false,
+    forceSilent: Boolean? = null,
   ) {
     if (uris.isEmpty()) return
     val app = context.applicationContext as CardinalApplication
     val state = _uiState.value
     val replyTarget = state.replyTo?.takeIf { it.id > 0L }
-    val isSilent = state.isSilentSend
+    val isSilent = forceSilent ?: state.isSilentSend
+    val shouldClearSilent = forceSilent == null
     val cleanCaption = caption?.trim()?.ifBlank { null }
 
     // Clear reply/silent once immediately for smooth instant UX.
-    _uiState.update { it.copy(replyTo = null, isSilentSend = false) }
+    _uiState.update {
+      it.copy(
+        replyTo = null,
+        isSilentSend = if (shouldClearSilent) false else it.isSilentSend,
+      )
+    }
 
     uris.forEachIndexed { index, uri ->
       val info = app.pomfUploadService.inspectUri(context.applicationContext, uri)
@@ -1514,7 +1613,16 @@ class ChatViewModel(
         return@forEachIndexed
       }
       val capForItem = if (index == 0) cleanCaption else null
-      val msgType = resolveMessageTypeFromExtension(info.extension, isVoice = false)
+      val isGifFile =
+        !sendAsFile &&
+          (info.extension.equals("gif", ignoreCase = true) ||
+            info.mimeType?.equals("image/gif", ignoreCase = true) == true)
+      val msgType =
+        when {
+          sendAsFile -> "file_link"
+          isGifFile -> "gif_link"
+          else -> resolveMessageTypeFromExtension(info.extension, isVoice = false)
+        }
       val tempId = pendingIdCounter.getAndDecrement()
       val uploadState =
         PendingMediaUploadState(
@@ -1531,6 +1639,8 @@ class ChatViewModel(
           replyToId = if (index == 0) replyTarget?.id else null,
           isSilent = isSilent,
           isVoice = false,
+          sendAsFile = sendAsFile,
+          isGif = isGifFile,
         )
       val pendingMsg =
         MessageDto(
@@ -1554,12 +1664,13 @@ class ChatViewModel(
           media =
             MediaDto(
               url = uri.toString(),
-              type = mediaKindFromMessageType(msgType),
+              type = if (sendAsFile) "file" else mediaKindFromMessageType(msgType),
               format = info.extension.ifBlank { null },
               mime = info.mimeType,
               sizeBytes = info.sizeBytes.takeIf { it > 0L },
               filename = info.displayName,
               blurByDefault = false,
+              isGif = isGifFile,
             ),
           isMine = true,
           isSilent = isSilent,
@@ -1579,10 +1690,12 @@ class ChatViewModel(
     context: Context,
     recordedVoice: RecordedVoiceFile,
     chatTitle: String? = null,
+    forceSilent: Boolean? = null,
   ) {
     val state = _uiState.value
     val replyTarget = state.replyTo?.takeIf { it.id > 0L }
-    val isSilent = state.isSilentSend
+    val isSilent = forceSilent ?: state.isSilentSend
+    val shouldClearSilent = forceSilent == null
     val tempId = pendingIdCounter.getAndDecrement()
     val sizeBytes = recordedVoice.file.length()
     val uploadState =
@@ -1637,7 +1750,12 @@ class ChatViewModel(
         deliveryStatus = "sending",
         createdAt = nowUtcIso(),
       )
-    _uiState.update { it.copy(replyTo = null, isSilentSend = false) }
+    _uiState.update {
+      it.copy(
+        replyTo = null,
+        isSilentSend = if (shouldClearSilent) false else it.isSilentSend,
+      )
+    }
     _pendingMediaUploadsFlow.update { it + (tempId to uploadState) }
     pendingMessagesFlow.update { listOf(pendingMsg) + it }
     if (!cacheObserverStarted) {
@@ -1688,9 +1806,15 @@ class ChatViewModel(
                   markUploadFailed(tempId, "خطا در برقراری ارتباط با گفت‌وگو.")
                   return@withPermit
                 }
+                val finalMessageType =
+                  when {
+                    uploadState.sendAsFile -> "file_link"
+                    uploadState.isGif -> "gif_link"
+                    else -> uploadResult.messageType
+                  }
                 val req =
                   SendMessageRequest(
-                    messageType = uploadResult.messageType,
+                    messageType = finalMessageType,
                     mediaUrl = uploadResult.url,
                     mediaFilename = uploadResult.filename.ifBlank { uploadState.filename },
                     mediaSizeBytes = uploadResult.sizeBytes.takeIf { it > 0L },
@@ -1698,12 +1822,23 @@ class ChatViewModel(
                     replyToId = uploadState.replyToId,
                     isSilent = uploadState.isSilent,
                     isVoice = uploadState.isVoice,
+                    isGif = uploadState.isGif,
                     durationSec = uploadState.durationSec,
                     waveform = uploadState.waveform,
                     clientMsgId = nextClientMsgId(),
                   )
                 when (val sendRes = repo.sendMessage(targetId, req)) {
                   is ApiResult.Success -> {
+                    if (uploadState.isGif) {
+                      app.gifRepository.saveGif(
+                        GifItem(
+                          id = "sent_${uploadResult.url.hashCode()}",
+                          url = uploadResult.url,
+                          previewUrl = uploadResult.url,
+                          title = uploadResult.filename.ifBlank { uploadState.filename },
+                        )
+                      )
+                    }
                     // Cache uploaded file locally so sender doesn't need to re-download it.
                     runCatching {
                       if (uploadState.isVoice && uploadState.localFile != null && uploadState.localFile.exists()) {
@@ -1731,7 +1866,7 @@ class ChatViewModel(
                             url = uploadResult.url,
                             sourceFile = tmpCopy,
                             fileName = uploadResult.filename.ifBlank { uploadState.filename },
-                            category = downloadCategoryFromMessageType(uploadResult.messageType),
+                            category = downloadCategoryFromMessageType(finalMessageType),
                             mimeType = uploadResult.mimeType ?: uploadState.mimeType,
                             chatTitle = chatTitle,
                           )

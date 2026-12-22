@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.cardinal.mrxvkp"
     minSdk = 24
     targetSdk = 35
-    versionCode = 372
-    versionName = "3.7.2"
+    versionCode = 373
+    versionName = "3.7.3"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -119,6 +119,8 @@ dependencies {
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
   implementation(libs.coil.compose)
+  implementation(libs.coil.gif)
+  implementation(libs.coil.video)
   implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)
   // Uncomment to use Firestore:

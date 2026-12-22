@@ -331,6 +331,7 @@ data class MediaDto(
   @Json(name = "blur_by_default") val blurByDefault: Boolean = true,
   @Json(name = "auto_download") val autoDownload: Boolean = false,
   @Json(name = "is_voice") val isVoice: Boolean = false,
+  @Json(name = "is_gif") val isGif: Boolean = false,
   @Json(name = "duration_sec") val durationSec: Int? = null,
   val waveform: List<Int>? = null,
 ) {
@@ -342,6 +343,19 @@ data class MediaDto(
           ?: filename?.substringAfterLast('.', "")?.lowercase()?.trim()
           ?: url.substringBefore('?').substringAfterLast('.', "").lowercase().trim()
       return ext in AUDIO_EXTENSIONS
+    }
+
+  val isGifMedia: Boolean
+    get() {
+      if (isGif) return true
+      if (type.equals("gif", ignoreCase = true)) return true
+      val mimeLower = mime?.lowercase()?.trim().orEmpty()
+      if (mimeLower == "image/gif") return true
+      val ext =
+        format?.lowercase()?.trim()
+          ?: filename?.substringAfterLast('.', "")?.lowercase()?.trim()
+          ?: url.substringBefore('?').substringAfterLast('.', "").lowercase().trim()
+      return ext == "gif"
     }
 
   companion object {
@@ -1030,6 +1044,7 @@ data class SendMessageRequest(
   @Json(name = "media_filename") val mediaFilename: String? = null,
   @Json(name = "media_size_bytes") val mediaSizeBytes: Long? = null,
   @Json(name = "is_voice") val isVoice: Boolean? = null,
+  @Json(name = "is_gif") val isGif: Boolean? = null,
   @Json(name = "duration_sec") val durationSec: Int? = null,
   val waveform: List<Int>? = null,
   @Json(name = "contact_user_id") val contactUserId: Long? = null,
