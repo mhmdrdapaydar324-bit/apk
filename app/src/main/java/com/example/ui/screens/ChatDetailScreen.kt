@@ -579,10 +579,14 @@ fun ChatDetailScreen(
     remember(uniqueMessages, state.sessionUnreadAfterId, state.sessionUnreadCount, state.isPreview) {
       val afterId = state.sessionUnreadAfterId ?: return@remember null
       if (state.isPreview || state.sessionUnreadCount <= 0) return@remember null
-      uniqueMessages
-        .filter { !it.isMine && it.id > afterId }
-        .minByOrNull { it.id }
-        ?.id
+      var minId = Long.MAX_VALUE
+      for (i in uniqueMessages.indices) {
+        val m = uniqueMessages[i]
+        if (!m.isMine && m.id > afterId && m.id < minId) {
+          minId = m.id
+        }
+      }
+      if (minId != Long.MAX_VALUE) minId else null
     }
 
   LaunchedEffect(state.pendingScrollToMessageId, uniqueMessages) {
@@ -2061,12 +2065,158 @@ fun ChatDetailScreen(
           }
         }
 
+        val swipeReplyState = remember(effectiveChatId) { SwipeReplyState() }
+        val swipeTriggerPx = remember(density) { with(density) { 54.dp.toPx() } }
+        val swipeMaxDragPx = remember(density) { with(density) { 82.dp.toPx() } }
+        val canSwipeGlobally = canSendMessage && !isSupportBot && !isSelectionMode && !state.isPreview
+        val latestBubbleActions by rememberUpdatedState(bubbleActions)
+
         LazyColumn(
           state = listState,
           reverseLayout = isReversed,
           contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
           verticalArrangement = Arrangement.spacedBy(0.dp),
-          modifier = Modifier.fillMaxSize().testTag("chat_messages_list"),
+          modifier =
+            Modifier.fillMaxSize()
+              .pointerInput(effectiveChatId, canSwipeGlobally, listState, swipeTriggerPx, swipeMaxDragPx) {
+                if (!canSwipeGlobally) return@pointerInput
+                val touchSlop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                  val down = awaitFirstDown(requireUnconsumed = false)
+                  val layoutInfo = listState.layoutInfo
+                  val mainAxisPos = (size.height - down.position.y) + layoutInfo.viewportStartOffset
+                  val visible = layoutInfo.visibleItemsInfo
+                  var hitKey: Long = -1L
+                  for (i in visible.indices) {
+                    val info = visible[i]
+                    if (mainAxisPos >= info.offset && mainAxisPos <= info.offset + info.size) {
+                      hitKey = info.key as? Long ?: -1L
+                      break
+                    }
+                  }
+                  if (hitKey <= 0L) return@awaitEachGesture
+                  var targetMsg: MessageDto? = null
+                  val msgs = latestDisplayedMessages
+                  for (i in msgs.indices) {
+                    if (msgs[i].id == hitKey) {
+                      targetMsg = msgs[i]
+                      break
+                    }
+                  }
+                  if (
+                    targetMsg == null ||
+                      targetMsg.isDeleted ||
+                      targetMsg.messageType == "deleted" ||
+                      targetMsg.messageType == "system"
+                  ) {
+                    return@awaitEachGesture
+                  }
+
+                  var dxAccum = 0f
+                  var dyAccum = 0f
+                  var locked = false
+                  while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed || change.changedToUpIgnoreConsumed()) break
+                    val delta = change.positionChange()
+                    dxAccum += delta.x
+                    dyAccum += delta.y
+                    if (abs(dyAccum) > touchSlop && abs(dyAccum) > abs(dxAccum)) break
+                    if (dxAccum > touchSlop && abs(dxAccum) > abs(dyAccum)) break
+                    if (dxAccum < -touchSlop && abs(dxAccum) > abs(dyAccum)) {
+                      locked = true
+                      change.consume()
+                      break
+                    }
+                  }
+                  if (locked) {
+                    val activeId = targetMsg.id
+                    var hapticFired = false
+                    var dragOffset = (dxAccum + touchSlop).coerceIn(-swipeMaxDragPx, 0f)
+                    swipeReplyState.resetJob?.cancel()
+                    swipeReplyState.targetMessageId = activeId
+                    swipeReplyState.offsetPx = dragOffset
+                    try {
+                      while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed || change.changedToUpIgnoreConsumed()) {
+                          val shouldTrigger = dragOffset <= -swipeTriggerPx
+                          val startVal = dragOffset
+                          swipeReplyState.resetJob?.cancel()
+                          swipeReplyState.resetJob =
+                            scope.launch {
+                              try {
+                                animate(
+                                  initialValue = startVal,
+                                  targetValue = 0f,
+                                  animationSpec =
+                                    spring(
+                                      dampingRatio = Spring.DampingRatioMediumBouncy,
+                                      stiffness = Spring.StiffnessMedium,
+                                    ),
+                                ) { value, _ ->
+                                  if (swipeReplyState.targetMessageId == activeId) {
+                                    swipeReplyState.offsetPx = value
+                                  }
+                                }
+                              } finally {
+                                if (swipeReplyState.targetMessageId == activeId) {
+                                  swipeReplyState.offsetPx = 0f
+                                  swipeReplyState.targetMessageId = -1L
+                                }
+                              }
+                            }
+                          if (shouldTrigger) {
+                            latestBubbleActions.onSwipeReply(targetMsg)
+                          }
+                          break
+                        }
+                        val deltaX = change.positionChange().x
+                        change.consume()
+                        val resistance = if (dragOffset <= -swipeTriggerPx) 0.35f else 0.9f
+                        dragOffset = (dragOffset + deltaX * resistance).coerceIn(-swipeMaxDragPx, 0f)
+                        swipeReplyState.offsetPx = dragOffset
+                        if (dragOffset <= -swipeTriggerPx && !hapticFired) {
+                          hapticFired = true
+                          haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        } else if (dragOffset > -swipeTriggerPx * 0.85f) {
+                          hapticFired = false
+                        }
+                      }
+                    } catch (e: CancellationException) {
+                      val startVal = dragOffset
+                      swipeReplyState.resetJob?.cancel()
+                      swipeReplyState.resetJob =
+                        scope.launch {
+                          try {
+                            animate(
+                              initialValue = startVal,
+                              targetValue = 0f,
+                              animationSpec =
+                                spring(
+                                  dampingRatio = Spring.DampingRatioMediumBouncy,
+                                  stiffness = Spring.StiffnessMedium,
+                                ),
+                            ) { value, _ ->
+                              if (swipeReplyState.targetMessageId == activeId) {
+                                swipeReplyState.offsetPx = value
+                              }
+                            }
+                          } finally {
+                            if (swipeReplyState.targetMessageId == activeId) {
+                              swipeReplyState.offsetPx = 0f
+                              swipeReplyState.targetMessageId = -1L
+                            }
+                          }
+                        }
+                      throw e
+                    }
+                  }
+                }
+              }
+              .testTag("chat_messages_list"),
         ) {
           itemsIndexed(
             items = displayedMessages,
@@ -2204,7 +2354,8 @@ fun ChatDetailScreen(
                 isSelected = msg.id in selectedMessageIds,
                 isHighlighted = highlightedMessageId == msg.id,
                 highlightUsername = hoistedHighlightUsername,
-                coroutineScope = scope,
+                swipeReplyState = swipeReplyState,
+                swipeTriggerPx = swipeTriggerPx,
                 actions = bubbleActions,
               )
             }
@@ -3383,6 +3534,13 @@ private data class ImmutableReactions(val items: List<ReactionDto>) {
 }
 
 @Stable
+private class SwipeReplyState {
+  var targetMessageId by mutableLongStateOf(-1L)
+  var offsetPx by mutableFloatStateOf(0f)
+  var resetJob: Job? = null
+}
+
+@Stable
 private interface MessageBubbleActions {
   fun onMenuClick(msg: MessageDto)
   fun onEnterSelection(msg: MessageDto)
@@ -3794,7 +3952,8 @@ private fun MessageBubbleItem(
   isSelected: Boolean = false,
   isHighlighted: Boolean = false,
   highlightUsername: String? = null,
-  coroutineScope: CoroutineScope,
+  swipeReplyState: SwipeReplyState,
+  swipeTriggerPx: Float,
   actions: MessageBubbleActions,
 ) {
   val extColors = LocalCardinalColors.current
@@ -3804,7 +3963,6 @@ private fun MessageBubbleItem(
   val onMenuClick = remember(message, actions) { { actions.onMenuClick(message) } }
   val onEnterSelection = remember(message, actions) { { actions.onEnterSelection(message) } }
   val onToggleSelect = remember(message, actions) { { actions.onToggleSelect(message) } }
-  val onSwipeReply = remember(message, actions) { { actions.onSwipeReply(message) } }
   val onQuickReact: (() -> Unit)? =
     remember(canQuickReact, message, actions) {
       if (canQuickReact) ({ actions.onQuickReact(message) }) else null
@@ -3818,25 +3976,27 @@ private fun MessageBubbleItem(
   val onViewPollVoters = remember(message.id, actions) { { actions.onViewPollVoters(message.id) } }
   val onClosePoll = remember(message.id, actions) { { actions.onClosePoll(message.id) } }
   val onReactionToggle: (String) -> Unit = remember(message.id, actions) { { actions.onReactionToggle(message.id, it) } }
-  val latestOnSwipeReply by rememberUpdatedState(onSwipeReply)
 
   if (message.messageType == "system") {
     Box(
       modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp),
       contentAlignment = Alignment.Center,
     ) {
-      Surface(
-        color =
-          if (extColors.isDark) Color(0xFF1F2633).copy(alpha = 0.72f)
-          else Color(0xFF3A5F7D).copy(alpha = 0.42f),
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
-        shape = RoundedCornerShape(999.dp),
+      Box(
+        modifier =
+          Modifier.background(
+            color =
+              if (extColors.isDark) Color(0xFF1F2633).copy(alpha = 0.72f)
+              else Color(0xFF3A5F7D).copy(alpha = 0.42f),
+            shape = PillShape,
+          )
+          .border(1.dp, Color.White.copy(alpha = 0.18f), PillShape)
+          .padding(horizontal = 14.dp, vertical = 5.dp),
       ) {
         Text(
           text = message.body.orEmpty(),
           style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
           color = Color.White,
-          modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp),
         )
       }
     }
@@ -3846,28 +4006,13 @@ private fun MessageBubbleItem(
   val isMine = message.isMine && chatType != "channel"
   val isSelectable =
     message.id > 0L && !message.isDeleted && message.messageType != "deleted"
-  val allowSwipeReply =
-    canReply && !isSelectionMode && !message.isDeleted && message.messageType != "deleted"
   val rowHighlightBg =
     when {
       isSelected -> extColors.accent.copy(alpha = 0.14f)
       isHighlighted -> extColors.accent.copy(alpha = 0.22f)
       else -> Color.Transparent
     }
-  val density = LocalDensity.current
-  val haptic = LocalHapticFeedback.current
-  val triggerPx = remember(density) { with(density) { 54.dp.toPx() } }
-  val maxDragPx = remember(density) { with(density) { 82.dp.toPx() } }
-  var swipeOffsetPx by remember { mutableFloatStateOf(0f) }
-  var swipeResetJob by remember { mutableStateOf<Job?>(null) }
-  val swipeBoundId = remember { longArrayOf(message.id) }
-  if (swipeBoundId[0] != message.id) {
-    swipeBoundId[0] = message.id
-    swipeResetJob?.cancel()
-    swipeResetJob = null
-    if (swipeOffsetPx != 0f) swipeOffsetPx = 0f
-  }
-  val showReplyBadge by remember { derivedStateOf { swipeOffsetPx < -2f } }
+  val isBeingSwiped = canReply && !isSelectionMode && swipeReplyState.targetMessageId == message.id
 
   // In RTL: Start is RIGHT (outgoing), End is LEFT (incoming).
   // Grouped bubbles tighten adjacent vertical corners to 6dp while preserving 16dp outer corners and 4dp tail.
@@ -3927,7 +4072,7 @@ private fun MessageBubbleItem(
   Box(
     modifier =
       Modifier.fillMaxWidth()
-        .background(rowHighlightBg)
+        .let { base -> if (rowHighlightBg != Color.Transparent) base.background(rowHighlightBg) else base }
         .let { base ->
           if (isSelectionMode && isSelectable) {
             base.clickable(onClick = onToggleSelect)
@@ -3935,108 +4080,12 @@ private fun MessageBubbleItem(
             base
           }
         }
-        .let { base ->
-        if (!allowSwipeReply) base
-        else
-          base.pointerInput(allowSwipeReply) {
-            val touchSlop = viewConfiguration.touchSlop
-            awaitEachGesture {
-              val down = awaitFirstDown(requireUnconsumed = false)
-              var dxAccum = 0f
-              var dyAccum = 0f
-              var locked = false
-              while (true) {
-                val event = awaitPointerEvent()
-                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                if (!change.pressed || change.changedToUpIgnoreConsumed()) break
-                val delta = change.positionChange()
-                dxAccum += delta.x
-                dyAccum += delta.y
-                if (abs(dyAccum) > touchSlop && abs(dyAccum) > abs(dxAccum)) {
-                  break
-                }
-                if (dxAccum > touchSlop && abs(dxAccum) > abs(dyAccum)) {
-                  break
-                }
-                if (dxAccum < -touchSlop && abs(dxAccum) > abs(dyAccum)) {
-                  locked = true
-                  change.consume()
-                  break
-                }
-              }
-              if (locked) {
-                var hapticFired = false
-                var dragOffset = (dxAccum + touchSlop).coerceIn(-maxDragPx, 0f)
-                swipeResetJob?.cancel()
-                swipeOffsetPx = dragOffset
-                try {
-                  while (true) {
-                    val event = awaitPointerEvent()
-                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                    if (!change.pressed || change.changedToUpIgnoreConsumed()) {
-                      val shouldTrigger = dragOffset <= -triggerPx
-                      val startVal = dragOffset
-                      swipeResetJob?.cancel()
-                      swipeResetJob =
-                        coroutineScope.launch {
-                          animate(
-                            initialValue = startVal,
-                            targetValue = 0f,
-                            animationSpec =
-                              spring(
-                                dampingRatio = Spring.DampingRatioMediumBouncy,
-                                stiffness = Spring.StiffnessMedium,
-                              ),
-                          ) { value, _ ->
-                            swipeOffsetPx = value
-                          }
-                        }
-                      if (shouldTrigger) {
-                        latestOnSwipeReply()
-                      }
-                      break
-                    }
-                    val deltaX = change.positionChange().x
-                    change.consume()
-                    val resistance = if (dragOffset <= -triggerPx) 0.35f else 0.9f
-                    dragOffset = (dragOffset + deltaX * resistance).coerceIn(-maxDragPx, 0f)
-                    swipeOffsetPx = dragOffset
-                    if (dragOffset <= -triggerPx && !hapticFired) {
-                      hapticFired = true
-                      haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    } else if (dragOffset > -triggerPx * 0.85f) {
-                      hapticFired = false
-                    }
-                  }
-                } catch (e: CancellationException) {
-                  val startVal = dragOffset
-                  swipeResetJob?.cancel()
-                  swipeResetJob =
-                    coroutineScope.launch {
-                      animate(
-                        initialValue = startVal,
-                        targetValue = 0f,
-                        animationSpec =
-                          spring(
-                            dampingRatio = Spring.DampingRatioMediumBouncy,
-                            stiffness = Spring.StiffnessMedium,
-                          ),
-                      ) { value, _ ->
-                        swipeOffsetPx = value
-                      }
-                    }
-                  throw e
-                }
-              }
-            }
-          }
-      }
   ) {
-    if (showReplyBadge) {
+    if (isBeingSwiped) {
       val accentColor = extColors.accent
       val surfaceColor = extColors.topBarBackground
-      val isReplyTriggered by remember(triggerPx) {
-        derivedStateOf { swipeOffsetPx <= -triggerPx }
+      val isReplyTriggered by remember(swipeTriggerPx, swipeReplyState) {
+        derivedStateOf { swipeReplyState.offsetPx <= -swipeTriggerPx }
       }
       Box(
         modifier =
@@ -4044,16 +4093,16 @@ private fun MessageBubbleItem(
             .padding(horizontal = 8.dp)
             .size(36.dp)
             .graphicsLayer {
-              val p = (-swipeOffsetPx / triggerPx).coerceIn(0f, 1f)
+              val p = (-swipeReplyState.offsetPx / swipeTriggerPx).coerceIn(0f, 1f)
               val sc = if (p >= 1f) 1.14f else 0.45f + 0.55f * p
               scaleX = sc
               scaleY = sc
-              alpha = (p * 1.1f).coerceIn(0f, 1f)
+              alpha = if (swipeReplyState.offsetPx < -2f) (p * 1.1f).coerceIn(0f, 1f) else 0f
             },
         contentAlignment = Alignment.Center,
       ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-          val p = (-swipeOffsetPx / triggerPx).coerceIn(0f, 1f)
+          val p = (-swipeReplyState.offsetPx / swipeTriggerPx).coerceIn(0f, 1f)
           drawCircle(
             color = if (p >= 1f) accentColor else surfaceColor.copy(alpha = 0.92f)
           )
@@ -4075,7 +4124,12 @@ private fun MessageBubbleItem(
     }
 
   Row(
-    modifier = Modifier.fillMaxWidth().absoluteOffset { IntOffset(swipeOffsetPx.roundToInt(), 0) },
+    modifier =
+      if (isBeingSwiped) {
+        Modifier.fillMaxWidth().absoluteOffset { IntOffset(swipeReplyState.offsetPx.roundToInt(), 0) }
+      } else {
+        Modifier.fillMaxWidth()
+      },
     verticalAlignment = Alignment.CenterVertically,
   ) {
     if (isSelectionMode && isSelectable) {

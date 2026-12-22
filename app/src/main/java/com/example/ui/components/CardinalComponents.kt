@@ -1636,6 +1636,26 @@ fun RichMessageText(
   highlightUsername: String? = null,
   modifier: Modifier = Modifier,
 ) {
+  val hasCodeBlock = remember(text) { text.contains("```") }
+  if (!hasCodeBlock) {
+    RichTextParagraph(
+      text = text,
+      textColor = textColor,
+      linkColor = linkColor,
+      fontSize = fontSize,
+      onUsernameClick = onUsernameClick,
+      onInviteCodeClick = onInviteCodeClick,
+      onUrlClick = onUrlClick,
+      onHashtagClick = onHashtagClick,
+      onPermalinkClick = onPermalinkClick,
+      onPlainTextClick = onPlainTextClick,
+      onDoubleTap = onDoubleTap,
+      onLongPress = onLongPress,
+      highlightUsername = highlightUsername,
+      modifier = modifier,
+    )
+    return
+  }
   val segments = remember(text) { parseRichMessageSegments(text) }
   if (segments.size == 1 && segments[0] is RichMessageSegment.Text) {
     RichTextParagraph(
@@ -1931,13 +1951,16 @@ private fun RichTextParagraph(
 private class TextLayoutResultHolder(var value: TextLayoutResult? = null)
 
 private fun hasPotentialRichTokens(text: String): Boolean {
-  for (i in text.indices) {
+  val len = text.length
+  for (i in 0 until len) {
     when (text[i]) {
-      '`', '@', '#', '*', '_', '~', '|', '>', '?' -> return true
-      'h', 'H' -> if (i + 6 < text.length && (text.startsWith("http://", i, ignoreCase = true) || text.startsWith("https://", i, ignoreCase = true))) return true
-      'w', 'W' -> if (i + 3 < text.length && text.startsWith("www.", i, ignoreCase = true)) return true
-      't', 'T' -> if (i + 4 < text.length && text.startsWith("t.me/", i, ignoreCase = true)) return true
-      'b', 'B' -> if (i + 11 < text.length && text.startsWith("best-zone.ir", i, ignoreCase = true)) return true
+      '`', '@', '#', '*', '_', '~', '|' -> return true
+      '>' -> if (i + 1 < len && text[i + 1] == ' ' && (i == 0 || text[i - 1] == '\n')) return true
+      '?' -> if (i + 5 < len && text.startsWith("?join=", i, ignoreCase = true)) return true
+      'h', 'H' -> if (i + 6 < len && (text.startsWith("http://", i, ignoreCase = true) || text.startsWith("https://", i, ignoreCase = true))) return true
+      'w', 'W' -> if (i + 3 < len && text.startsWith("www.", i, ignoreCase = true)) return true
+      't', 'T' -> if (i + 4 < len && text.startsWith("t.me/", i, ignoreCase = true)) return true
+      'b', 'B' -> if (i + 11 < len && text.startsWith("best-zone.ir", i, ignoreCase = true)) return true
     }
   }
   return false

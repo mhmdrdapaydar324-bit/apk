@@ -20,6 +20,8 @@ object Formatters {
   private val dayKeyCache = LruCache<String, String>(512)
   private val dayHeaderCache = LruCache<String, String>(512)
   private val hexColorCache = LruCache<String, Int>(64)
+  private val mediaUrlCache = LruCache<String, String>(256)
+  private val initialsCache = LruCache<String, String>(256)
 
   private val localCal = object : ThreadLocal<Calendar>() {
     override fun initialValue() = Calendar.getInstance()
@@ -279,24 +281,35 @@ object Formatters {
   }
 
   fun resolveMediaUrl(raw: String?): String? {
-    var trimmed = raw?.trim()?.trim('"', '\'')?.ifBlank { null } ?: return null
+    if (raw.isNullOrBlank()) return null
+    val trimmed = raw.trim().trim('"', '\'').ifBlank { return null }
     if (trimmed.equals("null", ignoreCase = true) || trimmed.equals("undefined", ignoreCase = true)) {
       return null
     }
     if (trimmed.startsWith("data:image/", ignoreCase = true)) {
       return trimmed
     }
-    trimmed = trimmed.replace("&amp;", "&").replace("\\/", "/").replace(" ", "%20")
+    mediaUrlCache.get(trimmed)?.let { return it }
+    val needsReplace =
+      trimmed.indexOf('&') >= 0 || trimmed.indexOf('\\') >= 0 || trimmed.indexOf(' ') >= 0
+    val normalized =
+      if (needsReplace) {
+        trimmed.replace("&amp;", "&").replace("\\/", "/").replace(" ", "%20")
+      } else {
+        trimmed
+      }
     val absolute =
       when {
-        trimmed.startsWith("http://", ignoreCase = true) ||
-          trimmed.startsWith("https://", ignoreCase = true) -> trimmed
-        trimmed.startsWith("//") -> "https:$trimmed"
-        trimmed.startsWith("www.", ignoreCase = true) -> "https://$trimmed"
-        trimmed.startsWith("/") -> "https://best-zone.ir$trimmed"
-        else -> "https://best-zone.ir/messenger/$trimmed"
+        normalized.startsWith("https://", ignoreCase = true) ||
+          normalized.startsWith("http://", ignoreCase = true) -> normalized
+        normalized.startsWith("//") -> "https:$normalized"
+        normalized.startsWith("www.", ignoreCase = true) -> "https://$normalized"
+        normalized.startsWith("/") -> "https://best-zone.ir$normalized"
+        else -> "https://best-zone.ir/messenger/$normalized"
       }
-    return encodeNonAsciiUrlChars(absolute)
+    val encoded = encodeNonAsciiUrlChars(absolute)
+    mediaUrlCache.put(trimmed, encoded)
+    return encoded
   }
 
   private fun encodeNonAsciiUrlChars(url: String): String {
@@ -375,17 +388,56 @@ object Formatters {
       else -> chat.title ?: "گفت‌وگو"
     }
 
+  private fun isZeroWidthControl(ch: Char): Boolean {
+    val c = ch.code
+    return c in 0x200B..0x200F || c in 0x202A..0x202E || c in 0x2066..0x2069 || c == 0xFEFF
+  }
+
   fun chatInitials(title: String): String {
-    val cleaned =
-      title
-        .replace(Regex("[\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]"), "")
-        .trim()
-    val parts = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() }
-    return when {
-      parts.isEmpty() -> "؟"
-      parts.size == 1 -> parts[0].take(1).ifBlank { "؟" }
-      else -> "${parts[0].take(1)} ${parts[1].take(1)}".trim().ifBlank { "؟" }
+    if (title.isEmpty()) return "؟"
+    initialsCache.get(title)?.let { return it }
+    var firstCp = -1
+    var secondCp = -1
+    var inWord = false
+    var i = 0
+    val len = title.length
+    while (i < len) {
+      val ch = title[i]
+      if (isZeroWidthControl(ch)) {
+        i++
+        continue
+      }
+      if (ch.isWhitespace()) {
+        inWord = false
+        i++
+        continue
+      }
+      if (!inWord) {
+        inWord = true
+        val cp = Character.codePointAt(title, i)
+        if (firstCp == -1) {
+          firstCp = cp
+        } else {
+          secondCp = cp
+          break
+        }
+        i += Character.charCount(cp)
+      } else {
+        i++
+      }
     }
+    val result =
+      when {
+        firstCp == -1 -> "؟"
+        secondCp == -1 -> String(Character.toChars(firstCp))
+        else -> {
+          val sb = StringBuilder(4)
+          sb.appendCodePoint(firstCp).append(' ').appendCodePoint(secondCp)
+          sb.toString()
+        }
+      }
+    initialsCache.put(title, result)
+    return result
   }
 
   private val persianMonths = arrayOf(
