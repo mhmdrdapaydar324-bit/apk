@@ -1,6 +1,7 @@
 package com.example.ui.viewmodel
 
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.SystemClock
 import androidx.compose.runtime.Immutable
@@ -60,6 +61,7 @@ data class PendingMediaUploadState(
   val isSilent: Boolean = false,
   val isVoice: Boolean = false,
   val sendAsFile: Boolean = false,
+  val sendAsGif: Boolean = false,
   val isGif: Boolean = false,
   val durationSec: Int? = null,
   val waveform: List<Int>? = null,
@@ -1345,15 +1347,20 @@ class ChatViewModel(
     val app = context.applicationContext as CardinalApplication
     val isSilent = forceSilent ?: _uiState.value.isSilentSend
     val shouldClearSilent = forceSilent == null
-    app.gifRepository.saveGif(gif)
+    if (!app.gifRepository.isGifSaved(cleanUrl)) {
+      app.gifRepository.saveGifAndSync(repo, gif, viewModelScope)
+    }
     viewModelScope.launch {
       val targetId = ensureRealChatCreated() ?: return@launch
       val req =
         SendMessageRequest(
           messageType = "gif_link",
+          mediaType = if (gif.isVideo) "video" else "image",
           mediaUrl = cleanUrl,
-          mediaFilename = gif.title.ifBlank { "animation.gif" },
+          mediaFilename = gif.filename.ifBlank { if (gif.isVideo) "animation.mp4" else "animation.gif" },
+          mediaSizeBytes = gif.sizeBytes.takeIf { it > 0L },
           isGif = true,
+          durationSec = gif.durationSec.takeIf { it > 0 },
           replyToId = _uiState.value.replyTo?.id,
           isSilent = isSilent,
           clientMsgId = nextClientMsgId(),
@@ -1570,6 +1577,7 @@ class ChatViewModel(
     caption: String?,
     chatTitle: String? = null,
     sendAsFile: Boolean = false,
+    sendAsGif: Boolean = false,
     forceSilent: Boolean? = null,
   ) {
     enqueueMultipleMediaUploads(
@@ -1578,6 +1586,7 @@ class ChatViewModel(
       caption = caption,
       chatTitle = chatTitle,
       sendAsFile = sendAsFile,
+      sendAsGif = sendAsGif,
       forceSilent = forceSilent,
     )
   }
@@ -1588,6 +1597,7 @@ class ChatViewModel(
     caption: String?,
     chatTitle: String? = null,
     sendAsFile: Boolean = false,
+    sendAsGif: Boolean = false,
     forceSilent: Boolean? = null,
   ) {
     if (uris.isEmpty()) return
@@ -1613,15 +1623,42 @@ class ChatViewModel(
         return@forEachIndexed
       }
       val capForItem = if (index == 0) cleanCaption else null
-      val isGifFile =
+      val isImageGifFile =
         !sendAsFile &&
           (info.extension.equals("gif", ignoreCase = true) ||
             info.mimeType?.equals("image/gif", ignoreCase = true) == true)
+      val isVideoItem =
+        info.mimeType?.startsWith("video/", ignoreCase = true) == true ||
+          info.extension.lowercase(Locale.ROOT) in setOf("mp4", "webm", "mov", "m4v", "mkv")
+      val videoDurationMs =
+        if (!sendAsFile && sendAsGif && isVideoItem) {
+          runCatching {
+            val retriever = MediaMetadataRetriever()
+            try {
+              retriever.setDataSource(context.applicationContext, uri)
+              retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            } finally {
+              runCatching { retriever.release() }
+            }
+          }.getOrDefault(0L)
+        } else {
+          0L
+        }
+      val isVideoAsGif = !sendAsFile && sendAsGif && isVideoItem && videoDurationMs in 1L..19_999L
+      val gifDurationSec =
+        if (isVideoAsGif) ((videoDurationMs + 500L) / 1000L).toInt().coerceAtLeast(1) else null
+      val isGifFlag = !sendAsFile && (isImageGifFile || isVideoAsGif)
       val msgType =
         when {
           sendAsFile -> "file_link"
-          isGifFile -> "gif_link"
+          isGifFlag -> "gif_link"
           else -> resolveMessageTypeFromExtension(info.extension, isVoice = false)
+        }
+      val mediaKind =
+        when {
+          sendAsFile -> "file"
+          isVideoAsGif -> "video"
+          else -> mediaKindFromMessageType(msgType)
         }
       val tempId = pendingIdCounter.getAndDecrement()
       val uploadState =
@@ -1640,7 +1677,9 @@ class ChatViewModel(
           isSilent = isSilent,
           isVoice = false,
           sendAsFile = sendAsFile,
-          isGif = isGifFile,
+          sendAsGif = isVideoAsGif,
+          isGif = isGifFlag,
+          durationSec = gifDurationSec,
         )
       val pendingMsg =
         MessageDto(
@@ -1664,13 +1703,14 @@ class ChatViewModel(
           media =
             MediaDto(
               url = uri.toString(),
-              type = if (sendAsFile) "file" else mediaKindFromMessageType(msgType),
+              type = mediaKind,
               format = info.extension.ifBlank { null },
               mime = info.mimeType,
               sizeBytes = info.sizeBytes.takeIf { it > 0L },
               filename = info.displayName,
               blurByDefault = false,
-              isGif = isGifFile,
+              isGif = isGifFlag,
+              durationSec = gifDurationSec,
             ),
           isMine = true,
           isSilent = isSilent,
@@ -1812,9 +1852,21 @@ class ChatViewModel(
                     uploadState.isGif -> "gif_link"
                     else -> uploadResult.messageType
                   }
+                val isVideoGif =
+                  uploadState.isGif &&
+                    (uploadState.sendAsGif ||
+                      uploadState.mimeType?.startsWith("video/", ignoreCase = true) == true ||
+                      uploadResult.mimeType?.startsWith("video/", ignoreCase = true) == true)
+                val finalMediaType =
+                  when {
+                    uploadState.sendAsFile -> "file"
+                    isVideoGif -> "video"
+                    else -> null
+                  }
                 val req =
                   SendMessageRequest(
                     messageType = finalMessageType,
+                    mediaType = finalMediaType,
                     mediaUrl = uploadResult.url,
                     mediaFilename = uploadResult.filename.ifBlank { uploadState.filename },
                     mediaSizeBytes = uploadResult.sizeBytes.takeIf { it > 0L },
@@ -1830,13 +1882,20 @@ class ChatViewModel(
                 when (val sendRes = repo.sendMessage(targetId, req)) {
                   is ApiResult.Success -> {
                     if (uploadState.isGif) {
-                      app.gifRepository.saveGif(
-                        GifItem(
-                          id = "sent_${uploadResult.url.hashCode()}",
-                          url = uploadResult.url,
-                          previewUrl = uploadResult.url,
-                          title = uploadResult.filename.ifBlank { uploadState.filename },
-                        )
+                      app.gifRepository.saveGifAndSync(
+                        repo = repo,
+                        item =
+                          GifItem(
+                            id = 0L,
+                            url = uploadResult.url,
+                            filename = uploadResult.filename.ifBlank { uploadState.filename },
+                            format = uploadState.extension.ifBlank { if (isVideoGif) "mp4" else "gif" },
+                            mime = uploadResult.mimeType ?: uploadState.mimeType ?: if (isVideoGif) "video/mp4" else "image/gif",
+                            sizeBytes = uploadResult.sizeBytes.coerceAtLeast(uploadState.sizeBytes),
+                            durationSec = uploadState.durationSec ?: 0,
+                            isVideo = isVideoGif,
+                          ),
+                        scope = viewModelScope,
                       )
                     }
                     // Cache uploaded file locally so sender doesn't need to re-download it.

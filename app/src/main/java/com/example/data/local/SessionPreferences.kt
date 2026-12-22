@@ -28,6 +28,7 @@ data class DownloadPreferences(
   val autoDownloadMobileData: Boolean = false,
   val autoDownloadMaxMb: Int = 5,
   val retentionDays: Int = 0, // 0 = forever
+  val autoPlayGifs: Boolean = true,
 )
 
 class SessionPreferences(private val context: Context) {
@@ -50,6 +51,7 @@ class SessionPreferences(private val context: Context) {
   private val autoDownloadMobileDataKey = booleanPreferencesKey("auto_download_mobile_data_v1")
   private val autoDownloadMaxMbKey = intPreferencesKey("auto_download_max_mb_v1")
   private val downloadRetentionDaysKey = intPreferencesKey("download_retention_days_v1")
+  private val autoPlayGifsKey = booleanPreferencesKey("auto_play_gifs_v1")
 
   @Volatile private var cachedToken: String? = null
   @Volatile private var cachedUserId: Long? = null
@@ -150,6 +152,7 @@ class SessionPreferences(private val context: Context) {
           autoDownloadMobileData = prefs[autoDownloadMobileDataKey] ?: false,
           autoDownloadMaxMb = (prefs[autoDownloadMaxMbKey] ?: 5).coerceIn(1, 200),
           retentionDays = prefs[downloadRetentionDaysKey] ?: 0,
+          autoPlayGifs = prefs[autoPlayGifsKey] ?: true,
         )
       }
       .distinctUntilChanged()
@@ -343,6 +346,10 @@ class SessionPreferences(private val context: Context) {
     context.dataStore.edit { it[downloadRetentionDaysKey] = days.coerceAtLeast(0) }
   }
 
+  suspend fun setAutoPlayGifs(enabled: Boolean) {
+    context.dataStore.edit { it[autoPlayGifsKey] = enabled }
+  }
+
   suspend fun clearSession() {
     cachedToken = null
     cachedUserId = null
@@ -365,6 +372,7 @@ class SessionPreferences(private val context: Context) {
       val savedAutoMobile = prefs[autoDownloadMobileDataKey]
       val savedAutoMaxMb = prefs[autoDownloadMaxMbKey]
       val savedRetention = prefs[downloadRetentionDaysKey]
+      val savedAutoPlayGifs = prefs[autoPlayGifsKey]
       prefs.clear()
       if (savedTheme != null) prefs[themeModeKey] = savedTheme
       if (savedWallpaper != null) prefs[wallpaperKey] = savedWallpaper
@@ -379,6 +387,7 @@ class SessionPreferences(private val context: Context) {
       if (savedAutoMobile != null) prefs[autoDownloadMobileDataKey] = savedAutoMobile
       if (savedAutoMaxMb != null) prefs[autoDownloadMaxMbKey] = savedAutoMaxMb
       if (savedRetention != null) prefs[downloadRetentionDaysKey] = savedRetention
+      if (savedAutoPlayGifs != null) prefs[autoPlayGifsKey] = savedAutoPlayGifs
     }
   }
 }

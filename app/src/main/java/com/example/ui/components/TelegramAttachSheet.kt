@@ -88,7 +88,7 @@ fun TelegramStyleAttachSheet(
   onOpenCreatePoll: () -> Unit,
   onSendContact: (Long) -> Unit,
   onSendLink: (url: String, type: String, caption: String) -> Unit,
-  onEnqueueUploads: (uris: List<Uri>, caption: String, sendAsFile: Boolean, isSilent: Boolean) -> Unit,
+  onEnqueueUploads: (uris: List<Uri>, caption: String, sendAsFile: Boolean, sendAsGif: Boolean, isSilent: Boolean) -> Unit,
 ) {
   val context = LocalContext.current
   val app = remember(context) { context.applicationContext as CardinalApplication }
@@ -99,6 +99,7 @@ fun TelegramStyleAttachSheet(
   var activeTab by remember { mutableStateOf(AttachTab.GALLERY) }
   var isSilent by remember(initialSilent) { mutableStateOf(initialSilent) }
   var sendGalleryAsFile by remember { mutableStateOf(false) }
+  var sendGalleryAsGif by remember { mutableStateOf(false) }
 
   // Visual gallery state
   var hasVisualPerm by remember { mutableStateOf(DeviceMediaLoader.hasVisualMediaPermission(context)) }
@@ -161,7 +162,7 @@ fun TelegramStyleAttachSheet(
       pendingCameraUri = null
       if (saved && captured != null) {
         onDismiss()
-        onEnqueueUploads(listOf(captured), "", false, isSilent)
+        onEnqueueUploads(listOf(captured), "", false, false, isSilent)
       }
     }
 
@@ -537,7 +538,7 @@ fun TelegramStyleAttachSheet(
                     val cap = fileCaption
                     val silentNow = isSilent
                     onDismiss()
-                    onEnqueueUploads(listOf(fInfo.uri), cap, true, silentNow)
+                    onEnqueueUploads(listOf(fInfo.uri), cap, true, false, silentNow)
                   },
                 )
               } else if (recentDownloaded.isNotEmpty()) {
@@ -654,7 +655,7 @@ fun TelegramStyleAttachSheet(
                     val cap = audioCaption
                     val silentNow = isSilent
                     onDismiss()
-                    onEnqueueUploads(listOf(aInfo.uri), cap, true, silentNow)
+                    onEnqueueUploads(listOf(aInfo.uri), cap, true, false, silentNow)
                   },
                 )
               } else if (!hasAudioPerm) {
@@ -928,25 +929,52 @@ fun TelegramStyleAttachSheet(
 
       // 2) Pinned bottom area — 100% visible from the very first frame!
       if (selectedGalleryUris.isNotEmpty() && activeTab == AttachTab.GALLERY) {
+        val shortVideoCount =
+          remember(selectedGalleryUris, galleryItems) {
+            val byUri = galleryItems.associateBy { it.uri }
+            selectedGalleryUris.count { uri ->
+              val item = byUri[uri]
+              item != null && item.isVideo && item.durationMs in 1L..19_999L
+            }
+          }
+        val canSendSelectionAsGif = !sendGalleryAsFile && shortVideoCount > 0
+        LaunchedEffect(canSendSelectionAsGif) {
+          if (!canSendSelectionAsGif && sendGalleryAsGif) {
+            sendGalleryAsGif = false
+          }
+        }
         GallerySendSelectionBar(
           selectedCount = selectedGalleryUris.size,
           caption = galleryCaption,
           isSilent = isSilent,
           sendAsFile = sendGalleryAsFile,
+          canSendAsGif = canSendSelectionAsGif,
+          sendAsGif = sendGalleryAsGif && canSendSelectionAsGif,
           onToggleSilent = { isSilent = !isSilent },
-          onToggleSendAsFile = { sendGalleryAsFile = !sendGalleryAsFile },
+          onToggleSendAsFile = {
+            val next = !sendGalleryAsFile
+            sendGalleryAsFile = next
+            if (next) sendGalleryAsGif = false
+          },
+          onToggleSendAsGif = {
+            if (canSendSelectionAsGif) {
+              sendGalleryAsGif = !sendGalleryAsGif
+            }
+          },
           onCaptionChange = { if (it.length <= 1024) galleryCaption = it },
           onClearSelection = {
             selectedGalleryUris = emptyList()
             sendGalleryAsFile = false
+            sendGalleryAsGif = false
           },
           onSendClick = {
             val queue = selectedGalleryUris.toList()
             val cap = galleryCaption
             val asFile = sendGalleryAsFile
+            val asGif = sendGalleryAsGif && canSendSelectionAsGif
             val silentNow = isSilent
             onDismiss()
-            onEnqueueUploads(queue, cap, asFile, silentNow)
+            onEnqueueUploads(queue, cap, asFile, asGif, silentNow)
           },
           backgroundColor = bottomBarBg,
         )
@@ -974,8 +1002,11 @@ private fun GallerySendSelectionBar(
   caption: String,
   isSilent: Boolean,
   sendAsFile: Boolean,
+  canSendAsGif: Boolean,
+  sendAsGif: Boolean,
   onToggleSilent: () -> Unit,
   onToggleSendAsFile: () -> Unit,
+  onToggleSendAsGif: () -> Unit,
   onCaptionChange: (String) -> Unit,
   onClearSelection: () -> Unit,
   onSendClick: () -> Unit,
@@ -984,7 +1015,10 @@ private fun GallerySendSelectionBar(
   val extColors = LocalCardinalColors.current
   Column(modifier = Modifier.fillMaxWidth().background(backgroundColor)) {
     Row(
-      modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+      modifier =
+        Modifier.fillMaxWidth()
+          .horizontalScroll(rememberScrollState())
+          .padding(horizontal = 12.dp, vertical = 4.dp),
       horizontalArrangement = Arrangement.spacedBy(8.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1005,7 +1039,21 @@ private fun GallerySendSelectionBar(
           )
         },
       )
-      Spacer(Modifier.weight(1f))
+      if (canSendAsGif) {
+        FilterChip(
+          selected = sendAsGif,
+          onClick = onToggleSendAsGif,
+          label = { Text("ارسال به عنوان گیف", fontSize = 11.sp) },
+          leadingIcon = {
+            Icon(
+              imageVector = Icons.Rounded.Gif,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+          },
+          modifier = Modifier.testTag("attach_send_as_gif_chip"),
+        )
+      }
       FilterChip(
         selected = isSilent,
         onClick = onToggleSilent,

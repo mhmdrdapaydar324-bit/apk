@@ -1704,4 +1704,18 @@ class CardinalRepository(context: Context) {
     }
     return safeCall { api.resolveUsername(clean) }
   }
+
+  // Saved GIFs Sync (Zero-Reupload)
+  suspend fun listSavedGifs(): ApiResult<SavedGifsResponse> = safeCall { api.listSavedGifs() }
+
+  suspend fun saveGifToServer(req: SaveGifRequest): ApiResult<SaveGifResponse> = safeCall {
+    api.saveGif(req)
+  }
+
+  suspend fun deleteSavedGifFromServer(
+    id: Long? = null,
+    mediaUrl: String? = null,
+  ): ApiResult<GenericActionResponseDto> = safeCall {
+    api.deleteSavedGif(DeleteGifRequest(id = id, mediaUrl = mediaUrl))
+  }
 }

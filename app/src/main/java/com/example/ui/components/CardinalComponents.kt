@@ -75,6 +75,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -108,10 +109,12 @@ import coil.request.repeatCount
 import coil.request.videoFrameMillis
 import coil.size.Precision
 import com.example.CardinalApplication
+import com.example.data.local.DownloadPreferences
 import com.example.data.media.CardinalDownloadManager
 import com.example.data.media.DownloadCategory
 import com.example.data.media.DownloadState
 import com.example.data.media.GifItem
+import com.example.data.media.GifStreamCache
 import com.example.data.model.MediaDto
 import java.io.File
 import kotlinx.coroutines.launch
@@ -1496,6 +1499,10 @@ fun LinkMediaCard(
   val safeMediaUrl = remember(media.url) { Formatters.resolveMediaUrl(media.url) ?: media.url }
   val activeTasks by downloadManager.activeTasksFlow.collectAsStateWithLifecycle()
   val records by downloadManager.recordsFlow.collectAsStateWithLifecycle()
+  val downloadPrefs by
+    app.repository.prefs.downloadPreferencesFlow.collectAsStateWithLifecycle(
+      initialValue = DownloadPreferences()
+    )
 
   val downloadedRecord =
     remember(safeMediaUrl, records) { downloadManager.getDownloadedRecord(safeMediaUrl) }
@@ -1515,11 +1522,22 @@ fun LinkMediaCard(
   val category = remember(media) { CardinalDownloadManager.resolveCategory(media) }
   var isRevealed by remember(media.url) {
     mutableStateOf(
-      downloadedRecord != null || (!media.blurByDefault && media.autoDownload) || isGif
+      downloadedRecord != null ||
+        (isGif && downloadPrefs.autoPlayGifs) ||
+        (isImage && (downloadPrefs.autoDownloadImagesWifi || downloadPrefs.autoDownloadMobileData))
     )
   }
-  LaunchedEffect(downloadedRecord?.id) {
+  LaunchedEffect(
+    downloadedRecord?.id,
+    downloadPrefs.autoPlayGifs,
+    downloadPrefs.autoDownloadImagesWifi,
+    downloadPrefs.autoDownloadMobileData,
+  ) {
     if (downloadedRecord != null && (isImage || isGif)) isRevealed = true
+    else if (isGif && downloadPrefs.autoPlayGifs) isRevealed = true
+    else if (isImage && (downloadPrefs.autoDownloadImagesWifi || downloadPrefs.autoDownloadMobileData)) {
+      isRevealed = true
+    }
   }
   var showLightbox by remember { mutableStateOf(false) }
   var showVideoPlayer by remember { mutableStateOf(false) }
@@ -1551,23 +1569,28 @@ fun LinkMediaCard(
       media.type.equals("video", ignoreCase = true) ||
         media.mime?.lowercase()?.startsWith("video/") == true
     val sizeText = Formatters.formatBytes(media.sizeBytes).ifBlank { null }
-    val gifSource: Any = localFile ?: safeMediaUrl
-    var gifError by remember(gifSource) { mutableStateOf(false) }
-    var gifLoading by remember(gifSource) { mutableStateOf(!isVideoGif) }
+    val cachedGifFile =
+      remember(safeMediaUrl, localFile, context) {
+        localFile ?: GifStreamCache.peekCachedGifFile(context, safeMediaUrl)
+      }
+    val gifSource: Any = cachedGifFile ?: safeMediaUrl
+    val savedGifs by app.gifRepository.savedGifsFlow.collectAsStateWithLifecycle()
+    val isGifSaved = remember(savedGifs, safeMediaUrl) { savedGifs.any { it.url == safeMediaUrl } }
+    var gifError by remember(safeMediaUrl) { mutableStateOf(false) }
+    var gifLoading by remember(safeMediaUrl, isVideoGif) { mutableStateOf(!isVideoGif) }
     var retryKey by remember(safeMediaUrl) { mutableIntStateOf(0) }
 
     Box(
       modifier =
         modifier
-          .widthIn(min = 200.dp, max = 268.dp)
-          .heightIn(min = 148.dp, max = 250.dp)
+          .widthIn(min = 200.dp, max = 276.dp)
+          .heightIn(min = 120.dp, max = 380.dp)
           .fillMaxWidth()
           .clip(RoundedCornerShape(14.dp))
           .background(Color.Black.copy(alpha = 0.85f))
           .clickable {
             when {
-              isDownloading -> downloadManager.cancelDownload(safeMediaUrl)
-              !isRevealed -> startDownloadAndMaybeOpen(false)
+              !isRevealed -> isRevealed = true
               else -> showLightbox = true
             }
           },
@@ -1576,8 +1599,9 @@ fun LinkMediaCard(
       if (isRevealed) {
         if (isVideoGif) {
           LoopingGifVideoBox(
-            sourceUri = if (localFile != null) Uri.fromFile(localFile) else Uri.parse(safeMediaUrl),
-            modifier = Modifier.fillMaxSize().heightIn(min = 160.dp, max = 240.dp),
+            sourceUrl = safeMediaUrl,
+            localFile = cachedGifFile,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp, max = 380.dp),
             onError = { gifError = true },
           )
         } else {
@@ -1595,16 +1619,16 @@ fun LinkMediaCard(
           AsyncImage(
             model = gifReq,
             contentDescription = media.filename ?: "گیف",
-            contentScale = ContentScale.Crop,
+            contentScale = ContentScale.Fit,
             onState = { st ->
               gifLoading = st is AsyncImagePainter.State.Loading
               gifError = st is AsyncImagePainter.State.Error
             },
-            modifier = Modifier.fillMaxWidth().heightIn(min = 160.dp, max = 240.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp, max = 380.dp),
           )
         }
 
-        if (gifLoading) {
+        if (gifLoading && !isVideoGif) {
           CircularProgressIndicator(
             color = Color.White,
             strokeWidth = 2.5.dp,
@@ -1634,38 +1658,48 @@ fun LinkMediaCard(
           }
         }
       } else {
-        // Blurred/dim placeholder before download
+        // Static thumbnail frame (for video-GIF) or placeholder when autoPlayGifs is disabled
         Box(
-          modifier = Modifier.fillMaxWidth().height(180.dp).background(Color(0xFF1A2230)),
+          modifier = Modifier.fillMaxWidth().height(190.dp).background(Color(0xFF1A2230)),
           contentAlignment = Alignment.Center,
         ) {
-          Box(
-            modifier =
-              Modifier.size(52.dp)
-                .clip(CircleShape)
-                .background(Color.Black.copy(alpha = 0.56f)),
-            contentAlignment = Alignment.Center,
+          if (isVideoGif) {
+            val frameReq =
+              remember(gifSource, context) {
+                ImageRequest.Builder(context)
+                  .data(gifSource)
+                  .videoFrameMillis(500L)
+                  .precision(Precision.INEXACT)
+                  .crossfade(false)
+                  .build()
+              }
+            AsyncImage(
+              model = frameReq,
+              contentDescription = media.filename ?: "پیش‌نمایش گیف",
+              contentScale = ContentScale.Crop,
+              modifier = Modifier.fillMaxSize(),
+            )
+          }
+          Surface(
+            color = Color.Black.copy(alpha = 0.68f),
+            shape = RoundedCornerShape(999.dp),
           ) {
-            if (isDownloading) {
-              val prog = downloadingInfo?.progress ?: 0f
-              CircularProgressIndicator(
-                progress = { prog.coerceIn(0.05f, 1f) },
+            Row(
+              modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+              Text(
+                text = "GIF",
                 color = Color.White,
-                strokeWidth = 2.5.dp,
-                modifier = Modifier.size(44.dp),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
               )
               Icon(
-                imageVector = Icons.Default.Close,
-                contentDescription = "لغو دانلود",
+                imageVector = Icons.Rounded.PlayArrow,
+                contentDescription = "پخش گیف",
                 tint = Color.White,
-                modifier = Modifier.size(20.dp),
-              )
-            } else {
-              Icon(
-                imageVector = Icons.Rounded.Download,
-                contentDescription = "دانلود گیف",
-                tint = Color.White,
-                modifier = Modifier.size(24.dp),
+                modifier = Modifier.size(18.dp),
               )
             }
           }
@@ -1678,13 +1712,58 @@ fun LinkMediaCard(
         shape = RoundedCornerShape(8.dp),
         modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
       ) {
+        val durLabel = media.durationSec?.takeIf { it > 0 }?.let { "${it}s" }
         Text(
-          text = if (sizeText != null) "GIF • $sizeText" else "GIF",
+          text =
+            listOfNotNull("GIF", durLabel, sizeText).joinToString(" • "),
           color = Color.White,
           style = MaterialTheme.typography.labelSmall,
           fontWeight = FontWeight.Bold,
           modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
         )
+      }
+
+      // Compact Save-to-GIFs star button
+      Surface(
+        onClick = {
+          app.gifRepository.saveGifAndSync(
+            repo = app.repository,
+            item =
+              GifItem(
+                id = 0L,
+                url = safeMediaUrl,
+                filename = media.filename.orEmpty(),
+                format = media.format.orEmpty().ifBlank { if (isVideoGif) "mp4" else "gif" },
+                mime = media.mime.orEmpty().ifBlank { if (isVideoGif) "video/mp4" else "image/gif" },
+                sizeBytes = media.sizeBytes ?: 0L,
+                durationSec = media.durationSec ?: 0,
+                isVideo = isVideoGif,
+              ),
+            scope = scope,
+          )
+          Toast.makeText(
+            context,
+            "در گیف‌های شما ذخیره شد ⭐ (ارسال مجدد بدون مصرف حجم)",
+            Toast.LENGTH_SHORT,
+          ).show()
+        },
+        color = Color.Black.copy(alpha = 0.62f),
+        shape = CircleShape,
+        modifier =
+          Modifier.align(Alignment.TopEnd)
+            .padding(4.dp)
+            .minimumInteractiveComponentSize()
+            .size(32.dp)
+            .testTag("gif_card_save_star"),
+      ) {
+        Box(contentAlignment = Alignment.Center) {
+          Icon(
+            imageVector = if (isGifSaved) Icons.Rounded.Star else Icons.Default.StarOutline,
+            contentDescription = if (isGifSaved) "ذخیره‌شده در گیف‌ها" else "ذخیره در گیف‌های من",
+            tint = if (isGifSaved) Color(0xFFFACC15) else Color.White,
+            modifier = Modifier.size(18.dp),
+          )
+        }
       }
     }
   } else if (isImage) {
@@ -1692,19 +1771,18 @@ fun LinkMediaCard(
       var imgLoading by remember(safeMediaUrl) { mutableStateOf(true) }
       var imgError by remember(safeMediaUrl) { mutableStateOf(false) }
       var retryKey by remember(safeMediaUrl) { mutableIntStateOf(0) }
-      val dataBitmap = rememberDataUriImageBitmap(safeMediaUrl, maxDim = 512)
+      val dataBitmap = rememberDataUriImageBitmap(safeMediaUrl, maxDim = 768)
       val density = LocalDensity.current
-      val targetWidthPx = remember(density) { with(density) { 276.dp.roundToPx() }.coerceIn(240, 960) }
-      val targetHeightPx = remember(density) { with(density) { 290.dp.roundToPx() }.coerceIn(200, 860) }
+      val targetWidthPx = remember(density) { with(density) { 276.dp.roundToPx() }.coerceIn(240, 1080) }
 
       Box(
         modifier =
           modifier
-            .widthIn(min = 210.dp, max = 276.dp)
-            .heightIn(min = 160.dp, max = 290.dp)
+            .widthIn(min = 180.dp, max = 276.dp)
+            .heightIn(min = 84.dp, max = 440.dp)
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .background(Color.Black.copy(alpha = 0.14f))
             .clickable { if (localFile != null || dataBitmap != null || !imgError) showLightbox = true },
         contentAlignment = Alignment.Center,
       ) {
@@ -1712,16 +1790,17 @@ fun LinkMediaCard(
           Image(
             bitmap = dataBitmap,
             contentDescription = media.filename ?: "تصویر",
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 160.dp, max = 280.dp),
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.fillMaxWidth().heightIn(max = 440.dp),
           )
         } else {
           val modelData: Any = localFile ?: safeMediaUrl
           val mediaReq =
-            remember(modelData, retryKey, context, targetWidthPx, targetHeightPx) {
+            remember(modelData, retryKey, context, targetWidthPx) {
               ImageRequest.Builder(context)
                 .data(modelData)
-                .size(targetWidthPx, targetHeightPx)
+                .size(coil.size.Size(targetWidthPx, coil.size.Dimension.Undefined))
+                .scale(coil.size.Scale.FIT)
                 .precision(Precision.INEXACT)
                 .crossfade(false)
                 .setParameter("retry_key", retryKey)
@@ -1730,7 +1809,7 @@ fun LinkMediaCard(
           AsyncImage(
             model = mediaReq,
             contentDescription = media.filename ?: "تصویر",
-            contentScale = ContentScale.Crop,
+            contentScale = ContentScale.Fit,
             onState = { st ->
               imgLoading = st is AsyncImagePainter.State.Loading
               imgError = st is AsyncImagePainter.State.Error
@@ -1738,7 +1817,7 @@ fun LinkMediaCard(
                 Log.w("CardinalMedia", "Failed to load media ($safeMediaUrl): ${st.result.throwable.message}")
               }
             },
-            modifier = Modifier.fillMaxWidth().heightIn(min = 160.dp, max = 280.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(max = 440.dp),
           )
         }
 
@@ -2289,26 +2368,44 @@ fun LinkMediaCard(
 
   if (showLightbox) {
     val activeRec = downloadedRecord
+    val isVideoGifForLightbox =
+      isGif &&
+        (media.type.equals("video", ignoreCase = true) ||
+          media.mime?.lowercase()?.startsWith("video/") == true)
+    val cachedForLightbox =
+      remember(safeMediaUrl, localFile, context) {
+        localFile ?: if (isVideoGifForLightbox) GifStreamCache.peekCachedGifFile(context, safeMediaUrl) else null
+      }
     MediaLightboxDialog(
       url = safeMediaUrl,
       localFilePath = activeRec?.localPath,
+      localFile = cachedForLightbox,
       title = media.filename ?: if (isGif) "گیف" else "تصویر",
       isGif = isGif,
+      isVideoGif = isVideoGifForLightbox,
       onSaveGif =
         if (isGif) {
           {
-            app.gifRepository.saveGif(
-              GifItem(
-                id = "saved_${safeMediaUrl.hashCode()}",
-                url = safeMediaUrl,
-                previewUrl = safeMediaUrl,
-                title = media.filename.orEmpty(),
-                isVideo =
-                  media.type.equals("video", ignoreCase = true) ||
-                    media.mime?.lowercase()?.startsWith("video/") == true,
-              )
+            app.gifRepository.saveGifAndSync(
+              repo = app.repository,
+              item =
+                GifItem(
+                  id = 0L,
+                  url = safeMediaUrl,
+                  filename = media.filename.orEmpty(),
+                  format = media.format.orEmpty().ifBlank { if (isVideoGifForLightbox) "mp4" else "gif" },
+                  mime = media.mime.orEmpty().ifBlank { if (isVideoGifForLightbox) "video/mp4" else "image/gif" },
+                  sizeBytes = media.sizeBytes ?: 0L,
+                  durationSec = media.durationSec ?: 0,
+                  isVideo = isVideoGifForLightbox,
+                ),
+              scope = scope,
             )
-            Toast.makeText(context, "در گیف‌های من ذخیره شد ⭐", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+              context,
+              "در گیف‌های شما ذخیره شد ⭐ (ارسال مجدد بدون مصرف حجم)",
+              Toast.LENGTH_SHORT,
+            ).show()
           }
         } else null,
       onDismiss = { showLightbox = false },
@@ -2366,13 +2463,35 @@ fun LinkMediaCard(
 
 @Composable
 fun LoopingGifVideoBox(
-  sourceUri: Uri,
+  sourceUrl: String,
+  localFile: File? = null,
   modifier: Modifier = Modifier,
   onError: () -> Unit = {},
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
+  var resolvedFile by remember(sourceUrl, localFile) {
+    mutableStateOf(localFile ?: GifStreamCache.peekCachedGifFile(context, sourceUrl))
+  }
+  var loadFailed by remember(sourceUrl) { mutableStateOf(false) }
+  var videoAspect by remember(sourceUrl) { mutableFloatStateOf(4f / 3f) }
   var playerRef by remember { mutableStateOf<MediaPlayer?>(null) }
+  var isPrepared by remember(sourceUrl, resolvedFile?.absolutePath) { mutableStateOf(false) }
+
+  LaunchedEffect(sourceUrl, localFile) {
+    if (localFile != null && localFile.exists()) {
+      resolvedFile = localFile
+      return@LaunchedEffect
+    }
+    if (resolvedFile != null && resolvedFile!!.exists()) return@LaunchedEffect
+    val fetched = GifStreamCache.resolveCachedGifFile(context, sourceUrl)
+    if (fetched != null && fetched.exists()) {
+      resolvedFile = fetched
+    } else {
+      loadFailed = true
+      onError()
+    }
+  }
 
   DisposableEffect(lifecycleOwner, playerRef) {
     val obs = LifecycleEventObserver { _, event ->
@@ -2380,7 +2499,7 @@ fun LoopingGifVideoBox(
       runCatching {
         when (event) {
           Lifecycle.Event.ON_PAUSE -> if (mp.isPlaying) mp.pause()
-          Lifecycle.Event.ON_RESUME -> if (!mp.isPlaying) mp.start()
+          Lifecycle.Event.ON_RESUME -> if (!mp.isPlaying && isPrepared) mp.start()
           else -> Unit
         }
       }
@@ -2389,54 +2508,90 @@ fun LoopingGifVideoBox(
     onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
   }
 
-  AndroidView(
-    modifier = modifier,
-    factory = { ctx ->
-      TextureView(ctx).apply {
-        surfaceTextureListener =
-          object : TextureView.SurfaceTextureListener {
-            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
-              runCatching {
-                val mp =
-                  MediaPlayer().apply {
-                    setSurface(Surface(surface))
-                    setDataSource(ctx, sourceUri)
-                    isLooping = true
-                    setVolume(0f, 0f)
-                    setOnPreparedListener { it.start() }
-                    setOnErrorListener { _, _, _ ->
+  val targetFile = resolvedFile
+  Box(
+    modifier = modifier.aspectRatio(videoAspect),
+    contentAlignment = Alignment.Center,
+  ) {
+    if (targetFile != null && targetFile.exists() && !loadFailed) {
+      val uri = remember(targetFile.absolutePath) { Uri.fromFile(targetFile) }
+      key(targetFile.absolutePath) {
+        AndroidView(
+          modifier = Modifier.fillMaxSize(),
+          factory = { ctx ->
+            TextureView(ctx).apply {
+              surfaceTextureListener =
+                object : TextureView.SurfaceTextureListener {
+                  override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
+                    runCatching {
+                      val mp =
+                        MediaPlayer().apply {
+                          setSurface(Surface(surface))
+                          setDataSource(ctx, uri)
+                          isLooping = true
+                          setVolume(0f, 0f)
+                          setOnVideoSizeChangedListener { _, vw, vh ->
+                            if (vw > 0 && vh > 0) {
+                              videoAspect = (vw.toFloat() / vh.toFloat()).coerceIn(0.55f, 2.2f)
+                            }
+                          }
+                          setOnPreparedListener {
+                            if (it.videoWidth > 0 && it.videoHeight > 0) {
+                              videoAspect = (it.videoWidth.toFloat() / it.videoHeight.toFloat()).coerceIn(0.55f, 2.2f)
+                            }
+                            isPrepared = true
+                            it.start()
+                          }
+                          setOnErrorListener { _, _, _ ->
+                            loadFailed = true
+                            onError()
+                            true
+                          }
+                          prepareAsync()
+                        }
+                      playerRef = mp
+                    }.onFailure {
+                      loadFailed = true
                       onError()
-                      true
                     }
-                    prepareAsync()
                   }
-                playerRef = mp
-              }.onFailure { onError() }
+
+                  override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) = Unit
+
+                  override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                    runCatching {
+                      playerRef?.stop()
+                      playerRef?.release()
+                    }
+                    playerRef = null
+                    isPrepared = false
+                    return true
+                  }
+
+                  override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                }
             }
-
-            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) = Unit
-
-            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-              runCatching {
-                playerRef?.stop()
-                playerRef?.release()
-              }
-              playerRef = null
-              return true
+          },
+          onRelease = {
+            runCatching {
+              playerRef?.stop()
+              playerRef?.release()
             }
+            playerRef = null
+            isPrepared = false
+          },
+        )
+      }
+    }
 
-            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
-          }
-      }
-    },
-    onRelease = {
-      runCatching {
-        playerRef?.stop()
-        playerRef?.release()
-      }
-      playerRef = null
-    },
-  )
+    if (!loadFailed && !isPrepared) {
+      CircularProgressIndicator(
+        color = Color.White,
+        strokeWidth = 2.2.dp,
+        modifier = Modifier.size(26.dp),
+      )
+    }
+  }
 }
 
 @Composable
@@ -2536,9 +2691,11 @@ fun MediaLightboxDialog(
   onCopyLink: () -> Unit,
   onOpenExternal: () -> Unit,
   localFilePath: String? = null,
+  localFile: File? = null,
   onSaveToGallery: (() -> Unit)? = null,
   onShare: (() -> Unit)? = null,
   isGif: Boolean = false,
+  isVideoGif: Boolean = false,
   onSaveGif: (() -> Unit)? = null,
 ) {
   var scale by remember { mutableFloatStateOf(1f) }
@@ -2625,11 +2782,28 @@ fun MediaLightboxDialog(
                 translationY = offset.y + dismissDragY
               },
           )
-        } else {
-          val localFile = remember(localFilePath) {
-            localFilePath?.let { File(it) }?.takeIf { it.exists() }
+        } else if (isGif && isVideoGif) {
+          lightboxLoading = false
+          val resolvedLocal = remember(localFilePath, localFile) {
+            localFile ?: localFilePath?.let { File(it) }?.takeIf { it.exists() }
           }
-          val modelData: Any = localFile ?: url
+          LoopingGifVideoBox(
+            sourceUrl = url,
+            localFile = resolvedLocal,
+            modifier =
+              Modifier.fillMaxWidth().graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                translationX = offset.x
+                translationY = offset.y + dismissDragY
+              },
+            onError = { lightboxError = true },
+          )
+        } else {
+          val resolvedLocal = remember(localFilePath, localFile) {
+            localFile ?: localFilePath?.let { File(it) }?.takeIf { it.exists() }
+          }
+          val modelData: Any = resolvedLocal ?: url
           val lightboxReq =
             remember(modelData, isGif, context) {
               ImageRequest.Builder(context)

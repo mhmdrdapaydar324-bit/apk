@@ -1041,6 +1041,7 @@ data class SendMessageRequest(
   @Json(name = "message_type") val messageType: String = "text",
   val body: String? = null,
   @Json(name = "media_url") val mediaUrl: String? = null,
+  @Json(name = "media_type") val mediaType: String? = null,
   @Json(name = "media_filename") val mediaFilename: String? = null,
   @Json(name = "media_size_bytes") val mediaSizeBytes: Long? = null,
   @Json(name = "is_voice") val isVoice: Boolean? = null,
@@ -1263,4 +1264,47 @@ data class PollVotersWrapperDto(
   @Json(name = "options") val options: List<PollOptionVotersDto> = emptyList(),
   val voters: Map<String, List<PollVoterDto>> = emptyMap(),
 )
+
+// ==================== v3.7.4 Saved GIFs Sync DTOs ====================
+
+@JsonClass(generateAdapter = true)
+data class SavedGifDto(
+  val id: Long = 0L,
+  @Json(name = "media_url") val mediaUrl: String = "",
+  @Json(name = "media_filename") val mediaFilename: String? = null,
+  @Json(name = "media_format") val mediaFormat: String? = null,
+  @Json(name = "media_mime") val mediaMime: String? = null,
+  @Json(name = "media_size_bytes") val mediaSizeBytes: Long? = null,
+  @Json(name = "duration_sec") val durationSec: Int? = null,
+  @Json(name = "is_video") val isVideo: Boolean = false,
+  @Json(name = "created_at") val createdAt: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class SavedGifsResponse(
+  val gifs: List<SavedGifDto> = emptyList(),
+)
+
+@JsonClass(generateAdapter = true)
+data class SaveGifResponse(
+  val gif: SavedGifDto? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class SaveGifRequest(
+  @Json(name = "media_url") val mediaUrl: String,
+  @Json(name = "media_filename") val mediaFilename: String? = null,
+  @Json(name = "media_format") val mediaFormat: String? = null,
+  @Json(name = "media_mime") val mediaMime: String? = null,
+  @Json(name = "media_size_bytes") val mediaSizeBytes: Long? = null,
+  @Json(name = "duration_sec") val durationSec: Int? = null,
+  @Json(name = "is_video") val isVideo: Boolean = false,
+)
+
+@JsonClass(generateAdapter = true)
+data class DeleteGifRequest(
+  val id: Long? = null,
+  @Json(name = "media_url") val mediaUrl: String? = null,
+)
+
 

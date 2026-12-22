@@ -198,6 +198,7 @@ fun DownloadsManagerSheet(
   onSetAutoMobileData: (Boolean) -> Unit,
   onSetAutoMaxMb: (Int) -> Unit,
   onSetRetentionDays: (Int) -> Unit,
+  onSetAutoPlayGifs: (Boolean) -> Unit = {},
   onClearHeavyAvatars: () -> Unit,
   onSummaryChanged: (StorageSummary) -> Unit,
   onDismiss: () -> Unit,
@@ -495,6 +496,11 @@ fun DownloadsManagerSheet(
             title = "اجازه دانلود خودکار روی اینترنت همراه",
             checked = downloadPrefs.autoDownloadMobileData,
             onCheckedChange = onSetAutoMobileData,
+          )
+          TogglePrefRow(
+            title = "پخش خودکار گیف‌ها (تکرارشونده و بی‌صدا)",
+            checked = downloadPrefs.autoPlayGifs,
+            onCheckedChange = onSetAutoPlayGifs,
           )
           Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(

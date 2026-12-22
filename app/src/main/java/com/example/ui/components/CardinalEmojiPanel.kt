@@ -5,12 +5,10 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldState
@@ -44,13 +42,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import coil.request.repeatCount
+import coil.request.videoFrameMillis
 import coil.size.Precision
 import com.example.CardinalApplication
+import com.example.data.local.DownloadPreferences
 import com.example.data.media.GifItem
+import com.example.data.media.GifStreamCache
 import com.example.ui.theme.LocalCardinalColors
 import java.text.BreakIterator
 import java.util.Locale
-import kotlinx.coroutines.delay
 
 private enum class EmojiPanelMode {
   EMOJI,
@@ -62,21 +62,6 @@ private data class EmojiCategory(
   val icon: String,
   val label: String,
   val emojis: List<String>,
-)
-
-private data class GifCategoryFilter(
-  val id: String,
-  val label: String,
-)
-
-private val GIF_CATEGORIES = listOf(
-  GifCategoryFilter("all", "همه"),
-  GifCategoryFilter("saved", "⭐ ذخیره‌شده"),
-  GifCategoryFilter("laugh", "😂 خنده"),
-  GifCategoryFilter("love", "❤️ عشق"),
-  GifCategoryFilter("ok", "👍 تایید"),
-  GifCategoryFilter("react", "😮 واکنش"),
-  GifCategoryFilter("cute", "🐱 بامزه"),
 )
 
 private val EMOJI_CATEGORIES = listOf(
@@ -268,26 +253,26 @@ fun CardinalEmojiPanel(
   val context = LocalContext.current
   val app = remember(context) { context.applicationContext as CardinalApplication }
   val gifRepo = app.gifRepository
+  val scope = rememberCoroutineScope()
+
   val savedGifs by gifRepo.savedGifsFlow.collectAsStateWithLifecycle()
+  val isSyncing by gifRepo.isSyncingFlow.collectAsStateWithLifecycle()
+  val downloadPrefs by
+    app.repository.prefs.downloadPreferencesFlow.collectAsStateWithLifecycle(
+      initialValue = DownloadPreferences()
+    )
 
   var panelMode by remember { mutableStateOf(EmojiPanelMode.EMOJI) }
   var selectedCategoryId by remember {
     mutableStateOf(if (recentEmojis.size >= 8) "recent" else "smileys")
   }
-  var gifCategory by remember { mutableStateOf("all") }
   var gifSearchQuery by remember { mutableStateOf("") }
-  var onlineResults by remember { mutableStateOf<List<GifItem>>(emptyList()) }
   var gifPendingDelete by remember { mutableStateOf<GifItem?>(null) }
 
-  LaunchedEffect(panelMode, gifSearchQuery) {
-    if (panelMode != EmojiPanelMode.GIF) return@LaunchedEffect
-    val q = gifSearchQuery.trim()
-    if (q.length < 2) {
-      onlineResults = emptyList()
-      return@LaunchedEffect
+  LaunchedEffect(panelMode) {
+    if (panelMode == EmojiPanelMode.GIF) {
+      gifRepo.syncFromServer(app.repository)
     }
-    delay(350L)
-    onlineResults = gifRepo.searchOnlineGifs(q)
   }
 
   val activeCategory = remember(selectedCategoryId) {
@@ -304,23 +289,16 @@ fun CardinalEmojiPanel(
   }
 
   val displayedGifs =
-    remember(gifCategory, gifSearchQuery, savedGifs, onlineResults) {
+    remember(gifSearchQuery, savedGifs) {
       val q = gifSearchQuery.trim().lowercase(Locale.ROOT)
-      val base =
-        when (gifCategory) {
-          "saved" -> savedGifs
-          "all" -> (savedGifs + gifRepo.curatedGifs + onlineResults).distinctBy { it.url }
-          else -> gifRepo.curatedGifs.filter { it.category == gifCategory }
-        }
       if (q.isEmpty()) {
-        base
+        savedGifs
       } else {
-        val localFiltered =
-          base.filter { item ->
-            item.title.lowercase(Locale.ROOT).contains(q) ||
-              item.tags.any { it.lowercase(Locale.ROOT).contains(q) }
-          }
-        (localFiltered + onlineResults).distinctBy { it.url }
+        savedGifs.filter { item ->
+          item.filename.lowercase(Locale.ROOT).contains(q) ||
+            item.format.lowercase(Locale.ROOT).contains(q) ||
+            item.url.lowercase(Locale.ROOT).contains(q)
+        }
       }
     }
 
@@ -335,7 +313,6 @@ fun CardinalEmojiPanel(
     HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
 
     if (panelMode == EmojiPanelMode.EMOJI) {
-      // Compact category strip + prominent GIF button + Backspace button
       Row(
         modifier = Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -433,7 +410,7 @@ fun CardinalEmojiPanel(
         }
       }
     } else {
-      // GIF Panel Mode
+      // Saved GIFs Mode (Zero-Reupload, synced with /api/v1/gifs)
       CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         Row(
           modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
@@ -479,7 +456,7 @@ fun CardinalEmojiPanel(
               Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                 if (gifSearchQuery.isEmpty()) {
                   Text(
-                    text = "جست‌وجوی گیف...",
+                    text = "فیلتر گیف‌های من...",
                     fontSize = 12.sp,
                     color = extColors.textDim,
                     maxLines = 1,
@@ -498,12 +475,11 @@ fun CardinalEmojiPanel(
               if (gifSearchQuery.isNotEmpty()) {
                 Icon(
                   imageVector = Icons.Rounded.Close,
-                  contentDescription = "پاک کردن جست‌وجو",
+                  contentDescription = "پاک کردن فیلتر",
                   tint = extColors.textSecondary,
                   modifier =
                     Modifier.size(16.dp).clickable {
                       gifSearchQuery = ""
-                      onlineResults = emptyList()
                     },
                 )
               }
@@ -526,7 +502,7 @@ fun CardinalEmojiPanel(
             ) {
               Icon(
                 imageVector = Icons.Rounded.Add,
-                contentDescription = "افزودن گیف از گوشی",
+                contentDescription = "افزودن گیف یا ویدیو زیر ۲۰ ثانیه",
                 tint = Color.White,
                 modifier = Modifier.size(14.dp),
               )
@@ -540,38 +516,30 @@ fun CardinalEmojiPanel(
           }
         }
 
-        // Category chips
+        // Compact header strip describing saved GIFs
         Row(
-          modifier =
-            Modifier.fillMaxWidth()
-              .horizontalScroll(rememberScrollState())
-              .padding(horizontal = 8.dp, vertical = 2.dp),
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp),
           verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-          GIF_CATEGORIES.forEach { cat ->
-            val selected = gifCategory == cat.id
-            Surface(
-              shape = RoundedCornerShape(999.dp),
-              color = if (selected) extColors.accentSoft else extColors.groupedBackground,
-              border =
-                BorderStroke(
-                  0.6.dp,
-                  if (selected) extColors.accent.copy(alpha = 0.5f) else extColors.cardBorder,
-                ),
-              modifier =
-                Modifier.clip(RoundedCornerShape(999.dp))
-                  .clickable { gifCategory = cat.id }
-                  .testTag("gif_cat_${cat.id}"),
-            ) {
-              Text(
-                text = cat.label,
-                fontSize = 11.sp,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                color = if (selected) extColors.accentText else extColors.textSecondary,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-              )
-            }
+          Text(
+            text = "⭐ گیف‌های ذخیره‌شده من (${savedGifs.size})",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = extColors.textSecondary,
+          )
+          if (isSyncing) {
+            CircularProgressIndicator(
+              modifier = Modifier.size(13.dp),
+              strokeWidth = 1.6.dp,
+              color = extColors.accent,
+            )
+          } else {
+            Text(
+              text = "نگه‌داشتن = حذف",
+              fontSize = 10.sp,
+              color = extColors.textDim,
+            )
           }
         }
 
@@ -579,7 +547,7 @@ fun CardinalEmojiPanel(
 
         if (displayedGifs.isEmpty()) {
           Box(
-            modifier = Modifier.weight(1f).fillMaxWidth().padding(16.dp),
+            modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
             contentAlignment = Alignment.Center,
           ) {
             Column(
@@ -588,13 +556,22 @@ fun CardinalEmojiPanel(
             ) {
               Text(
                 text =
-                  if (gifCategory == "saved") "هنوز گیفی ذخیره نکرده‌اید"
-                  else "گیفی پیدا نشد",
+                  if (savedGifs.isEmpty()) {
+                    "هنوز گیفی ذخیره نکرده‌اید.\nمی‌توانید ویدیوهای زیر ۲۰ ثانیه یا فایل گیف را از دکمه «+ گیف» یا گالری ارسال کنید، یا گیف‌های دریافتی را ذخیره نمایید تا ارسال مجدد بدون مصرف حجم انجام شود."
+                  } else {
+                    "گیفی با این عبارت در لیست شما پیدا نشد."
+                  },
                 style = MaterialTheme.typography.bodySmall,
                 color = extColors.textSecondary,
+                textAlign = TextAlign.Center,
               )
-              TextButton(onClick = onPickLocalGif) {
-                Text("انتخاب گیف از گوشی")
+              if (savedGifs.isEmpty()) {
+                TextButton(
+                  onClick = onPickLocalGif,
+                  modifier = Modifier.testTag("gif_empty_pick_button"),
+                ) {
+                  Text("انتخاب ویدیو یا گیف از گوشی")
+                }
               }
             }
           }
@@ -608,16 +585,23 @@ fun CardinalEmojiPanel(
           ) {
             items(
               items = displayedGifs,
-              key = { "${gifCategory}_${it.url}" },
+              key = { it.url },
               contentType = { "gif" },
             ) { item ->
-              val isSaved = remember(savedGifs, item.url) { savedGifs.any { it.url == item.url } }
+              val cachedFile = remember(item.url, context) { GifStreamCache.peekCachedGifFile(context, item.url) }
               val previewModel =
-                remember(item.previewUrl, context) {
+                remember(item.url, item.isVideo, cachedFile, downloadPrefs.autoPlayGifs, context) {
+                  val dataSource: Any = cachedFile ?: item.url
                   ImageRequest.Builder(context)
-                    .data(item.previewUrl.ifBlank { item.url })
+                    .data(dataSource)
+                    .apply {
+                      if (item.isVideo) {
+                        videoFrameMillis(400L)
+                      } else {
+                        repeatCount(if (downloadPrefs.autoPlayGifs) -1 else 0)
+                      }
+                    }
                     .allowHardware(false)
-                    .repeatCount(-1)
                     .precision(Precision.INEXACT)
                     .crossfade(false)
                     .build()
@@ -630,23 +614,25 @@ fun CardinalEmojiPanel(
                     .background(extColors.groupedBackground)
                     .combinedClickable(
                       onClick = { onGifSelected(item) },
-                      onLongClick = { if (isSaved) gifPendingDelete = item },
+                      onLongClick = { gifPendingDelete = item },
                     )
                     .testTag("gif_grid_item"),
               ) {
                 AsyncImage(
                   model = previewModel,
-                  contentDescription = item.title.ifBlank { "گیف" },
+                  contentDescription = item.filename.ifBlank { "گیف ذخیره‌شده" },
                   contentScale = ContentScale.Crop,
                   modifier = Modifier.fillMaxSize(),
                 )
                 Surface(
-                  color = Color.Black.copy(alpha = 0.56f),
+                  color = Color.Black.copy(alpha = 0.58f),
                   shape = RoundedCornerShape(6.dp),
                   modifier = Modifier.align(Alignment.TopStart).padding(4.dp),
                 ) {
                   Text(
-                    text = if (isSaved) "★ GIF" else "GIF",
+                    text =
+                      if (item.durationSec > 0) "GIF · ${item.durationSec}s"
+                      else "GIF",
                     color = Color.White,
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Bold,
@@ -702,11 +688,11 @@ fun CardinalEmojiPanel(
     AlertDialog(
       onDismissRequest = { gifPendingDelete = null },
       title = { Text("حذف گیف ذخیره‌شده") },
-      text = { Text("این گیف از فهرست گیف‌های ذخیره‌شده شما حذف شود؟") },
+      text = { Text("این گیف از فهرست گیف‌های ذخیره‌شده شما (روی گوشی و سرور) حذف شود؟") },
       confirmButton = {
         TextButton(
           onClick = {
-            gifRepo.removeSavedGif(deleteTarget.url)
+            gifRepo.removeGifAndSync(app.repository, deleteTarget.url, scope)
             gifPendingDelete = null
           }
         ) {

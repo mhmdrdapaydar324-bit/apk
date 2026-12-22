@@ -445,5 +445,19 @@ interface CardinalApiService {
   suspend fun resolveUsername(
     @Path("username") username: String
   ): Response<ApiEnvelope<ResolveResponseDto>>
+
+  // Saved GIFs Sync (Zero-Reupload)
+  @GET("gifs")
+  suspend fun listSavedGifs(): Response<ApiEnvelope<SavedGifsResponse>>
+
+  @POST("gifs")
+  suspend fun saveGif(
+    @Body body: SaveGifRequest
+  ): Response<ApiEnvelope<SaveGifResponse>>
+
+  @POST("gifs/delete")
+  suspend fun deleteSavedGif(
+    @Body body: DeleteGifRequest
+  ): Response<ApiEnvelope<GenericActionResponseDto>>
 }
 

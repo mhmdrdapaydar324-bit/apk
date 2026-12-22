@@ -1209,6 +1209,10 @@ class MainViewModel(
     viewModelScope.launch { repo.prefs.setDownloadRetentionDays(days) }
   }
 
+  fun setAutoPlayGifs(enabled: Boolean) {
+    viewModelScope.launch { repo.prefs.setAutoPlayGifs(enabled) }
+  }
+
   fun saveImeHeightPx(heightPx: Int) {
     viewModelScope.launch { repo.prefs.saveImeHeightPx(heightPx) }
   }

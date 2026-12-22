@@ -1431,6 +1431,7 @@ fun ProfileAndSettingsScreen(
       onSetAutoMobileData = { mainViewModel.setAutoDownloadMobileData(it) },
       onSetAutoMaxMb = { mainViewModel.setAutoDownloadMaxMb(it) },
       onSetRetentionDays = { mainViewModel.setDownloadRetentionDays(it) },
+      onSetAutoPlayGifs = { mainViewModel.setAutoPlayGifs(it) },
       onClearHeavyAvatars = { mainViewModel.clearHeavyAvatarsRecord() },
       onSummaryChanged = { storageSummary = it },
       onDismiss = { showDownloadsManagerSheet = false },

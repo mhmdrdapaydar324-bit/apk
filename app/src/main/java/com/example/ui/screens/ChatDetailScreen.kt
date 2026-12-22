@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -399,12 +400,35 @@ fun ChatDetailScreen(
   val localGifPicker =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
       if (uri != null) {
+        val mime = context.contentResolver.getType(uri).orEmpty()
+        val isVideo = mime.startsWith("video/", ignoreCase = true)
+        if (isVideo) {
+          val durationMs =
+            runCatching {
+              val retriever = MediaMetadataRetriever()
+              try {
+                retriever.setDataSource(context, uri)
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+              } finally {
+                runCatching { retriever.release() }
+              }
+            }.getOrDefault(0L)
+          if (durationMs >= 20_000L) {
+            Toast.makeText(
+              context,
+              "ویدیوی انتخاب‌شده باید کمتر از ۲۰ ثانیه باشد.",
+              Toast.LENGTH_SHORT,
+            ).show()
+            return@rememberLauncherForActivityResult
+          }
+        }
         viewModel.enqueueMediaUpload(
           context = context,
           uri = uri,
           caption = null,
           chatTitle = chat?.let { Formatters.chatDisplayTitle(it) },
           sendAsFile = false,
+          sendAsGif = isVideo,
         )
         if (state.searchResults == null) {
           scope.launch { listState.animateScrollToItem(0) }
@@ -1809,7 +1833,7 @@ fun ChatDetailScreen(
               }
             },
             onPickLocalGif = {
-              runCatching { localGifPicker.launch(arrayOf("image/gif")) }
+              runCatching { localGifPicker.launch(arrayOf("video/*", "image/gif")) }
                 .onFailure {
                   Toast.makeText(context, "باز کردن انتخابگر گیف امکان‌پذیر نشد.", Toast.LENGTH_SHORT).show()
                 }
@@ -2787,13 +2811,14 @@ fun ChatDetailScreen(
           scope.launch { listState.animateScrollToItem(0) }
         }
       },
-      onEnqueueUploads = { uris, caption, sendAsFile, isSilent ->
+      onEnqueueUploads = { uris, caption, sendAsFile, sendAsGif, isSilent ->
         viewModel.enqueueMultipleMediaUploads(
           context = context,
           uris = uris,
           caption = caption,
           chatTitle = chat?.let { Formatters.chatDisplayTitle(it) },
           sendAsFile = sendAsFile,
+          sendAsGif = sendAsGif,
           forceSilent = isSilent,
         )
         if (state.searchResults == null) {
@@ -3168,6 +3193,9 @@ fun ChatDetailScreen(
               if (menuMsg.media?.isGifMedia == true) {
                 val gifMedia = menuMsg.media
                 val safeGifUrl = Formatters.resolveMediaUrl(gifMedia.url) ?: gifMedia.url
+                val isVidGif =
+                  gifMedia.type.equals("video", ignoreCase = true) ||
+                    gifMedia.mime?.lowercase()?.startsWith("video/") == true
                 if (hasPrev) HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
                 hasPrev = true
                 MessageMenuActionRow(
@@ -3177,18 +3205,26 @@ fun ChatDetailScreen(
                   onClick = {
                     selectedMessageForMenu = null
                     val app = context.applicationContext as CardinalApplication
-                    app.gifRepository.saveGif(
-                      GifItem(
-                        id = "saved_${safeGifUrl.hashCode()}",
-                        url = safeGifUrl,
-                        previewUrl = safeGifUrl,
-                        title = gifMedia.filename.orEmpty(),
-                        isVideo =
-                          gifMedia.type.equals("video", ignoreCase = true) ||
-                            gifMedia.mime?.lowercase()?.startsWith("video/") == true,
-                      )
+                    app.gifRepository.saveGifAndSync(
+                      repo = app.repository,
+                      item =
+                        GifItem(
+                          id = 0L,
+                          url = safeGifUrl,
+                          filename = gifMedia.filename.orEmpty(),
+                          format = gifMedia.format.orEmpty().ifBlank { if (isVidGif) "mp4" else "gif" },
+                          mime = gifMedia.mime.orEmpty().ifBlank { if (isVidGif) "video/mp4" else "image/gif" },
+                          sizeBytes = gifMedia.sizeBytes ?: 0L,
+                          durationSec = gifMedia.durationSec ?: 0,
+                          isVideo = isVidGif,
+                        ),
+                      scope = scope,
                     )
-                    Toast.makeText(context, "در گیف‌های من ذخیره شد ⭐", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                      context,
+                      "در گیف‌های شما ذخیره شد ⭐ (ارسال مجدد بدون مصرف حجم)",
+                      Toast.LENGTH_SHORT,
+                    ).show()
                   },
                 )
               }
