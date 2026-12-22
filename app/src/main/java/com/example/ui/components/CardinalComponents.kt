@@ -29,15 +29,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -1070,6 +1075,372 @@ fun CardinalSoftTextField(
         color = MaterialTheme.colorScheme.error,
         modifier = Modifier.padding(horizontal = 6.dp),
       )
+    }
+  }
+}
+
+private val UPLOADING_DEFAULT_WAVEFORM =
+  listOf(22, 35, 58, 42, 75, 62, 38, 84, 52, 40, 68, 90, 56, 30, 48, 72, 60, 44, 80, 50, 34, 66, 78, 46, 28, 54, 40, 24)
+
+/**
+ * Optimistic uploading media/voice bubble with circular progress ring, cancel (X), and retry/discard states.
+ */
+@Composable
+fun UploadingMediaBubbleCard(
+  uploadState: com.example.ui.viewmodel.PendingMediaUploadState,
+  textColor: Color = MaterialTheme.colorScheme.onSurface,
+  metaColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+  isInOutgoingBubble: Boolean = true,
+  onCancel: () -> Unit,
+  onRetry: () -> Unit,
+  onDiscard: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val context = LocalContext.current
+  val extColors = LocalCardinalColors.current
+  val isVisual = uploadState.messageType == "image_link" || uploadState.messageType == "video_link"
+  val isVideo = uploadState.messageType == "video_link"
+  val animatedProgress by
+    animateFloatAsState(
+      targetValue = uploadState.progress.coerceIn(0.03f, 1f),
+      animationSpec = tween(durationMillis = 120),
+      label = "uploadProgressAnim",
+    )
+  val pct = (uploadState.progress.coerceIn(0f, 1f) * 100f).toInt()
+  val pctLabel =
+    if (uploadState.progress >= 0.99f) "در حال ثبت..."
+    else "${Formatters.formatInt(pct)}٪"
+  val sizeText = Formatters.formatBytes(uploadState.sizeBytes.takeIf { it > 0L })
+
+  if (isVisual) {
+    val density = LocalDensity.current
+    val targetPx = remember(density) { with(density) { 260.dp.roundToPx() }.coerceIn(240, 640) }
+    val modelData: Any? = uploadState.localUri ?: uploadState.localFile
+    val imgReq =
+      remember(modelData, context, targetPx) {
+        modelData?.let {
+          ImageRequest.Builder(context)
+            .data(it)
+            .size(targetPx, targetPx)
+            .precision(Precision.INEXACT)
+            .crossfade(false)
+            .build()
+        }
+      }
+
+    Box(
+      modifier =
+        modifier
+          .fillMaxWidth()
+          .height(230.dp)
+          .clip(RoundedCornerShape(14.dp))
+          .background(if (extColors.isDark) Color(0xFF1A2230) else Color(0xFFDCE3EC)),
+      contentAlignment = Alignment.Center,
+    ) {
+      if (imgReq != null) {
+        AsyncImage(
+          model = imgReq,
+          contentDescription = uploadState.filename,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier.fillMaxSize(),
+        )
+      } else {
+        Icon(
+          imageVector = if (isVideo) Icons.Rounded.Videocam else Icons.Default.Image,
+          contentDescription = null,
+          tint = Color.White.copy(alpha = 0.7f),
+          modifier = Modifier.size(44.dp),
+        )
+      }
+
+      // Soft dark scrim for readable progress ring & cancel icon
+      Box(
+        modifier =
+          Modifier.fillMaxSize()
+            .background(Color.Black.copy(alpha = if (uploadState.isFailed) 0.52f else 0.34f))
+      )
+
+      if (isVideo) {
+        Row(
+          modifier =
+            Modifier.align(Alignment.TopStart)
+              .padding(8.dp)
+              .clip(RoundedCornerShape(8.dp))
+              .background(Color.Black.copy(alpha = 0.58f))
+              .padding(horizontal = 7.dp, vertical = 3.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Videocam,
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier.size(14.dp),
+          )
+          Text(
+            text = if (sizeText.isNotEmpty()) "ویدیو • $sizeText" else "ویدیو",
+            color = Color.White,
+            style = MaterialTheme.typography.labelSmall,
+          )
+        }
+      }
+
+      if (uploadState.isFailed) {
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+          modifier = Modifier.padding(horizontal = 14.dp),
+        ) {
+          Box(
+            modifier =
+              Modifier.size(56.dp)
+                .clip(CircleShape)
+                .background(Color(0xD90F172A))
+                .clickable(onClick = onRetry),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Refresh,
+              contentDescription = "تلاش مجدد",
+              tint = Color.White,
+              modifier = Modifier.size(28.dp),
+            )
+          }
+          Surface(
+            color = Color(0xCC0F172A),
+            shape = RoundedCornerShape(10.dp),
+          ) {
+            Text(
+              text = uploadState.errorMessage ?: "ارسال ناموفق بود",
+              color = Color.White,
+              style = MaterialTheme.typography.labelSmall,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+          }
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Surface(
+              onClick = onRetry,
+              color = extColors.accent,
+              shape = RoundedCornerShape(999.dp),
+            ) {
+              Text(
+                text = "تلاش مجدد",
+                color = Color.White,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+              )
+            }
+            Surface(
+              onClick = onDiscard,
+              color = Color(0xCCDC2626),
+              shape = RoundedCornerShape(999.dp),
+            ) {
+              Text(
+                text = "حذف",
+                color = Color.White,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+              )
+            }
+          }
+        }
+      } else {
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Box(
+            modifier =
+              Modifier.size(58.dp)
+                .clip(CircleShape)
+                .background(Color(0xB80F172A))
+                .clickable(onClick = onCancel),
+            contentAlignment = Alignment.Center,
+          ) {
+            CircularProgressIndicator(
+              progress = { animatedProgress },
+              color = Color.White,
+              trackColor = Color.White.copy(alpha = 0.24f),
+              strokeWidth = 3.dp,
+              modifier = Modifier.size(48.dp),
+            )
+            Icon(
+              imageVector = Icons.Rounded.Close,
+              contentDescription = "لغو ارسال",
+              tint = Color.White,
+              modifier = Modifier.size(22.dp),
+            )
+          }
+          Surface(
+            color = Color(0xB80F172A),
+            shape = RoundedCornerShape(999.dp),
+          ) {
+            Text(
+              text =
+                if (sizeText.isNotEmpty() && uploadState.progress < 0.99f) "$pctLabel • $sizeText"
+                else pctLabel,
+              color = Color.White,
+              style = MaterialTheme.typography.labelSmall,
+              fontWeight = FontWeight.SemiBold,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+            )
+          }
+        }
+      }
+    }
+  } else {
+    // Voice / Audio / File uploading card
+    val accentTint =
+      if (isInOutgoingBubble) {
+        if (extColors.isDark) Color(0xFF7DD3FC) else extColors.accent
+      } else {
+        extColors.accent
+      }
+    val containerBg =
+      if (isInOutgoingBubble) textColor.copy(alpha = 0.08f)
+      else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+    val buttonBg =
+      if (uploadState.isFailed) Color(0xFFEF4444).copy(alpha = 0.18f)
+      else accentTint.copy(alpha = 0.18f)
+
+    Surface(
+      shape = RoundedCornerShape(12.dp),
+      color = containerBg,
+      modifier = modifier.widthIn(min = 216.dp, max = 286.dp),
+    ) {
+      Row(
+        modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        // 48dp touch target around circular progress / cancel / retry button
+        Box(
+          modifier =
+            Modifier.size(48.dp)
+              .clip(CircleShape)
+              .clickable(onClick = if (uploadState.isFailed) onRetry else onCancel),
+          contentAlignment = Alignment.Center,
+        ) {
+          Box(
+            modifier =
+              Modifier.size(44.dp)
+                .clip(CircleShape)
+                .background(buttonBg),
+            contentAlignment = Alignment.Center,
+          ) {
+            if (uploadState.isFailed) {
+              Icon(
+                imageVector = Icons.Rounded.Refresh,
+                contentDescription = "تلاش مجدد",
+                tint = Color(0xFFEF4444),
+                modifier = Modifier.size(22.dp),
+              )
+            } else {
+              CircularProgressIndicator(
+                progress = { animatedProgress },
+                color = if (isInOutgoingBubble) textColor else accentTint,
+                trackColor = (if (isInOutgoingBubble) textColor else accentTint).copy(alpha = 0.24f),
+                strokeWidth = 2.6.dp,
+                modifier = Modifier.size(38.dp),
+              )
+              Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "لغو ارسال",
+                tint = if (isInOutgoingBubble) textColor else accentTint,
+                modifier = Modifier.size(18.dp),
+              )
+            }
+          }
+        }
+
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          if (uploadState.isVoice) {
+            val bars =
+              remember(uploadState.waveform) {
+                val raw = uploadState.waveform
+                if (raw.isNullOrEmpty()) UPLOADING_DEFAULT_WAVEFORM
+                else if (raw.size == 28) raw
+                else List(28) { i ->
+                  val idx = ((i.toFloat() / 27f) * (raw.size - 1)).toInt().coerceIn(0, raw.lastIndex)
+                  raw[idx].coerceIn(10, 100)
+                }
+              }
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+              Canvas(modifier = Modifier.fillMaxWidth().height(22.dp)) {
+                val count = bars.size
+                val gap = 2.dp.toPx()
+                val totalGap = gap * (count - 1)
+                val barW = ((size.width - totalGap) / count.toFloat()).coerceAtLeast(1.5.dp.toPx())
+                val corner = CornerRadius(barW / 2f, barW / 2f)
+                for (i in 0 until count) {
+                  val amp = bars[i].coerceIn(10, 100) / 100f
+                  val h = (size.height * (0.20f + 0.80f * amp)).coerceAtLeast(3.dp.toPx())
+                  val frac = (i + 0.5f) / count.toFloat()
+                  val color =
+                    if (!uploadState.isFailed && frac <= animatedProgress) accentTint
+                    else textColor.copy(alpha = 0.28f)
+                  drawRoundRect(
+                    color = color,
+                    topLeft = Offset(i * (barW + gap), (size.height - h) / 2f),
+                    size = Size(barW, h),
+                    cornerRadius = corner,
+                  )
+                }
+              }
+            }
+          } else {
+            Text(
+              text = uploadState.filename,
+              style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.5.sp),
+              color = textColor,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+
+          val subLine =
+            when {
+              uploadState.isFailed -> uploadState.errorMessage ?: "ارسال ناموفق بود"
+              uploadState.progress >= 0.99f ->
+                if (uploadState.isVoice) "در حال ثبت پیام صوتی..." else "در حال ثبت فایل..."
+              sizeText.isNotEmpty() -> "در حال ارسال... $pctLabel • $sizeText"
+              else -> "در حال ارسال... $pctLabel"
+            }
+          Text(
+            text = subLine,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+            color = if (uploadState.isFailed) Color(0xFFEF4444) else metaColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+
+          if (uploadState.isFailed) {
+            Row(
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = "تلاش مجدد",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = accentTint,
+                modifier = Modifier.clickable(onClick = onRetry).padding(vertical = 2.dp),
+              )
+              Text(
+                text = "حذف",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFFEF4444),
+                modifier = Modifier.clickable(onClick = onDiscard).padding(vertical = 2.dp),
+              )
+            }
+          }
+        }
+      }
     }
   }
 }

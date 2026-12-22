@@ -121,7 +121,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import com.example.CardinalApplication
-import com.example.data.media.PomfUploadResult
 import com.example.data.media.RecordedVoiceFile
 import com.example.data.media.VoiceRecorderManager
 import com.example.data.media.VoiceStopResult
@@ -131,7 +130,7 @@ import com.example.data.model.ChatDto
 import com.example.data.model.MessageDto
 import com.example.data.model.ReactionDto
 import com.example.ui.components.CardinalAndroidTextToolbar
-import com.example.ui.components.PomfUploadAndLinkSheet
+import com.example.ui.components.TelegramStyleAttachSheet
 import com.example.ui.components.TextFormatMenuItem
 import com.example.ui.components.VoiceRecordingComposerBar
 import com.example.ui.components.rememberEffectiveImeOnlyBottomPx
@@ -144,6 +143,7 @@ import com.example.ui.components.*
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.ChatViewModel
 import com.example.ui.viewmodel.MainViewModel
+import com.example.ui.viewmodel.PendingMediaUploadState
 import com.example.util.AdTargetParser
 import com.example.util.Formatters
 import com.example.util.GlassButtonParser
@@ -189,6 +189,7 @@ fun ChatDetailScreen(
   initialJumpMessageId: Long? = null,
 ) {
   val state by viewModel.uiState.collectAsStateWithLifecycle()
+  val pendingUploads by viewModel.pendingMediaUploadsFlow.collectAsStateWithLifecycle()
   val effectiveChatId = state.activeChatId.takeIf { it > 0L } ?: chatId
   val mainState by remember(mainViewModel, effectiveChatId) {
     mainViewModel.observeChatMessagesLiveSlice(effectiveChatId)
@@ -230,7 +231,6 @@ fun ChatDetailScreen(
   var showSearchBar by remember { mutableStateOf(false) }
   var searchQuery by remember { mutableStateOf("") }
   var showAttachSheet by remember { mutableStateOf(false) }
-  var showLinkMediaDialog by remember { mutableStateOf(false) }
   var showSpoilerDialog by remember { mutableStateOf(false) }
   var showContactPickerDialog by remember { mutableStateOf(false) }
   var showClearHistoryDialog by remember { mutableStateOf(false) }
@@ -451,6 +451,7 @@ fun ChatDetailScreen(
   fun openMessageMenu(msg: MessageDto) {
     if (state.isPreview) return
     if (msg.deliveryStatus == "failed") {
+      if (pendingUploads.containsKey(msg.id)) return
       focusManager.clearFocus()
       keyboardController?.hide()
       haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1736,21 +1737,20 @@ fun ChatDetailScreen(
               holdingHeightForImeOpen = false
               showAttachSheet = true
             },
+            onOpenSpoilerDialog = {
+              trayMode = InputTrayMode.NONE
+              holdingHeightForImeOpen = false
+              showSpoilerDialog = true
+            },
             onTrayModeChange = { nextMode, holdHeight ->
               trayMode = nextMode
               holdingHeightForImeOpen = holdHeight
             },
             onRecordRecentEmoji = { emoji -> mainViewModel.recordRecentEmoji(emoji) },
-            onVoiceUploaded = { uploadResult, recordedVoice ->
-              val app = context.applicationContext as CardinalApplication
-              viewModel.sendVoiceMessage(
-                mediaUrl = uploadResult.url,
-                filename = uploadResult.filename,
-                sizeBytes = uploadResult.sizeBytes,
-                durationSec = recordedVoice.durationSec,
-                waveform = recordedVoice.waveform,
-                localTempFile = recordedVoice.file,
-                downloadManager = app.downloadManager,
+            onVoiceRecorded = { recordedVoice ->
+              viewModel.enqueueVoiceUpload(
+                context = context,
+                recordedVoice = recordedVoice,
                 chatTitle = chat?.let { Formatters.chatDisplayTitle(it) },
               )
               if (state.searchResults == null) {
@@ -1968,6 +1968,7 @@ fun ChatDetailScreen(
         val latestToggleSelect by rememberUpdatedState(::toggleSelectMessage)
         val latestOnOpenChat by rememberUpdatedState(onOpenChat)
         val latestOnOpenChatAtMessage by rememberUpdatedState(onOpenChatAtMessage)
+        val latestChatTitle by rememberUpdatedState(chat?.let { Formatters.chatDisplayTitle(it) })
         val bubbleActions = remember(viewModel, mainViewModel, context, listState, scope, focusManager, keyboardController) {
           object : MessageBubbleActions {
             override fun onMenuClick(msg: MessageDto) = latestOpenMessageMenu(msg)
@@ -2090,6 +2091,15 @@ fun ChatDetailScreen(
                 viewModel.loadPollVoters(msgId)
                 showPollVotersDialog = true
               }
+            }
+            override fun onCancelMediaUpload(tempMessageId: Long) {
+              viewModel.cancelMediaUpload(tempMessageId)
+            }
+            override fun onRetryMediaUpload(tempMessageId: Long) {
+              viewModel.retryMediaUpload(context, tempMessageId, chatTitle = latestChatTitle)
+            }
+            override fun onDiscardMediaUpload(tempMessageId: Long) {
+              viewModel.discardMediaUpload(tempMessageId)
             }
             override fun onClosePoll(msgId: Long) {
               if (!latestIsPreview) viewModel.closePoll(msgId)
@@ -2383,6 +2393,7 @@ fun ChatDetailScreen(
                 highlightUsername = hoistedHighlightUsername,
                 swipeReplyState = swipeReplyState,
                 swipeTriggerPx = swipeTriggerPx,
+                pendingUpload = pendingUploads[msg.id],
                 actions = bubbleActions,
               )
             }
@@ -2570,101 +2581,38 @@ fun ChatDetailScreen(
   }
 
   if (showAttachSheet) {
-    val attachSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
-      onDismissRequest = { showAttachSheet = false },
-      sheetState = attachSheetState,
-    ) {
-      Column(
-        modifier = Modifier
-          .fillMaxWidth()
-          .verticalScroll(rememberScrollState())
-          .navigationBarsPadding()
-          .padding(bottom = 16.dp),
-      ) {
-        Text(
-          text = "ارسال پیوست و پیام ویژه",
-          style = MaterialTheme.typography.titleMedium,
-          fontWeight = FontWeight.Bold,
-          modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
-        )
-        ListItem(
-          headlineContent = { Text("ارسال لینک تصویر / ویدیو / فایل") },
-          supportingContent = { Text("سیاست لینک‌محور کاردینال (بدون آپلود مستقیم)") },
-          leadingContent = { SettingsIconBadge(Icons.Default.Link, CardinalSky) },
-          modifier =
-            Modifier.clickable {
-              showAttachSheet = false
-              showLinkMediaDialog = true
-            },
-        )
-        if (chat?.type == "group" || chat?.type == "channel") {
-          ListItem(
-            headlineContent = { Text("ساخت نظرسنجی / آزمون") },
-            supportingContent = { Text("ایجاد نظرسنجی ناشناس، چندگزینه‌ای یا Quiz") },
-            leadingContent = { SettingsIconBadge(Icons.Outlined.Poll, PremiumYellow) },
-            modifier =
-              Modifier.clickable {
-                showAttachSheet = false
-                showCreatePollDialog = true
-              }
-              .testTag("attach_create_poll"),
-          )
+    TelegramStyleAttachSheet(
+      canCreatePoll = chat?.type == "group" || chat?.type == "channel",
+      contacts = state.contacts,
+      onDismiss = { showAttachSheet = false },
+      onLoadContacts = { viewModel.loadContactsForShare() },
+      onOpenCreatePoll = {
+        showAttachSheet = false
+        showCreatePollDialog = true
+      },
+      onSendContact = { contactId ->
+        showAttachSheet = false
+        viewModel.sendContactMessage(contactId)
+      },
+      onSendLink = { url, type, caption ->
+        showAttachSheet = false
+        viewModel.sendMediaLink(url, type, caption)
+        if (state.searchResults == null) {
+          scope.launch { listState.animateScrollToItem(0) }
         }
-        ListItem(
-          headlineContent = { Text("ارسال زمان‌بندی‌شده ⏰") },
-          supportingContent = {
-            Text(
-              if (draftTextRef.text.isNotBlank()) "انتخاب زمان ارسال برای متن فعلی"
-              else "ابتدا متن پیام را بنویسید، سپس زمان را تعیین کنید"
-            )
-          },
-          leadingContent = { SettingsIconBadge(Icons.Outlined.Schedule, Color(0xFF8B5CF6)) },
-          modifier =
-            Modifier.clickable(enabled = draftTextRef.text.isNotBlank()) {
-              showAttachSheet = false
-              showSchedulePicker = true
-            }
-            .testTag("attach_schedule_send"),
+      },
+      onEnqueueUploads = { uris, caption ->
+        viewModel.enqueueMultipleMediaUploads(
+          context = context,
+          uris = uris,
+          caption = caption,
+          chatTitle = chat?.let { Formatters.chatDisplayTitle(it) },
         )
-        ListItem(
-          headlineContent = { Text("ارسال بی‌صدا 🔕") },
-          supportingContent = { Text("ارسال پیام بدون ایجاد نوتیفیکیشن صوتی") },
-          leadingContent = { SettingsIconBadge(Icons.Outlined.NotificationsOff, Color(0xFF64748B)) },
-          trailingContent = {
-            Switch(
-              checked = state.isSilentSend,
-              onCheckedChange = { viewModel.toggleSilentSend() },
-              modifier = Modifier.testTag("attach_silent_switch"),
-            )
-          },
-          modifier =
-            Modifier.clickable { viewModel.toggleSilentSend() }
-              .testTag("attach_silent_toggle"),
-        )
-        ListItem(
-          headlineContent = { Text("ارسال پیام اسپویلر (متن مخفی)") },
-          supportingContent = { Text("متن شما در پوشش تار مخفی می‌شود و با لمس نمایش می‌یابد") },
-          leadingContent = { SettingsIconBadge(Icons.Default.VisibilityOff, CardinalCrimson) },
-          modifier =
-            Modifier.clickable {
-              showAttachSheet = false
-              showSpoilerDialog = true
-            },
-        )
-        ListItem(
-          headlineContent = { Text("اشتراک‌گذاری مخاطب") },
-          supportingContent = { Text("ارسال کارت مخاطب از دفترچه شما") },
-          leadingContent = { SettingsIconBadge(Icons.Default.ContactPhone, OnlineEmerald) },
-          modifier =
-            Modifier.clickable {
-              showAttachSheet = false
-              viewModel.loadContactsForShare()
-              showContactPickerDialog = true
-            },
-        )
-      }
-    }
+        if (state.searchResults == null) {
+          scope.launch { listState.animateScrollToItem(0) }
+        }
+      },
+    )
   }
 
   if (showSpoilerDialog) {
@@ -2673,29 +2621,6 @@ fun ChatDetailScreen(
       onSend = { bodyText ->
         showSpoilerDialog = false
         viewModel.sendQuickMessage(bodyText)
-      },
-    )
-  }
-
-  if (showLinkMediaDialog) {
-    PomfUploadAndLinkSheet(
-      onDismiss = { showLinkMediaDialog = false },
-      onSendLink = { url, type, caption ->
-        showLinkMediaDialog = false
-        viewModel.sendMediaLink(url, type, caption)
-      },
-      onUploadedMedia = { result, caption, _ ->
-        showLinkMediaDialog = false
-        viewModel.sendUploadedMedia(
-          mediaUrl = result.url,
-          messageType = result.messageType,
-          filename = result.filename,
-          sizeBytes = result.sizeBytes,
-          caption = caption,
-        )
-        if (state.searchResults == null) {
-          scope.launch { listState.animateScrollToItem(0) }
-        }
       },
     )
   }
@@ -3605,6 +3530,9 @@ private interface MessageBubbleActions {
   fun onVotePoll(msgId: Long, idxs: List<Int>)
   fun onViewPollVoters(msgId: Long)
   fun onClosePoll(msgId: Long)
+  fun onCancelMediaUpload(tempMessageId: Long)
+  fun onRetryMediaUpload(tempMessageId: Long)
+  fun onDiscardMediaUpload(tempMessageId: Long)
 }
 
 @Composable
@@ -3997,6 +3925,7 @@ private fun MessageBubbleItem(
   highlightUsername: String? = null,
   swipeReplyState: SwipeReplyState,
   swipeTriggerPx: Float,
+  pendingUpload: PendingMediaUploadState? = null,
   actions: MessageBubbleActions,
 ) {
   val extColors = LocalCardinalColors.current
@@ -4499,7 +4428,19 @@ private fun MessageBubbleItem(
               }
             }
 
-            if (message.media != null) {
+            if (pendingUpload != null) {
+              UploadingMediaBubbleCard(
+                uploadState = pendingUpload,
+                textColor = textColor,
+                metaColor = metaColor,
+                isInOutgoingBubble = isMine,
+                onCancel = { actions.onCancelMediaUpload(message.id) },
+                onRetry = { actions.onRetryMediaUpload(message.id) },
+                onDiscard = { actions.onDiscardMediaUpload(message.id) },
+                modifier =
+                  Modifier.padding(bottom = if (!message.body.isNullOrBlank()) 6.dp else 2.dp),
+              )
+            } else if (message.media != null) {
               LinkMediaCard(
                 media = message.media,
                 textColor = textColor,
@@ -5107,9 +5048,10 @@ private fun ChatComposerBar(
   onSetShowSendOptionsMenu: (Boolean) -> Unit,
   onToggleSilentSend: () -> Unit,
   onOpenAttachSheet: () -> Unit,
+  onOpenSpoilerDialog: () -> Unit = {},
   onTrayModeChange: (InputTrayMode, Boolean) -> Unit,
   onRecordRecentEmoji: (String) -> Unit,
-  onVoiceUploaded: (PomfUploadResult.Success, RecordedVoiceFile) -> Unit = { _, _ -> },
+  onVoiceRecorded: (RecordedVoiceFile) -> Unit = {},
 ) {
   val extColors = LocalCardinalColors.current
   val haptic = LocalHapticFeedback.current
@@ -5117,42 +5059,13 @@ private fun ChatComposerBar(
   val view = LocalView.current
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
-  val app = remember(context) { context.applicationContext as CardinalApplication }
   val voiceRecorder = remember(context) { VoiceRecorderManager(context.applicationContext) }
   val voiceRecState by voiceRecorder.state.collectAsStateWithLifecycle()
-  var isUploadingVoice by remember { mutableStateOf(false) }
-  var voiceUploadProgress by remember { mutableFloatStateOf(0f) }
-  var voiceUploadJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-
-  val uploadRecordedVoice: (RecordedVoiceFile) -> Unit = { recorded ->
-    isUploadingVoice = true
-    voiceUploadProgress = 0f
-    voiceUploadJob =
-      scope.launch {
-        val res =
-          app.pomfUploadService.uploadFile(
-            file = recorded.file,
-            displayName = recorded.file.name,
-            mimeType = "audio/mp4",
-            isVoice = true,
-            onProgress = { p -> voiceUploadProgress = p },
-          )
-        isUploadingVoice = false
-        voiceUploadProgress = 0f
-        when (res) {
-          is PomfUploadResult.Success -> onVoiceUploaded(res, recorded)
-          is PomfUploadResult.Error -> {
-            runCatching { recorded.file.delete() }
-            Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
-          }
-        }
-      }
-  }
 
   LaunchedEffect(voiceRecorder) {
     voiceRecorder.onAutoStopped = { result ->
       when (result) {
-        is VoiceStopResult.Ready -> uploadRecordedVoice(result.voice)
+        is VoiceStopResult.Ready -> onVoiceRecorded(result.voice)
         is VoiceStopResult.Error -> Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
       }
     }
@@ -5161,9 +5074,6 @@ private fun ChatComposerBar(
   DisposableEffect(chatId) {
     onDispose {
       voiceRecorder.cancel()
-      voiceUploadJob?.cancel()
-      isUploadingVoice = false
-      voiceUploadProgress = 0f
     }
   }
 
@@ -5317,8 +5227,7 @@ private fun ChatComposerBar(
     animateColorAsState(
       targetValue =
         when {
-          canTapSend -> sendFabColor
-          isVoiceMode -> sendFabColor.copy(alpha = if (extColors.isDark) 0.18f else 0.14f)
+          canTapSend || isVoiceMode -> sendFabColor
           waitSec > 0 -> sendFabColor.copy(alpha = 0.72f)
           extColors.isDark -> Color(0xFF232B3A)
           else -> Color(0xFFDCE3EC)
@@ -5330,9 +5239,7 @@ private fun ChatComposerBar(
     animateColorAsState(
       targetValue =
         when {
-          canTapSend -> Color.White
-          isVoiceMode -> sendFabColor
-          hasAnyChar -> Color.White
+          canTapSend || isVoiceMode || hasAnyChar -> Color.White
           extColors.isDark -> Color(0xFFAEB6C4)
           else -> Color(0xFF5A6577)
         },
@@ -5344,26 +5251,20 @@ private fun ChatComposerBar(
   val latestCanTapSend by rememberUpdatedState(canTapSend)
   val latestIsVoiceMode by rememberUpdatedState(isVoiceMode)
 
-  if (voiceRecState.isRecording || isUploadingVoice) {
+  if (voiceRecState.isRecording) {
     VoiceRecordingComposerBar(
       recState = voiceRecState,
-      isUploading = isUploadingVoice,
-      uploadProgress = voiceUploadProgress,
+      isUploading = false,
+      uploadProgress = 0f,
       sendFabColor = sendFabColor,
       onSendClick = {
         when (val result = voiceRecorder.stopAndCollect()) {
-          is VoiceStopResult.Ready -> uploadRecordedVoice(result.voice)
+          is VoiceStopResult.Ready -> onVoiceRecorded(result.voice)
           is VoiceStopResult.Error -> Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
         }
       },
       onCancelClick = {
-        if (isUploadingVoice) {
-          voiceUploadJob?.cancel()
-          isUploadingVoice = false
-          voiceUploadProgress = 0f
-        } else {
-          voiceRecorder.cancel()
-        }
+        voiceRecorder.cancel()
       },
     )
   } else {
@@ -5491,7 +5392,7 @@ private fun ChatComposerBar(
               }
               .clip(CircleShape)
               .then(
-                if (canTapSend || (hasAnyChar && !isVoiceMode && waitSec == 0)) {
+                if (waitSec == 0 && (canTapSend || isVoiceMode || hasAnyChar)) {
                   Modifier.background(
                     Brush.verticalGradient(
                       colors = listOf(sendFabColor, extColors.outgoingBubbleEnd.takeIf { extColors.isDark } ?: sendFabColor.copy(alpha = 0.88f))
@@ -5571,30 +5472,19 @@ private fun ChatComposerBar(
             },
           )
         }
+        DropdownMenuItem(
+          text = { Text("ارسال پیام اسپویلر (متن مخفی)") },
+          leadingIcon = { Icon(Icons.Default.VisibilityOff, contentDescription = null) },
+          onClick = {
+            onSetShowSendOptionsMenu(false)
+            onOpenSpoilerDialog()
+          },
+          modifier = Modifier.testTag("send_options_spoiler"),
+        )
       }
     }
 
-    // 2. Beside Send: Attach button (40.dp visual inside 48.dp touch target)
-    if (!isEditing) {
-      IconButton(
-        onClick = onOpenAttachSheet,
-        modifier = Modifier.size(48.dp).testTag("chat_attach_button"),
-      ) {
-        Box(
-          modifier = Modifier.size(40.dp).clip(CircleShape),
-          contentAlignment = Alignment.Center,
-        ) {
-          Icon(
-            Icons.Default.AttachFile,
-            contentDescription = "ارسال پیوست، نظرسنجی، اسپویلر یا مخاطب",
-            tint = extColors.textSecondary,
-            modifier = Modifier.size(22.dp),
-          )
-        }
-      }
-    }
-
-    // 3. Center (weight 1f): Rounded pill BasicTextField(state) with native 3-dot formatting menu
+    // 2. Center (weight 1f): Rounded pill BasicTextField(state) with attach button inside start edge
     Surface(
       shape = RoundedCornerShape(24.dp),
       color = if (extColors.isDark) Color(0xFF0F141D) else extColors.groupedBackground,
@@ -5602,9 +5492,29 @@ private fun ChatComposerBar(
       modifier = Modifier.weight(1f),
     ) {
       Row(
-        modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
+        modifier =
+          Modifier.fillMaxWidth()
+            .padding(
+              start = if (!isEditing) 2.dp else 14.dp,
+              end = 2.dp,
+              top = 2.dp,
+              bottom = 2.dp,
+            ),
         verticalAlignment = Alignment.Bottom,
       ) {
+        if (!isEditing) {
+          IconButton(
+            onClick = onOpenAttachSheet,
+            modifier = Modifier.size(48.dp).testTag("chat_attach_button"),
+          ) {
+            Icon(
+              Icons.Default.AttachFile,
+              contentDescription = "ارسال پیوست، نظرسنجی، مخاطب یا لینک",
+              tint = extColors.textSecondary,
+              modifier = Modifier.size(22.dp),
+            )
+          }
+        }
         Box(
           modifier =
             Modifier.weight(1f)

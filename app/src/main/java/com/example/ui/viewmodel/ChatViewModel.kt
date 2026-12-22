@@ -1,11 +1,18 @@
 package com.example.ui.viewmodel
 
+import android.content.Context
+import android.net.Uri
+import android.os.SystemClock
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.CardinalApplication
 import com.example.data.media.CardinalDownloadManager
 import com.example.data.media.DownloadCategory
+import com.example.data.media.PomfUploadResult
+import com.example.data.media.PomfValidationResult
+import com.example.data.media.RecordedVoiceFile
 import com.example.data.model.*
 import com.example.data.remote.ApiResult
 import com.example.data.repository.CardinalRepository
@@ -19,6 +26,7 @@ import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -27,8 +35,32 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+
+@Immutable
+data class PendingMediaUploadState(
+  val tempMessageId: Long,
+  val chatId: Long,
+  val progress: Float = 0.02f,
+  val isFailed: Boolean = false,
+  val errorMessage: String? = null,
+  val localUri: Uri? = null,
+  val localFile: File? = null,
+  val filename: String,
+  val sizeBytes: Long,
+  val messageType: String,
+  val mimeType: String? = null,
+  val extension: String = "",
+  val caption: String? = null,
+  val replyToId: Long? = null,
+  val isSilent: Boolean = false,
+  val isVoice: Boolean = false,
+  val durationSec: Int? = null,
+  val waveform: List<Int>? = null,
+)
 
 @Immutable
 data class ChatUiState(
@@ -113,6 +145,13 @@ class ChatViewModel(
   private var initialServerSyncCompleted = false
   private val pendingIdCounter = AtomicLong(-1L)
   private val pendingMessagesFlow = MutableStateFlow<List<MessageDto>>(emptyList())
+  private val _pendingMediaUploadsFlow =
+    MutableStateFlow<Map<Long, PendingMediaUploadState>>(emptyMap())
+  val pendingMediaUploadsFlow: StateFlow<Map<Long, PendingMediaUploadState>> =
+    _pendingMediaUploadsFlow.asStateFlow()
+  private val uploadJobs = ConcurrentHashMap<Long, Job>()
+  private val uploadProgressEmitAt = ConcurrentHashMap<Long, Long>()
+  private val uploadSemaphore = Semaphore(permits = 2)
   private val sendMutex = Mutex()
   private val failedRequests = ConcurrentHashMap<Long, SendMessageRequest>()
   private val reactionJobs = ConcurrentHashMap<Long, Job>()
@@ -1365,6 +1404,395 @@ class ChatViewModel(
         }
       }
     }
+  }
+
+  private fun mediaKindFromMessageType(messageType: String): String =
+    when (messageType) {
+      "image_link" -> "image"
+      "video_link" -> "video"
+      "voice_link" -> "voice"
+      else -> "file"
+    }
+
+  private fun downloadCategoryFromMessageType(messageType: String): DownloadCategory =
+    when (messageType) {
+      "image_link" -> DownloadCategory.IMAGE
+      "video_link" -> DownloadCategory.VIDEO
+      "voice_link" -> DownloadCategory.VOICE
+      else -> DownloadCategory.FILE
+    }
+
+  private fun resolveMessageTypeFromExtension(extRaw: String, isVoice: Boolean): String {
+    if (isVoice) return "voice_link"
+    val ext = extRaw.lowercase(Locale.US).trim().removePrefix(".")
+    return when (ext) {
+      "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "avif", "heic" -> "image_link"
+      "mp4", "webm", "mov", "mkv", "avi", "m4v", "3gp", "wmv", "mpg", "mpeg", "flv" -> "video_link"
+      else -> "file_link"
+    }
+  }
+
+  private fun updateUploadProgress(tempId: Long, rawProgress: Float) {
+    val clamped = rawProgress.coerceIn(0.02f, 1f)
+    val now = SystemClock.elapsedRealtime()
+    val last = uploadProgressEmitAt[tempId] ?: 0L
+    if (clamped < 0.99f && now - last < 60L) return
+    uploadProgressEmitAt[tempId] = now
+    _pendingMediaUploadsFlow.update { map ->
+      val current = map[tempId] ?: return@update map
+      if (current.isFailed) map else map + (tempId to current.copy(progress = clamped))
+    }
+  }
+
+  private fun removeOptimisticMedia(tempId: Long, deleteTempFile: Boolean = false) {
+    uploadJobs.remove(tempId)
+    uploadProgressEmitAt.remove(tempId)
+    val removedState = _pendingMediaUploadsFlow.value[tempId]
+    _pendingMediaUploadsFlow.update { it - tempId }
+    pendingMessagesFlow.update { list -> list.filterNot { it.id == tempId } }
+    if (!cacheObserverStarted) {
+      _uiState.update { st -> st.copy(messages = st.messages.filterNot { it.id == tempId }) }
+    }
+    if (deleteTempFile) {
+      removedState?.localFile?.let { file ->
+        runCatching { file.delete() }
+      }
+    }
+  }
+
+  private fun markUploadFailed(tempId: Long, message: String) {
+    uploadJobs.remove(tempId)
+    uploadProgressEmitAt.remove(tempId)
+    _pendingMediaUploadsFlow.update { map ->
+      val current = map[tempId] ?: return@update map
+      map + (tempId to current.copy(isFailed = true, errorMessage = message))
+    }
+    pendingMessagesFlow.update { list ->
+      list.map { if (it.id == tempId) it.copy(deliveryStatus = "failed") else it }
+    }
+    if (!cacheObserverStarted) {
+      _uiState.update { st ->
+        st.copy(
+          messages = st.messages.map { if (it.id == tempId) it.copy(deliveryStatus = "failed") else it },
+          errorMessage = message,
+        )
+      }
+    } else {
+      _uiState.update { it.copy(errorMessage = message) }
+    }
+  }
+
+  fun enqueueMediaUpload(
+    context: Context,
+    uri: Uri,
+    caption: String?,
+    chatTitle: String? = null,
+  ) {
+    enqueueMultipleMediaUploads(context, listOf(uri), caption, chatTitle)
+  }
+
+  fun enqueueMultipleMediaUploads(
+    context: Context,
+    uris: List<Uri>,
+    caption: String?,
+    chatTitle: String? = null,
+  ) {
+    if (uris.isEmpty()) return
+    val app = context.applicationContext as CardinalApplication
+    val state = _uiState.value
+    val replyTarget = state.replyTo?.takeIf { it.id > 0L }
+    val isSilent = state.isSilentSend
+    val cleanCaption = caption?.trim()?.ifBlank { null }
+
+    // Clear reply/silent once immediately for smooth instant UX.
+    _uiState.update { it.copy(replyTo = null, isSilentSend = false) }
+
+    uris.forEachIndexed { index, uri ->
+      val info = app.pomfUploadService.inspectUri(context.applicationContext, uri)
+      if (info.validation is PomfValidationResult.Rejected) {
+        _uiState.update { it.copy(errorMessage = info.validation.message) }
+        return@forEachIndexed
+      }
+      val capForItem = if (index == 0) cleanCaption else null
+      val msgType = resolveMessageTypeFromExtension(info.extension, isVoice = false)
+      val tempId = pendingIdCounter.getAndDecrement()
+      val uploadState =
+        PendingMediaUploadState(
+          tempMessageId = tempId,
+          chatId = currentChatId,
+          progress = 0.02f,
+          localUri = uri,
+          filename = info.displayName,
+          sizeBytes = info.sizeBytes,
+          messageType = msgType,
+          mimeType = info.mimeType,
+          extension = info.extension,
+          caption = capForItem,
+          replyToId = if (index == 0) replyTarget?.id else null,
+          isSilent = isSilent,
+          isVoice = false,
+        )
+      val pendingMsg =
+        MessageDto(
+          id = tempId,
+          chatId = currentChatId,
+          messageType = msgType,
+          body = capForItem,
+          replyToId = uploadState.replyToId,
+          replyTo =
+            if (index == 0) {
+              replyTarget?.let {
+                ReplyPreviewDto(
+                  id = it.id,
+                  senderId = it.senderId,
+                  senderName = it.sender?.fullName,
+                  messageType = it.messageType,
+                  body = it.body,
+                )
+              }
+            } else null,
+          media =
+            MediaDto(
+              url = uri.toString(),
+              type = mediaKindFromMessageType(msgType),
+              format = info.extension.ifBlank { null },
+              mime = info.mimeType,
+              sizeBytes = info.sizeBytes.takeIf { it > 0L },
+              filename = info.displayName,
+              blurByDefault = false,
+            ),
+          isMine = true,
+          isSilent = isSilent,
+          deliveryStatus = "sending",
+          createdAt = nowUtcIso(),
+        )
+      _pendingMediaUploadsFlow.update { it + (tempId to uploadState) }
+      pendingMessagesFlow.update { listOf(pendingMsg) + it }
+      if (!cacheObserverStarted) {
+        _uiState.update { it.copy(messages = listOf(pendingMsg) + it.messages) }
+      }
+      launchMediaUploadJob(context.applicationContext, uploadState, chatTitle)
+    }
+  }
+
+  fun enqueueVoiceUpload(
+    context: Context,
+    recordedVoice: RecordedVoiceFile,
+    chatTitle: String? = null,
+  ) {
+    val state = _uiState.value
+    val replyTarget = state.replyTo?.takeIf { it.id > 0L }
+    val isSilent = state.isSilentSend
+    val tempId = pendingIdCounter.getAndDecrement()
+    val sizeBytes = recordedVoice.file.length()
+    val uploadState =
+      PendingMediaUploadState(
+        tempMessageId = tempId,
+        chatId = currentChatId,
+        progress = 0.02f,
+        localUri = Uri.fromFile(recordedVoice.file),
+        localFile = recordedVoice.file,
+        filename = recordedVoice.file.name.ifBlank { "voice.m4a" },
+        sizeBytes = sizeBytes,
+        messageType = "voice_link",
+        mimeType = "audio/mp4",
+        extension = "m4a",
+        replyToId = replyTarget?.id,
+        isSilent = isSilent,
+        isVoice = true,
+        durationSec = recordedVoice.durationSec.coerceAtLeast(1),
+        waveform = recordedVoice.waveform,
+      )
+    val pendingMsg =
+      MessageDto(
+        id = tempId,
+        chatId = currentChatId,
+        messageType = "voice_link",
+        replyToId = replyTarget?.id,
+        replyTo =
+          replyTarget?.let {
+            ReplyPreviewDto(
+              id = it.id,
+              senderId = it.senderId,
+              senderName = it.sender?.fullName,
+              messageType = it.messageType,
+              body = it.body,
+            )
+          },
+        media =
+          MediaDto(
+            url = Uri.fromFile(recordedVoice.file).toString(),
+            type = "voice",
+            format = "m4a",
+            mime = "audio/mp4",
+            sizeBytes = sizeBytes.takeIf { it > 0L },
+            filename = uploadState.filename,
+            blurByDefault = false,
+            isVoice = true,
+            durationSec = uploadState.durationSec,
+            waveform = uploadState.waveform,
+          ),
+        isMine = true,
+        isSilent = isSilent,
+        deliveryStatus = "sending",
+        createdAt = nowUtcIso(),
+      )
+    _uiState.update { it.copy(replyTo = null, isSilentSend = false) }
+    _pendingMediaUploadsFlow.update { it + (tempId to uploadState) }
+    pendingMessagesFlow.update { listOf(pendingMsg) + it }
+    if (!cacheObserverStarted) {
+      _uiState.update { it.copy(messages = listOf(pendingMsg) + it.messages) }
+    }
+    launchMediaUploadJob(context.applicationContext, uploadState, chatTitle)
+  }
+
+  private fun launchMediaUploadJob(
+    appContext: Context,
+    uploadState: PendingMediaUploadState,
+    chatTitle: String?,
+  ) {
+    val tempId = uploadState.tempMessageId
+    val app = appContext as CardinalApplication
+    val job =
+      viewModelScope.launch(Dispatchers.IO) {
+        try {
+          uploadSemaphore.withPermit {
+            val uploadResult =
+              if (uploadState.isVoice && uploadState.localFile != null) {
+                app.pomfUploadService.uploadFile(
+                  file = uploadState.localFile,
+                  displayName = uploadState.filename,
+                  mimeType = "audio/mp4",
+                  isVoice = true,
+                  onProgress = { p -> updateUploadProgress(tempId, p) },
+                )
+              } else if (uploadState.localUri != null) {
+                app.pomfUploadService.uploadUri(
+                  context = appContext,
+                  uri = uploadState.localUri,
+                  isVoice = false,
+                  onProgress = { p -> updateUploadProgress(tempId, p) },
+                )
+              } else {
+                PomfUploadResult.Error("فایل انتخاب‌شده در دسترس نیست.")
+              }
+
+            when (uploadResult) {
+              is PomfUploadResult.Error -> {
+                markUploadFailed(tempId, uploadResult.message)
+              }
+              is PomfUploadResult.Success -> {
+                updateUploadProgress(tempId, 0.99f)
+                val targetId = ensureRealChatCreated()
+                if (targetId == null) {
+                  markUploadFailed(tempId, "خطا در برقراری ارتباط با گفت‌وگو.")
+                  return@withPermit
+                }
+                val req =
+                  SendMessageRequest(
+                    messageType = uploadResult.messageType,
+                    mediaUrl = uploadResult.url,
+                    mediaFilename = uploadResult.filename.ifBlank { uploadState.filename },
+                    mediaSizeBytes = uploadResult.sizeBytes.takeIf { it > 0L },
+                    body = uploadState.caption,
+                    replyToId = uploadState.replyToId,
+                    isSilent = uploadState.isSilent,
+                    isVoice = uploadState.isVoice,
+                    durationSec = uploadState.durationSec,
+                    waveform = uploadState.waveform,
+                    clientMsgId = nextClientMsgId(),
+                  )
+                when (val sendRes = repo.sendMessage(targetId, req)) {
+                  is ApiResult.Success -> {
+                    // Cache uploaded file locally so sender doesn't need to re-download it.
+                    runCatching {
+                      if (uploadState.isVoice && uploadState.localFile != null && uploadState.localFile.exists()) {
+                        app.downloadManager.registerPreDownloadedFile(
+                          url = uploadResult.url,
+                          sourceFile = uploadState.localFile,
+                          fileName = uploadResult.filename.ifBlank { "voice.m4a" },
+                          category = DownloadCategory.VOICE,
+                          mimeType = "audio/mp4",
+                          chatTitle = chatTitle,
+                        )
+                        runCatching { uploadState.localFile.delete() }
+                      } else if (uploadState.localUri != null && uploadResult.sizeBytes in 1L..(80L * 1024L * 1024L)) {
+                        val tempDir = File(appContext.cacheDir, "cardinal_temp").apply { mkdirs() }
+                        val ext = uploadResult.filename.substringAfterLast('.', uploadState.extension)
+                        val tmpCopy = File(tempDir, "cache_sent_${System.currentTimeMillis()}_${tempId.let { kotlin.math.abs(it) }}.${ext.ifBlank { "bin" }}")
+                        val copiedOk =
+                          runCatching {
+                            appContext.contentResolver.openInputStream(uploadState.localUri)?.use { input ->
+                              tmpCopy.outputStream().use { out -> input.copyTo(out, bufferSize = 64 * 1024) }
+                            } != null
+                          }.getOrDefault(false)
+                        if (copiedOk && tmpCopy.exists() && tmpCopy.length() > 0L) {
+                          app.downloadManager.registerPreDownloadedFile(
+                            url = uploadResult.url,
+                            sourceFile = tmpCopy,
+                            fileName = uploadResult.filename.ifBlank { uploadState.filename },
+                            category = downloadCategoryFromMessageType(uploadResult.messageType),
+                            mimeType = uploadResult.mimeType ?: uploadState.mimeType,
+                            chatTitle = chatTitle,
+                          )
+                        }
+                        runCatching { tmpCopy.delete() }
+                      }
+                    }
+                    removeOptimisticMedia(tempId, deleteTempFile = false)
+                    if (_uiState.value.isDetachedWindow) snapBackToLatest()
+                  }
+                  is ApiResult.Error -> {
+                    if (sendRes.errorCode == "SLOW_MODE_ACTIVE" && sendRes.waitSeconds != null) {
+                      startSlowModeCountdown(sendRes.waitSeconds)
+                    }
+                    markUploadFailed(tempId, sendRes.message)
+                  }
+                }
+              }
+            }
+          }
+        } catch (ce: CancellationException) {
+          removeOptimisticMedia(tempId, deleteTempFile = true)
+          throw ce
+        } catch (e: Exception) {
+          markUploadFailed(
+            tempId,
+            "خطا در اتصال هنگام ارسال فایل. لطفاً اتصال اینترنت را بررسی کنید و دوباره تلاش کنید.",
+          )
+        }
+      }
+    uploadJobs[tempId] = job
+  }
+
+  fun cancelMediaUpload(tempMessageId: Long) {
+    val job = uploadJobs.remove(tempMessageId)
+    job?.cancel()
+    if (job == null) {
+      removeOptimisticMedia(tempMessageId, deleteTempFile = true)
+    }
+  }
+
+  fun retryMediaUpload(context: Context, tempMessageId: Long, chatTitle: String? = null) {
+    val existing = _pendingMediaUploadsFlow.value[tempMessageId] ?: return
+    val resetState = existing.copy(progress = 0.02f, isFailed = false, errorMessage = null)
+    _pendingMediaUploadsFlow.update { it + (tempMessageId to resetState) }
+    pendingMessagesFlow.update { list ->
+      list.map { if (it.id == tempMessageId) it.copy(deliveryStatus = "sending") else it }
+    }
+    if (!cacheObserverStarted) {
+      _uiState.update { st ->
+        st.copy(
+          messages = st.messages.map { if (it.id == tempMessageId) it.copy(deliveryStatus = "sending") else it }
+        )
+      }
+    }
+    launchMediaUploadJob(context.applicationContext, resetState, chatTitle)
+  }
+
+  fun discardMediaUpload(tempMessageId: Long) {
+    uploadJobs.remove(tempMessageId)?.cancel()
+    removeOptimisticMedia(tempMessageId, deleteTempFile = true)
   }
 
   fun loadContactsForShare() {

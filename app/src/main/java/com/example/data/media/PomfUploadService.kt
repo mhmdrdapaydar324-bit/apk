@@ -280,11 +280,11 @@ class PomfUploadService {
         override fun onFailure(call: Call, e: IOException) {
           if (!cont.isActive) return
           if (call.isCanceled()) {
-            cont.resume(PomfUploadResult.Error("آپلود لغو شد."))
+            cont.resume(PomfUploadResult.Error("ارسال لغو شد."))
           } else {
             cont.resume(
               PomfUploadResult.Error(
-                "خطا در اتصال به سرور pomf.lain.la: ${e.localizedMessage ?: "اتصال برقرار نشد."}"
+                "خطا در اتصال هنگام ارسال فایل. لطفاً اتصال اینترنت را بررسی کنید و دوباره تلاش کنید."
               )
             )
           }
@@ -298,7 +298,7 @@ class PomfUploadService {
             if (httpCode == 429) {
               cont.resume(
                 PomfUploadResult.Error(
-                  "خطای ۴۲۹: سرور pomf.lain.la به دلیل تعداد زیاد درخواست موقتاً محدود کرده است. کمی صبر کنید و دوباره امتحان کنید.",
+                  "تعداد ارسال‌های پیاپی زیاد بود؛ لطفاً چند لحظه صبر کنید و دوباره امتحان کنید.",
                   code = 429,
                 )
               )
@@ -307,7 +307,7 @@ class PomfUploadService {
             if (httpCode == 403) {
               cont.resume(
                 PomfUploadResult.Error(
-                  "خطای ۴۰۳: دسترسی آپلود توسط سرور pomf.lain.la رد شد.",
+                  "ارسال این فایل در حال حاضر مجاز نیست.",
                   code = 403,
                 )
               )
@@ -348,11 +348,9 @@ class PomfUploadService {
               val message =
                 when (errCode) {
                   429 ->
-                    "خطای ۴۲۹: سرور pomf.lain.la به دلیل تعداد زیاد درخواست موقتاً محدود کرده است. کمی صبر کنید و دوباره امتحان کنید."
-                  403 -> "خطای ۴۰۳: دسترسی آپلود توسط سرور pomf.lain.la رد شد."
-                  else ->
-                    if (desc != null) "خطای آپلود (${Formatters.formatInt(errCode)}): $desc"
-                    else "آپلود ناموفق بود (کد ${Formatters.formatInt(errCode)})."
+                    "تعداد ارسال‌های پیاپی زیاد بود؛ لطفاً چند لحظه صبر کنید و دوباره امتحان کنید."
+                  403 -> "ارسال این فایل در حال حاضر مجاز نیست."
+                  else -> "فرمت یا محتوای این فایل قابل ارسال نیست."
                 }
               cont.resume(PomfUploadResult.Error(message, code = errCode))
             }
@@ -450,7 +448,7 @@ class PomfUploadService {
       if (sizeBytes > MAX_UPLOAD_BYTES) {
         val formatted = Formatters.formatFileSize(sizeBytes)
         return PomfValidationResult.Rejected(
-          "حجم فایل ($formatted) بیش از سقف مجاز ۱ گیگابایت سرویس pomf.lain.la است."
+          "حجم فایل ($formatted) بیشتر از حد مجاز (۱ گیگابایت) است."
         )
       }
       val ext = filename.substringAfterLast('.', "").lowercase(Locale.US).trim()
@@ -461,19 +459,18 @@ class PomfUploadService {
       val ext = extRaw.lowercase(Locale.US).trim().removePrefix(".")
       if (ext.isEmpty()) {
         return PomfValidationResult.Rejected(
-          "فایل پسوند ندارد؛ سرویس آپلود فایل‌های بدون پسوند را قبول نمی‌کند."
+          "فایل انتخاب‌شده پسوند ندارد؛ لطفاً فایلی با پسوند معتبر انتخاب کنید."
         )
       }
       if (ext in BLOCKED_EXTENSIONS) {
         return PomfValidationResult.Rejected(
-          "پسوند .$ext روی سرور pomf.lain.la مجاز نیست و رد می‌شود. برای اسناد یا فایل‌های فشرده از .pdf یا .7z استفاده کنید."
+          "پسوند .$ext پشتیبانی نمی‌شود. برای اسناد یا فایل‌های فشرده می‌توانید از .pdf یا .7z استفاده کنید."
         )
       }
       if (ext !in ALLOWED_EXTENSIONS) {
         return PomfValidationResult.Warning(
           extension = ext,
-          message =
-            "پسوند .$ext در فهرست پسوندهای تست‌شده نیست، اما می‌توانید آپلود آن را امتحان کنید.",
+          message = "پسوند .$ext ممکن است پشتیبانی نشود.",
         )
       }
       return PomfValidationResult.Allowed(ext)
