@@ -48,12 +48,24 @@ class CardinalRepository(context: Context) {
     Collections.synchronizedSet(mutableSetOf())
 
   private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-  private val memoryMessagesCache = LruCache<Long, List<MessageDto>>(32)
-  private val parsedChatCache = LruCache<Long, Pair<String, ChatDto>>(200)
-  private val parsedMessageCache = LruCache<Long, Pair<String, MessageDto>>(1200)
+  private val memoryMessagesCache = LruCache<Long, List<MessageDto>>(12)
+  private val parsedChatCache = LruCache<Long, Pair<String, ChatDto>>(96)
+  private val parsedMessageCache = LruCache<Long, Pair<String, MessageDto>>(450)
   private val lastSyncedAutoDelete = ConcurrentHashMap<Long, Int>()
   private val lastSyncedThemes = ConcurrentHashMap<Long, String>()
   private val lastSyncedReactionSignatures = ConcurrentHashMap<Long, String>()
+
+  fun trimMemoryCaches(aggressive: Boolean) {
+    if (aggressive) {
+      memoryMessagesCache.evictAll()
+      parsedChatCache.evictAll()
+      parsedMessageCache.evictAll()
+    } else {
+      memoryMessagesCache.trimToSize(4)
+      parsedChatCache.trimToSize(32)
+      parsedMessageCache.trimToSize(120)
+    }
+  }
 
   val tokenFlow: Flow<String?> = prefs.tokenFlow
   val authSessionState: StateFlow<AuthSessionState> =

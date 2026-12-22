@@ -191,7 +191,23 @@ fun ChatDetailScreen(
   val isSaved = chat?.isSavedChat() == true
   val activeThemeKey = mainState.activeThemeKey ?: chat?.themeColor ?: "default"
   val activeThemeSpec = remember(activeThemeKey) { CardinalChatThemes.forKey(activeThemeKey) }
-  val uniqueMessages = remember(state.messages) { state.messages.distinctBy { it.id } }
+  val uniqueMessages =
+    remember(state.messages) {
+      val list = state.messages
+      if (list.size <= 1) {
+        list
+      } else {
+        val seen = HashSet<Long>(list.size * 2)
+        var hasDup = false
+        for (i in list.indices) {
+          if (!seen.add(list[i].id)) {
+            hasDup = true
+            break
+          }
+        }
+        if (hasDup) list.distinctBy { it.id } else list
+      }
+    }
   val listState = rememberLazyListState()
 
   var showTopMenu by remember { mutableStateOf(false) }
@@ -812,7 +828,7 @@ fun ChatDetailScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier =
               Modifier.align(AbsoluteAlignment.CenterLeft)
-                .offset {
+                .absoluteOffset {
                   val edgeOffsetPx = (getSwipeBackPx() * 0.32f).coerceAtMost(maxEdgeOffsetPx)
                   IntOffset(edgeOffsetPx.roundToInt(), 0)
                 }
@@ -1763,6 +1779,14 @@ fun ChatDetailScreen(
         remember(activeThemeKey, extColors.isDark) {
           CardinalChatThemes.outgoingBrush(activeThemeKey, extColors.isDark)
         }
+      val hoistedOutgoingTextColor =
+        remember(activeThemeKey, extColors.isDark) {
+          CardinalChatThemes.outgoingTextColor(activeThemeKey, extColors.isDark)
+        }
+      val hoistedOutgoingMetaColor =
+        remember(activeThemeKey, extColors.isDark) {
+          CardinalChatThemes.outgoingMetaColor(activeThemeKey, extColors.isDark)
+        }
 
       ChatWallpaperBackground(
         wallpaperKey = wallpaperKey,
@@ -2140,10 +2164,12 @@ fun ChatDetailScreen(
               val liveViews = mainState.activeChatViews[msg.id] ?: msg.viewsCount
               val livePoll = mainState.activeChatPolls[msg.id] ?: msg.poll
               val effectiveMsg =
-                if (liveViews != msg.viewsCount || livePoll != msg.poll) {
-                  msg.copy(viewsCount = liveViews, poll = livePoll)
-                } else {
-                  msg
+                remember(msg, liveViews, livePoll) {
+                  if (liveViews != msg.viewsCount || livePoll != msg.poll) {
+                    msg.copy(viewsCount = liveViews, poll = livePoll)
+                  } else {
+                    msg
+                  }
                 }
               val canClosePoll =
                 msg.isMine ||
@@ -2155,6 +2181,8 @@ fun ChatDetailScreen(
                 chatType = chat?.type ?: "private",
                 themeKey = activeThemeKey,
                 outgoingBrush = hoistedOutgoingBrush,
+                outgoingTextColor = hoistedOutgoingTextColor,
+                outgoingMetaColor = hoistedOutgoingMetaColor,
                 messageFontSizeSp = messageFontSize,
                 signMessages = chat?.signMessages == true,
                 allowGlassMessages = chat?.allowGlassMessages == true,
@@ -3726,6 +3754,14 @@ private val BubbleShapePeerMiddle =
   RoundedCornerShape(topStart = 16.dp, topEnd = 6.dp, bottomEnd = 6.dp, bottomStart = 16.dp)
 private val BubbleShapePeerLast =
   RoundedCornerShape(topStart = 16.dp, topEnd = 6.dp, bottomEnd = 4.dp, bottomStart = 16.dp)
+private val ReplyQuoteShape = RoundedCornerShape(7.dp)
+private val ReplyBarShape = RoundedCornerShape(2.dp)
+private val ReactionChipShape = RoundedCornerShape(50)
+private val PillShape = RoundedCornerShape(999.dp)
+private val InviteCardShape = RoundedCornerShape(12.dp)
+private val ForwardChipShape = RoundedCornerShape(6.dp)
+private val SenderNameClipShape = RoundedCornerShape(4.dp)
+private val TickClipShape = RoundedCornerShape(8.dp)
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -3735,6 +3771,8 @@ private fun MessageBubbleItem(
   chatType: String,
   themeKey: String = "default",
   outgoingBrush: Brush,
+  outgoingTextColor: Color,
+  outgoingMetaColor: Color,
   messageFontSizeSp: Float = 15f,
   signMessages: Boolean,
   allowGlassMessages: Boolean,
@@ -3822,15 +3860,14 @@ private fun MessageBubbleItem(
   val maxDragPx = remember(density) { with(density) { 82.dp.toPx() } }
   var swipeOffsetPx by remember { mutableFloatStateOf(0f) }
   var swipeResetJob by remember { mutableStateOf<Job?>(null) }
-  LaunchedEffect(message.id) {
+  val swipeBoundId = remember { longArrayOf(message.id) }
+  if (swipeBoundId[0] != message.id) {
+    swipeBoundId[0] = message.id
     swipeResetJob?.cancel()
     swipeResetJob = null
-    swipeOffsetPx = 0f
+    if (swipeOffsetPx != 0f) swipeOffsetPx = 0f
   }
   val showReplyBadge by remember { derivedStateOf { swipeOffsetPx < -2f } }
-  val isReplyTriggered by remember(triggerPx) {
-    derivedStateOf { swipeOffsetPx <= -triggerPx }
-  }
 
   // In RTL: Start is RIGHT (outgoing), End is LEFT (incoming).
   // Grouped bubbles tighten adjacent vertical corners to 6dp while preserving 16dp outer corners and 4dp tail.
@@ -3866,12 +3903,8 @@ private fun MessageBubbleItem(
     chatType == "group" && senderIsPremiumYellow && !senderIsVerifiedBlue
   val isGroupBubbleWithBlueBadge =
     chatType == "group" && senderIsVerifiedBlue && !senderIsPremiumYellow
-  val textColor =
-    if (isMine) CardinalChatThemes.outgoingTextColor(themeKey, extColors.isDark)
-    else extColors.incomingText
-  val metaColor =
-    if (isMine) CardinalChatThemes.outgoingMetaColor(themeKey, extColors.isDark)
-    else extColors.textDim
+  val textColor = if (isMine) outgoingTextColor else extColors.incomingText
+  val metaColor = if (isMine) outgoingMetaColor else extColors.textDim
   val linkColor = if (isMine) {
     if (extColors.isDark) Color(0xFFBAE6FD) else extColors.accentText
   } else extColors.accentText
@@ -4002,6 +4035,9 @@ private fun MessageBubbleItem(
     if (showReplyBadge) {
       val accentColor = extColors.accent
       val surfaceColor = extColors.topBarBackground
+      val isReplyTriggered by remember(triggerPx) {
+        derivedStateOf { swipeOffsetPx <= -triggerPx }
+      }
       Box(
         modifier =
           Modifier.align(AbsoluteAlignment.CenterRight)
@@ -4039,7 +4075,7 @@ private fun MessageBubbleItem(
     }
 
   Row(
-    modifier = Modifier.fillMaxWidth().offset { IntOffset(swipeOffsetPx.roundToInt(), 0) },
+    modifier = Modifier.fillMaxWidth().absoluteOffset { IntOffset(swipeOffsetPx.roundToInt(), 0) },
     verticalAlignment = Alignment.CenterVertically,
   ) {
     if (isSelectionMode && isSelectable) {
@@ -4184,13 +4220,15 @@ private fun MessageBubbleItem(
                   val idx = abs(message.sender.id.hashCode()) % palette.size
                   palette[idx]
                 }
+              val onSenderNameClick =
+                remember(message.sender.id, actions) { { actions.onSenderClick(message.sender.id) } }
               Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 modifier =
                   Modifier.padding(bottom = 2.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .clickable { actions.onSenderClick(message.sender.id) },
+                    .clip(SenderNameClipShape)
+                    .clickable(onClick = onSenderNameClick),
               ) {
                 Text(
                   text = message.sender.fullName,
@@ -4214,13 +4252,14 @@ private fun MessageBubbleItem(
           if (message.forwardedFrom != null) {
             val ff = message.forwardedFrom
             val displaySource = ff.chatTitle?.takeIf { it.isNotBlank() } ?: ff.name ?: "کاربر"
+            val onForwardClick = remember(ff, actions) { { actions.onForwardedFromClick(ff) } }
             Row(
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(4.dp),
               modifier =
                 Modifier.padding(bottom = 4.dp)
-                  .clip(RoundedCornerShape(6.dp))
-                  .clickable { actions.onForwardedFromClick(ff) }
+                  .clip(ForwardChipShape)
+                  .clickable(onClick = onForwardClick)
                   .padding(horizontal = 2.dp, vertical = 1.dp),
             ) {
               Icon(
@@ -4239,28 +4278,25 @@ private fun MessageBubbleItem(
           }
 
           if (message.replyTo != null) {
-            Surface(
-              color =
-                if (isMine) extColors.outgoingReplyBg
-                else extColors.incomingReplyBg,
-              shape = RoundedCornerShape(7.dp),
+            val replyId = message.replyTo.id
+            val onReplyClick = remember(replyId, actions) { { actions.onReplyQuoteClick(replyId) } }
+            Row(
               modifier =
                 Modifier.fillMaxWidth()
                   .padding(bottom = 4.dp)
-                  .clip(RoundedCornerShape(7.dp))
-                  .clickable { actions.onReplyQuoteClick(message.replyTo.id) },
+                  .clip(ReplyQuoteShape)
+                  .background(if (isMine) extColors.outgoingReplyBg else extColors.incomingReplyBg)
+                  .clickable(onClick = onReplyClick)
+                  .padding(horizontal = 9.dp, vertical = 5.dp),
+              verticalAlignment = Alignment.CenterVertically,
             ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-              ) {
                 Box(
                   modifier =
                     Modifier.width(2.5.dp)
                       .height(26.dp)
                       .background(
                         if (isMine) extColors.outgoingReplyBar else extColors.incomingReplyBar,
-                        RoundedCornerShape(2.dp),
+                        ReplyBarShape,
                       )
                 )
                 Spacer(modifier = Modifier.width(7.dp))
@@ -4285,7 +4321,6 @@ private fun MessageBubbleItem(
                     overflow = TextOverflow.Ellipsis,
                   )
                 }
-              }
             }
           }
 
@@ -4398,27 +4433,45 @@ private fun MessageBubbleItem(
                   lineHeight = 52.sp,
                 )
               } else if (bodyTextToRender.isNotBlank()) {
+                val onUsernameClickRef = remember(actions) { actions::onUsernameClick }
+                val onHashtagClickRef = remember(actions) { actions::onHashtagClick }
+                val onPermalinkClickRef = remember(actions) { actions::onPermalinkClick }
+                val onInviteCodeClickRef = remember(actions) { actions::onInviteCodeClick }
+                val onUrlClickRef = remember(actions) { actions::onUrlClick }
+                val onPlainTextClickRef =
+                  remember(isSelectionMode, onToggleSelect, onMenuClick) {
+                    { if (isSelectionMode) onToggleSelect() else onMenuClick() }
+                  }
+                val onLongPressRef =
+                  remember(isSelectionMode, onToggleSelect, onEnterSelection) {
+                    { if (isSelectionMode) onToggleSelect() else onEnterSelection() }
+                  }
+                val canDoubleTapReact =
+                  !isSelectionMode && !message.isDeleted && message.id > 0L && onQuickReact != null
+                val onDoubleTapRef: (() -> Unit)? =
+                  remember(canDoubleTapReact, onQuickReact, bubbleHaptic) {
+                    if (canDoubleTapReact) {
+                      {
+                        bubbleHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        heartBurstTrigger++
+                        onQuickReact()
+                      }
+                    } else null
+                  }
                 RichMessageText(
                   text = bodyTextToRender,
                   textColor = textColor,
                   linkColor = linkColor,
                   fontSize = messageFontSizeSp.sp,
                   highlightUsername = highlightUsername,
-                  onUsernameClick = actions::onUsernameClick,
-                  onHashtagClick = actions::onHashtagClick,
-                  onPermalinkClick = actions::onPermalinkClick,
-                  onInviteCodeClick = actions::onInviteCodeClick,
-                  onUrlClick = actions::onUrlClick,
-                  onPlainTextClick = { if (isSelectionMode) onToggleSelect() else onMenuClick() },
-                  onLongPress = { if (isSelectionMode) onToggleSelect() else onEnterSelection() },
-                  onDoubleTap =
-                    if (!isSelectionMode && !message.isDeleted && message.id > 0L && onQuickReact != null) {
-                      {
-                        bubbleHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        heartBurstTrigger++
-                        onQuickReact()
-                      }
-                    } else null,
+                  onUsernameClick = onUsernameClickRef,
+                  onHashtagClick = onHashtagClickRef,
+                  onPermalinkClick = onPermalinkClickRef,
+                  onInviteCodeClick = onInviteCodeClickRef,
+                  onUrlClick = onUrlClickRef,
+                  onPlainTextClick = onPlainTextClickRef,
+                  onLongPress = onLongPressRef,
+                  onDoubleTap = onDoubleTapRef,
                 )
               }
 
@@ -4429,7 +4482,7 @@ private fun MessageBubbleItem(
                   color =
                     if (isMine) extColors.outgoingReplyBg
                     else MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
-                  shape = RoundedCornerShape(12.dp),
+                  shape = InviteCardShape,
                   border = BorderStroke(0.75.dp, linkColor.copy(alpha = 0.3f)),
                   modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -4568,7 +4621,7 @@ private fun MessageBubbleItem(
             if (isJumboEmoji) {
               Surface(
                 color = extColors.datePillBg,
-                shape = RoundedCornerShape(999.dp),
+                shape = PillShape,
               ) {
                 Row(
                   modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
@@ -4592,7 +4645,7 @@ private fun MessageBubbleItem(
                     Box(
                       modifier =
                         if (status == "failed")
-                          Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onMenuClick)
+                          Modifier.clip(TickClipShape).clickable(onClick = onMenuClick)
                         else Modifier
                     ) {
                       DeliveryTicks(
@@ -4625,9 +4678,9 @@ private fun MessageBubbleItem(
                   modifier =
                     when {
                       status == "failed" ->
-                        Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onMenuClick)
+                        Modifier.clip(TickClipShape).clickable(onClick = onMenuClick)
                       chatType == "group" && message.id > 0L ->
-                        Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onSeenByClick)
+                        Modifier.clip(TickClipShape).clickable(onClick = onSeenByClick)
                       else -> Modifier
                     }
                 ) {
@@ -4664,7 +4717,7 @@ private fun MessageBubbleItem(
             reactionItems.forEach { reaction ->
               Surface(
                 onClick = { onReactionToggle(reaction.emoji) },
-                shape = RoundedCornerShape(50),
+                shape = ReactionChipShape,
                 color =
                   if (reaction.reactedByMe) extColors.accentSoft
                   else if (extColors.isDark) Color(0xFF1F2530)
@@ -4700,6 +4753,8 @@ private fun MessageBubbleItem(
           modifier = Modifier.width(36.dp),
           contentAlignment = Alignment.BottomEnd,
         ) {
+          val onGroupSenderClick =
+            remember(message.sender.id, actions) { { actions.onSenderClick(message.sender.id) } }
           CardinalAvatar(
             title = message.sender.fullName,
             avatarUrl = message.sender.avatarUrl,
@@ -4711,7 +4766,7 @@ private fun MessageBubbleItem(
             ),
             size = 32.dp,
             modifier = Modifier.testTag("group_sender_avatar_${message.sender.id}"),
-            onClick = { actions.onSenderClick(message.sender.id) },
+            onClick = onGroupSenderClick,
           )
         }
       } else {

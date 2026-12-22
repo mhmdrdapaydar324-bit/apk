@@ -64,6 +64,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import coil.request.ImageRequest
+import coil.size.Precision
 import com.example.data.local.ThemeMode
 import com.example.data.model.AdDto
 import com.example.data.model.BadgeStatusDto
@@ -2073,7 +2074,9 @@ private fun SponsoredAdBanner(ad: AdDto, onClick: () -> Unit) {
             remember(resolvedImg, context) {
               ImageRequest.Builder(context)
                 .data(resolvedImg)
-                .crossfade(160)
+                .size(160, 160)
+                .precision(Precision.INEXACT)
+                .crossfade(false)
                 .build()
             }
           var adImgError by remember(resolvedImg) { mutableStateOf(false) }
@@ -2270,14 +2273,18 @@ private fun ChatListRow(
       else -> Color.Transparent
     }
 
+  val onRowClick = remember(chat, actions) { { actions.onClick(chat) } }
+  val onRowLongClick = remember(chat, actions) { { actions.onLongClick(chat) } }
+  val onAvatarLongClick = remember(chat, actions) { { actions.onAvatarLongClick(chat) } }
+
   Row(
     modifier =
       Modifier.fillMaxWidth()
         .height(74.dp)
         .background(rowBgColor)
         .combinedClickable(
-          onClick = { actions.onClick(chat) },
-          onLongClick = { actions.onLongClick(chat) },
+          onClick = onRowClick,
+          onLongClick = onRowLongClick,
         )
         .padding(horizontal = 14.dp)
         .testTag("chat_item_${chat.id}"),
@@ -2289,8 +2296,8 @@ private fun ChatListRow(
       modifier =
         Modifier.size(54.dp)
           .combinedClickable(
-            onClick = { actions.onClick(chat) },
-            onLongClick = { actions.onAvatarLongClick(chat) },
+            onClick = onRowClick,
+            onLongClick = onAvatarLongClick,
           )
           .testTag("chat_avatar_${chat.id}"),
     ) {

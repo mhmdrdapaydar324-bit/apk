@@ -194,21 +194,53 @@ fun PremiumYellowBadge(size: Dp = 16.dp) {
   )
 }
 
-private val dataUriBitmapCache =
-  object : LruCache<String, ImageBitmap>(12 * 1024) {
+private val avatarDataUriBitmapCache =
+  object : LruCache<String, ImageBitmap>(3 * 1024) {
     override fun sizeOf(key: String, value: ImageBitmap): Int {
       val kb = ((value.width.toLong() * value.height.toLong() * 4L) / 1024L).toInt()
       return kb.coerceAtLeast(1)
     }
   }
 
+private val mediaDataUriBitmapCache =
+  object : LruCache<String, ImageBitmap>(5 * 1024) {
+    override fun sizeOf(key: String, value: ImageBitmap): Int {
+      val kb = ((value.width.toLong() * value.height.toLong() * 4L) / 1024L).toInt()
+      return kb.coerceAtLeast(1)
+    }
+  }
+
+private val avatarBrushCache = LruCache<Long, Brush>(64)
+
+private fun dataUriCacheFor(maxDim: Int): LruCache<String, ImageBitmap> =
+  if (maxDim <= 160) avatarDataUriBitmapCache else mediaDataUriBitmapCache
+
+private fun dataUriCacheKey(url: String, maxDim: Int): String = "$maxDim:$url"
+
 fun clearDataUriBitmapCache() {
-  dataUriBitmapCache.evictAll()
+  avatarDataUriBitmapCache.evictAll()
+  mediaDataUriBitmapCache.evictAll()
 }
 
-fun decodeDataUriImageBitmap(url: String?): ImageBitmap? {
+fun trimDataUriBitmapCache(aggressive: Boolean) {
+  if (aggressive) {
+    mediaDataUriBitmapCache.evictAll()
+    avatarDataUriBitmapCache.trimToSize(1024)
+  } else {
+    mediaDataUriBitmapCache.trimToSize(2 * 1024)
+    avatarDataUriBitmapCache.trimToSize(1536)
+  }
+}
+
+fun decodeDataUriImageBitmap(
+  url: String?,
+  maxDim: Int = 512,
+  useCache: Boolean = true,
+): ImageBitmap? {
   if (url == null || !url.startsWith("data:image/", ignoreCase = true)) return null
-  dataUriBitmapCache.get(url)?.let { return it }
+  val cache = if (useCache) dataUriCacheFor(maxDim) else null
+  val cacheKey = if (useCache) dataUriCacheKey(url, maxDim) else ""
+  cache?.get(cacheKey)?.let { return it }
   val decoded =
     try {
       val commaIdx = url.indexOf(',')
@@ -217,28 +249,56 @@ fun decodeDataUriImageBitmap(url: String?): ImageBitmap? {
       val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
       BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
       var sampleSize = 1
-      val maxDim = 1024
-      while (bounds.outWidth / sampleSize > maxDim || bounds.outHeight / sampleSize > maxDim) {
+      val safeMax = maxDim.coerceAtLeast(64)
+      while (bounds.outWidth / (sampleSize * 2) >= safeMax && bounds.outHeight / (sampleSize * 2) >= safeMax) {
         sampleSize *= 2
       }
-      val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-      BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+      val opts =
+        BitmapFactory.Options().apply {
+          inSampleSize = sampleSize
+          inPreferredConfig =
+            if (safeMax <= 160) android.graphics.Bitmap.Config.ARGB_8888
+            else android.graphics.Bitmap.Config.ARGB_8888
+        }
+      val rawBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+      val largest = maxOf(rawBitmap.width, rawBitmap.height)
+      val finalBitmap =
+        if (largest > safeMax) {
+          val scale = safeMax.toFloat() / largest.toFloat()
+          val tw = (rawBitmap.width * scale).toInt().coerceAtLeast(1)
+          val th = (rawBitmap.height * scale).toInt().coerceAtLeast(1)
+          val scaled = android.graphics.Bitmap.createScaledBitmap(rawBitmap, tw, th, true)
+          if (scaled !== rawBitmap) rawBitmap.recycle()
+          scaled
+        } else {
+          rawBitmap
+        }
+      finalBitmap.asImageBitmap()
     } catch (_: Throwable) {
       null
     }
-  if (decoded != null) {
-    dataUriBitmapCache.put(url, decoded)
+  if (decoded != null && cache != null) {
+    cache.put(cacheKey, decoded)
   }
   return decoded
 }
 
 @Composable
-fun rememberDataUriImageBitmap(url: String?): ImageBitmap? {
+fun rememberDataUriImageBitmap(
+  url: String?,
+  maxDim: Int = 512,
+  useCache: Boolean = true,
+): ImageBitmap? {
   if (url.isNullOrBlank() || !url.startsWith("data:image/", ignoreCase = true)) return null
-  val cached = remember(url) { dataUriBitmapCache.get(url) }
+  val cached =
+    if (useCache) {
+      remember(url, maxDim) { dataUriCacheFor(maxDim).get(dataUriCacheKey(url, maxDim)) }
+    } else {
+      null
+    }
   if (cached != null) return cached
-  val state = produceState<ImageBitmap?>(initialValue = null, key1 = url) {
-    value = withContext(Dispatchers.Default) { decodeDataUriImageBitmap(url) }
+  val state = produceState<ImageBitmap?>(initialValue = null, key1 = url, key2 = maxDim, key3 = useCache) {
+    value = withContext(Dispatchers.Default) { decodeDataUriImageBitmap(url, maxDim = maxDim, useCache = useCache) }
   }
   return state.value
 }
@@ -337,7 +397,7 @@ fun CardinalAvatar(
   val resolvedUrl = remember(avatarUrl) { Formatters.resolveMediaUrl(avatarUrl) }
   val dataBitmap =
     if (!resolvedUrl.isNullOrBlank() && resolvedUrl.startsWith("data:image/", ignoreCase = true)) {
-      rememberDataUriImageBitmap(resolvedUrl)
+      rememberDataUriImageBitmap(resolvedUrl, maxDim = 128)
     } else {
       null
     }
@@ -347,11 +407,13 @@ fun CardinalAvatar(
   val bgColor = remember(avatarColor) { Formatters.parseHexColor(avatarColor, fallback = VerifiedBlue) }
   val avatarBrush =
     remember(bgColor) {
-      Brush.linearGradient(
-        colors = listOf(bgColor, bgColor.copy(alpha = 0.78f)),
-        start = Offset.Zero,
-        end = Offset(140f, 140f),
-      )
+      val colorKey = bgColor.value.toLong()
+      avatarBrushCache.get(colorKey)
+        ?: Brush.linearGradient(
+          colors = listOf(bgColor, bgColor.copy(alpha = 0.78f)),
+          start = Offset.Zero,
+          end = Offset(140f, 140f),
+        ).also { avatarBrushCache.put(colorKey, it) }
     }
   val savedBrush = SAVED_AVATAR_BRUSH
   val supportBotBrush = SUPPORT_BOT_BRUSH
@@ -836,7 +898,10 @@ fun CardinalTypingDots(
         )
       Box(
         modifier =
-          Modifier.size(5.dp).clip(CircleShape).background(color.copy(alpha = alpha))
+          Modifier.size(5.dp)
+            .graphicsLayer { this.alpha = alpha }
+            .clip(CircleShape)
+            .background(color)
       )
     }
   }
@@ -856,9 +921,14 @@ fun ShimmerChatListPlaceholder(count: Int = 6) {
         ),
       label = "shimmerAlpha",
     )
-  val shimmerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = alpha)
+  val shimmerColor = MaterialTheme.colorScheme.surfaceVariant
 
-  Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+  Column(
+    modifier =
+      Modifier.fillMaxWidth()
+        .padding(horizontal = 16.dp, vertical = 8.dp)
+        .graphicsLayer { this.alpha = alpha }
+  ) {
     repeat(count) {
       Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
@@ -1012,7 +1082,7 @@ fun LinkMediaCard(
     var imgLoading by remember(safeMediaUrl) { mutableStateOf(true) }
     var imgError by remember(safeMediaUrl) { mutableStateOf(false) }
     var retryKey by remember(safeMediaUrl) { mutableIntStateOf(0) }
-    val dataBitmap = rememberDataUriImageBitmap(safeMediaUrl)
+    val dataBitmap = rememberDataUriImageBitmap(safeMediaUrl, maxDim = 512)
     val density = LocalDensity.current
     val targetWidthPx = remember(density) { with(density) { 300.dp.roundToPx() }.coerceIn(240, 960) }
     val targetHeightPx = remember(density) { with(density) { 260.dp.roundToPx() }.coerceIn(200, 780) }
@@ -1385,7 +1455,7 @@ fun MediaLightboxDialog(
         val context = LocalContext.current
         var lightboxLoading by remember(url) { mutableStateOf(true) }
         var lightboxError by remember(url) { mutableStateOf(false) }
-        val dataBitmap = rememberDataUriImageBitmap(url)
+        val dataBitmap = rememberDataUriImageBitmap(url, maxDim = 1024, useCache = false)
 
         if (dataBitmap != null) {
           lightboxLoading = false
@@ -1514,6 +1584,16 @@ private val FENCED_CODE_BLOCK_REGEX =
   Regex("""```([a-zA-Z0-9_+#.-]*)[^\S\n]*\n?([\s\S]*?)```""")
 
 private val RICH_SEGMENTS_CACHE = LruCache<String, List<RichMessageSegment>>(250)
+
+fun trimRichTextCaches(aggressive: Boolean) {
+  if (aggressive) {
+    RICH_SEGMENTS_CACHE.evictAll()
+    RICH_MESSAGE_CACHE.evictAll()
+  } else {
+    RICH_SEGMENTS_CACHE.trimToSize(64)
+    RICH_MESSAGE_CACHE.trimToSize(100)
+  }
+}
 
 private fun parseRichMessageSegments(raw: String): List<RichMessageSegment> {
   if (!raw.contains("```")) return listOf(RichMessageSegment.Text(raw))
@@ -1736,11 +1816,15 @@ private fun RichTextParagraph(
   highlightUsername: String? = null,
   modifier: Modifier = Modifier,
 ) {
-  val baseStyle = MaterialTheme.typography.bodyLarge.copy(
-    color = textColor,
-    fontSize = if (fontSize != TextUnit.Unspecified) fontSize else MaterialTheme.typography.bodyLarge.fontSize,
-    lineHeight = if (fontSize != TextUnit.Unspecified) (fontSize.value * 1.48f).sp else MaterialTheme.typography.bodyLarge.lineHeight,
-  )
+  val themeBodyLarge = MaterialTheme.typography.bodyLarge
+  val baseStyle =
+    remember(textColor, fontSize, themeBodyLarge) {
+      themeBodyLarge.copy(
+        color = textColor,
+        fontSize = if (fontSize != TextUnit.Unspecified) fontSize else themeBodyLarge.fontSize,
+        lineHeight = if (fontSize != TextUnit.Unspecified) (fontSize.value * 1.48f).sp else themeBodyLarge.lineHeight,
+      )
+    }
   val cleanHighlightUser = highlightUsername?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }
   val isPlainText = remember(text) { !hasPotentialRichTokens(text) }
   if (isPlainText) {
@@ -1754,7 +1838,7 @@ private fun RichTextParagraph(
 
   var revealedSpoilers by remember(text) { mutableStateOf<Set<Int>>(emptySet()) }
   val layoutHolder = remember(text) { TextLayoutResultHolder() }
-  val codeBg = textColor.copy(alpha = 0.13f)
+  val codeBg = remember(textColor) { textColor.copy(alpha = 0.13f) }
 
   val latestOnUsernameClick by rememberUpdatedState(onUsernameClick)
   val latestOnInviteCodeClick by rememberUpdatedState(onInviteCodeClick)
@@ -1766,7 +1850,7 @@ private fun RichTextParagraph(
   val latestOnLongPress by rememberUpdatedState(onLongPress)
 
   val annotated =
-    remember(text, revealedSpoilers, textColor, linkColor, cleanHighlightUser) {
+    remember(text, revealedSpoilers, textColor, linkColor, cleanHighlightUser, codeBg) {
       buildRichMessageAnnotatedString(
         raw = text,
         revealedSpoilers = revealedSpoilers,
@@ -1776,6 +1860,7 @@ private fun RichTextParagraph(
         highlightUsername = cleanHighlightUser,
       )
     }
+  val latestAnnotated by rememberUpdatedState(annotated)
 
   val hasDoubleTap = onDoubleTap != null
   Text(
@@ -1783,7 +1868,7 @@ private fun RichTextParagraph(
     style = baseStyle,
     onTextLayout = { layoutHolder.value = it },
     modifier =
-      modifier.pointerInput(annotated, hasDoubleTap) {
+      modifier.pointerInput(hasDoubleTap) {
         detectTapGestures(
           onTap = { tapOffset ->
             val layout = layoutHolder.value
@@ -1802,11 +1887,12 @@ private fun RichTextParagraph(
               latestOnPlainTextClick()
               return@detectTapGestures
             }
+            val currentAnnotated = latestAnnotated
             val charOffset = layout.getOffsetForPosition(tapOffset)
             val ann =
-              annotated.getStringAnnotations(charOffset, charOffset).firstOrNull()
+              currentAnnotated.getStringAnnotations(charOffset, charOffset).firstOrNull()
                 ?: if (charOffset > 0) {
-                  annotated.getStringAnnotations(charOffset - 1, charOffset - 1).firstOrNull()
+                  currentAnnotated.getStringAnnotations(charOffset - 1, charOffset - 1).firstOrNull()
                 } else null
             when (ann?.tag) {
               "SPOILER" -> {

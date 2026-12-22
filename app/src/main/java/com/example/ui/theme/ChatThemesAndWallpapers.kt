@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
@@ -191,7 +192,11 @@ object CardinalWallpapers {
     all.firstOrNull { it.key == key } ?: all.first()
 }
 
-private val wallpaperPatternCache = LruCache<String, ImageBitmap>(2)
+private val wallpaperPatternCache = LruCache<String, ImageBitmap>(1)
+
+fun clearWallpaperPatternCache() {
+  wallpaperPatternCache.evictAll()
+}
 
 private fun isPatternedWallpaper(key: String): Boolean =
   when (key) {
@@ -371,13 +376,17 @@ fun ChatWallpaperBackground(
   isDark: Boolean,
   modifier: Modifier = Modifier,
 ) {
-  val spec = CardinalWallpapers.forKey(wallpaperKey)
-  val colors = if (isDark) spec.darkColors else spec.lightColors
+  val spec = remember(wallpaperKey) { CardinalWallpapers.forKey(wallpaperKey) }
+  val bgBrush =
+    remember(wallpaperKey, isDark) {
+      val colors = if (isDark) spec.darkColors else spec.lightColors
+      Brush.verticalGradient(colors)
+    }
 
   Box(
     modifier = modifier
       .fillMaxSize()
-      .background(Brush.verticalGradient(colors)),
+      .background(bgBrush),
   ) {
     if (isPatternedWallpaper(spec.key)) {
       Spacer(
@@ -385,7 +394,7 @@ fun ChatWallpaperBackground(
           Modifier.fillMaxSize().drawWithCache {
             val w = size.width.roundToInt().coerceAtLeast(1)
             val h = size.height.roundToInt().coerceAtLeast(1)
-            val scale = minOf(1f, 1080f / w, 2400f / h)
+            val scale = minOf(0.5f, 480f / w, 1066f / h)
             val bw = (w * scale).roundToInt().coerceAtLeast(1)
             val bh = (h * scale).roundToInt().coerceAtLeast(1)
             val patternBitmap = getOrRenderWallpaperPattern(spec.key, isDark, bw, bh)

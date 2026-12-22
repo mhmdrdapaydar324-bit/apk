@@ -187,9 +187,11 @@ class MainActivity : ComponentActivity() {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
       }
 
+      val onMarkHeavyAvatar =
+        remember(mainViewModel) { { url: String -> mainViewModel.markHeavyAvatarDownloaded(url) } }
       CompositionLocalProvider(
         LocalDownloadedHeavyAvatars provides downloadedHeavyAvatars,
-        LocalOnMarkHeavyAvatarDownloaded provides { url -> mainViewModel.markHeavyAvatarDownloaded(url) },
+        LocalOnMarkHeavyAvatarDownloaded provides onMarkHeavyAvatar,
       ) {
         CardinalTheme(themeMode = themeMode) {
           when (authState) {
