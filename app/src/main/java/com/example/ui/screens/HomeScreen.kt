@@ -2223,6 +2223,9 @@ private interface ChatRowActions {
   fun onAvatarLongClick(chat: ChatDto)
 }
 
+private val ReactionBadgeBrush =
+  Brush.linearGradient(listOf(Color(0xFFFB7185), Color(0xFFE11D48)))
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatListRow(
@@ -2446,8 +2449,13 @@ private fun ChatListRow(
         }
       }
 
-      val rawPreview = remember(lastMsg?.previewText, lastMsg?.body) {
-        GlassButtonParser.formatPreview((lastMsg?.previewText ?: lastMsg?.body)?.trim().orEmpty())
+      val rawPreview = remember(lastMsg?.previewText, lastMsg?.body, lastMsg?.messageType) {
+        val candidate = (lastMsg?.previewText ?: lastMsg?.body)?.trim().orEmpty()
+        if (candidate.isEmpty() && lastMsg?.messageType == "voice_link") {
+          Formatters.formatVoicePreview(null)
+        } else {
+          GlassButtonParser.formatPreview(candidate)
+        }
       }
       val isDeletedOrEmpty =
         lastMsg == null ||
@@ -2586,9 +2594,7 @@ private fun ChatListRow(
                 modifier =
                   Modifier.size(22.dp)
                     .clip(CircleShape)
-                    .background(
-                      Brush.linearGradient(listOf(Color(0xFFFB7185), Color(0xFFE11D48)))
-                    )
+                    .background(ReactionBadgeBrush)
                     .testTag("chat_reaction_badge_${chat.id}"),
                 contentAlignment = Alignment.Center,
               ) {
@@ -2601,13 +2607,15 @@ private fun ChatListRow(
               }
             }
             if (unreadMentionsCount > 0) {
+              val mentionBadgeBrush =
+                remember(extColors.accent) {
+                  Brush.linearGradient(listOf(Color(0xFF3390EC), extColors.accent))
+                }
               Box(
                 modifier =
                   Modifier.size(22.dp)
                     .clip(CircleShape)
-                    .background(
-                      Brush.linearGradient(listOf(Color(0xFF3390EC), extColors.accent))
-                    )
+                    .background(mentionBadgeBrush)
                     .testTag("chat_mention_badge_${chat.id}"),
                 contentAlignment = Alignment.Center,
               ) {

@@ -5,6 +5,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.local.DownloadPreferences
 import com.example.data.local.ThemeMode
 import com.example.data.model.*
 import com.example.data.remote.ApiResult
@@ -500,6 +501,7 @@ class MainViewModel(
   private var globalSearchJob: Job? = null
   private var observedUserId: Long? = null
   private var prewarmedUserId: Long? = null
+  private var lastPrewarmedIds: List<Long> = emptyList()
   @Volatile private var lastAdsAndSyncMs: Long = 0L
 
   val themeMode: StateFlow<ThemeMode> =
@@ -712,6 +714,7 @@ class MainViewModel(
         } else {
           observedUserId = null
           prewarmedUserId = null
+          lastPrewarmedIds = emptyList()
           syncEngine.resetSessionState()
           cacheJob?.cancel()
           foldersJob?.cancel()
@@ -751,10 +754,13 @@ class MainViewModel(
         repo.observeCachedChats(userId).distinctUntilChanged().collect { cachedChats ->
           val deduped = cachedChats.distinctBy { c -> c.id }
           _uiState.update { if (it.chats == deduped) it else it.copy(chats = deduped) }
-          if (deduped.isNotEmpty() && prewarmedUserId != userId) {
-            prewarmedUserId = userId
-            val topIds = deduped.sortedByDescending { it.isPinned }.take(8).map { it.id }
-            viewModelScope.launch { repo.prewarmTopChats(userId, topIds) }
+          if (deduped.isNotEmpty()) {
+            val topIds = deduped.take(24).map { it.id }
+            if (prewarmedUserId != userId || topIds != lastPrewarmedIds) {
+              prewarmedUserId = userId
+              lastPrewarmedIds = topIds
+              viewModelScope.launch { repo.prewarmTopChats(userId, topIds) }
+            }
           }
         }
       }
@@ -1174,6 +1180,33 @@ class MainViewModel(
 
   fun setBackgroundSyncEnabled(enabled: Boolean) {
     viewModelScope.launch { repo.prefs.setBackgroundSyncEnabled(enabled) }
+  }
+
+  val downloadPreferencesFlow: StateFlow<DownloadPreferences> =
+    repo.prefs.downloadPreferencesFlow.stateIn(
+      viewModelScope,
+      SharingStarted.WhileSubscribed(5000),
+      DownloadPreferences(),
+    )
+
+  fun setAutoDownloadImagesWifi(enabled: Boolean) {
+    viewModelScope.launch { repo.prefs.setAutoDownloadImagesWifi(enabled) }
+  }
+
+  fun setAutoDownloadVoiceWifi(enabled: Boolean) {
+    viewModelScope.launch { repo.prefs.setAutoDownloadVoiceWifi(enabled) }
+  }
+
+  fun setAutoDownloadMobileData(enabled: Boolean) {
+    viewModelScope.launch { repo.prefs.setAutoDownloadMobileData(enabled) }
+  }
+
+  fun setAutoDownloadMaxMb(maxMb: Int) {
+    viewModelScope.launch { repo.prefs.setAutoDownloadMaxMb(maxMb) }
+  }
+
+  fun setDownloadRetentionDays(days: Int) {
+    viewModelScope.launch { repo.prefs.setDownloadRetentionDays(days) }
   }
 
   fun saveImeHeightPx(heightPx: Int) {

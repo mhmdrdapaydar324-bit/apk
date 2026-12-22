@@ -28,6 +28,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -78,11 +82,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import coil.request.ImageRequest
 import coil.size.Precision
+import com.example.CardinalApplication
+import com.example.data.media.CardinalDownloadManager
+import com.example.data.media.DownloadCategory
+import com.example.data.media.DownloadState
 import com.example.data.model.MediaDto
+import java.io.File
+import kotlinx.coroutines.launch
 import com.example.ui.theme.*
 import com.example.util.AdTargetParser
 import com.example.util.Formatters
@@ -215,7 +226,8 @@ private val avatarBrushCache = LruCache<Long, Brush>(64)
 private fun dataUriCacheFor(maxDim: Int): LruCache<String, ImageBitmap> =
   if (maxDim <= 160) avatarDataUriBitmapCache else mediaDataUriBitmapCache
 
-private fun dataUriCacheKey(url: String, maxDim: Int): String = "$maxDim:$url"
+private fun dataUriCacheKey(url: String, maxDim: Int): String =
+  if (maxDim == 128 || maxDim == 512) url else "$maxDim:$url"
 
 fun clearDataUriBitmapCache() {
   avatarDataUriBitmapCache.evictAll()
@@ -686,16 +698,14 @@ fun DeliveryTicks(
         }
       }
       if (pillBg != null) {
-        Surface(
-          shape = RoundedCornerShape(50),
-          color = pillBg,
-          border = pillBorder?.let { BorderStroke(0.8.dp, it) },
-        ) {
-          DoubleCheckCanvas(
-            color = tickColor,
-            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp),
-          )
-        }
+        DoubleCheckCanvas(
+          color = tickColor,
+          modifier =
+            Modifier
+              .background(pillBg, TickPillShape)
+              .then(if (pillBorder != null) Modifier.border(0.8.dp, pillBorder, TickPillShape) else Modifier)
+              .padding(horizontal = 5.dp, vertical = 1.5.dp),
+        )
       } else {
         DoubleCheckCanvas(color = tickColor)
       }
@@ -715,44 +725,50 @@ fun DeliveryTicks(
   }
 }
 
+private val TickPillShape = RoundedCornerShape(50)
+
 @Composable
 private fun SingleCheckCanvas(color: Color, modifier: Modifier = Modifier) {
-  Canvas(modifier = modifier.size(width = 14.dp, height = 13.dp)) {
-    val sx = size.width / 16f
-    val sy = size.height / 16f
-    val path = Path().apply {
-      moveTo(2.6f * sx, 8.6f * sy)
-      lineTo(6.4f * sx, 12.4f * sy)
-      lineTo(13.8f * sx, 4.2f * sy)
-    }
-    drawPath(
-      path = path,
-      color = color,
-      style = Stroke(width = 2.4f * sx.coerceAtLeast(sy), cap = StrokeCap.Round, join = StrokeJoin.Round),
-    )
-  }
+  Spacer(
+    modifier =
+      modifier.size(width = 14.dp, height = 13.dp).drawWithCache {
+        val sx = size.width / 16f
+        val sy = size.height / 16f
+        val path = Path().apply {
+          moveTo(2.6f * sx, 8.6f * sy)
+          lineTo(6.4f * sx, 12.4f * sy)
+          lineTo(13.8f * sx, 4.2f * sy)
+        }
+        val stroke = Stroke(width = 2.4f * sx.coerceAtLeast(sy), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        onDrawBehind { drawPath(path = path, color = color, style = stroke) }
+      },
+  )
 }
 
 @Composable
 private fun DoubleCheckCanvas(color: Color, modifier: Modifier = Modifier) {
-  Canvas(modifier = modifier.size(width = 20.dp, height = 13.dp)) {
-    val sx = size.width / 24f
-    val sy = size.height / 16f
-    val sw = 2.35f * minOf(sx, sy)
-    val first = Path().apply {
-      moveTo(1.8f * sx, 8.6f * sy)
-      lineTo(5.6f * sx, 12.4f * sy)
-      lineTo(13.6f * sx, 3.8f * sy)
-    }
-    val second = Path().apply {
-      moveTo(9.8f * sx, 9.2f * sy)
-      lineTo(12.8f * sx, 12.4f * sy)
-      lineTo(21.4f * sx, 3.8f * sy)
-    }
-    val style = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
-    drawPath(path = first, color = color, style = style)
-    drawPath(path = second, color = color, style = style)
-  }
+  Spacer(
+    modifier =
+      modifier.size(width = 20.dp, height = 13.dp).drawWithCache {
+        val sx = size.width / 24f
+        val sy = size.height / 16f
+        val first = Path().apply {
+          moveTo(1.8f * sx, 8.6f * sy)
+          lineTo(5.6f * sx, 12.4f * sy)
+          lineTo(13.6f * sx, 3.8f * sy)
+        }
+        val second = Path().apply {
+          moveTo(9.8f * sx, 9.2f * sy)
+          lineTo(12.8f * sx, 12.4f * sy)
+          lineTo(21.4f * sx, 3.8f * sy)
+        }
+        val stroke = Stroke(width = 2.35f * minOf(sx, sy), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        onDrawBehind {
+          drawPath(path = first, color = color, style = stroke)
+          drawPath(path = second, color = color, style = stroke)
+        }
+      },
+  )
 }
 
 @Composable
@@ -1067,21 +1083,58 @@ fun LinkMediaCard(
   textColor: Color = MaterialTheme.colorScheme.onSurface,
   metaColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
   isInOutgoingBubble: Boolean = false,
+  messageId: Long? = null,
+  chatTitle: String? = null,
   modifier: Modifier = Modifier,
 ) {
+  if (media.isAudioOrVoice) {
+    VoiceMessageCard(
+      messageId = messageId ?: media.url.hashCode().toLong(),
+      media = media,
+      isInOutgoingBubble = isInOutgoingBubble,
+      textColor = textColor,
+      metaColor = metaColor,
+      chatTitle = chatTitle,
+      modifier = modifier,
+    )
+    return
+  }
+
   val context = LocalContext.current
+  val app = remember(context) { context.applicationContext as CardinalApplication }
+  val downloadManager = app.downloadManager
+  val scope = rememberCoroutineScope()
   @Suppress("DEPRECATION")
   val clipboard = LocalClipboardManager.current
   val safeMediaUrl = remember(media.url) { Formatters.resolveMediaUrl(media.url) ?: media.url }
-  var isRevealed by remember(media.url) { mutableStateOf(!media.blurByDefault && media.autoDownload) }
-  var showLightbox by remember { mutableStateOf(false) }
+  val activeTasks by downloadManager.activeTasksFlow.collectAsStateWithLifecycle()
+  val records by downloadManager.recordsFlow.collectAsStateWithLifecycle()
+
+  val downloadedRecord =
+    remember(safeMediaUrl, records) { downloadManager.getDownloadedRecord(safeMediaUrl) }
+  val taskState = activeTasks[safeMediaUrl]
+  val isDownloading = taskState is DownloadState.Downloading
+  val downloadingInfo = taskState as? DownloadState.Downloading
+  val failedInfo = taskState as? DownloadState.Failed
+
   val isImage = media.type == "image"
   val isVideo = media.type == "video"
+  val category = remember(media) { CardinalDownloadManager.resolveCategory(media) }
+  var isRevealed by remember(media.url) {
+    mutableStateOf(downloadedRecord != null || (!media.blurByDefault && media.autoDownload))
+  }
+  LaunchedEffect(downloadedRecord?.id) {
+    if (downloadedRecord != null && isImage) isRevealed = true
+  }
+  var showLightbox by remember { mutableStateOf(false) }
 
   if (isImage && isRevealed) {
     var imgLoading by remember(safeMediaUrl) { mutableStateOf(true) }
     var imgError by remember(safeMediaUrl) { mutableStateOf(false) }
     var retryKey by remember(safeMediaUrl) { mutableIntStateOf(0) }
+    val localFile = remember(downloadedRecord?.localPath) {
+      downloadedRecord?.localPath?.let { File(it) }?.takeIf { it.exists() }
+    }
     val dataBitmap = rememberDataUriImageBitmap(safeMediaUrl, maxDim = 512)
     val density = LocalDensity.current
     val targetWidthPx = remember(density) { with(density) { 300.dp.roundToPx() }.coerceIn(240, 960) }
@@ -1091,10 +1144,10 @@ fun LinkMediaCard(
       modifier =
         modifier
           .fillMaxWidth()
-          .heightIn(min = 150.dp, max = 260.dp)
+          .height(220.dp)
           .clip(RoundedCornerShape(14.dp))
           .background(MaterialTheme.colorScheme.surfaceVariant)
-          .clickable { if (dataBitmap != null || !imgError) showLightbox = true },
+          .clickable { if (localFile != null || dataBitmap != null || !imgError) showLightbox = true },
       contentAlignment = Alignment.Center,
     ) {
       if (dataBitmap != null) {
@@ -1102,13 +1155,14 @@ fun LinkMediaCard(
           bitmap = dataBitmap,
           contentDescription = media.filename ?: "تصویر",
           contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxWidth().heightIn(min = 150.dp, max = 260.dp),
+          modifier = Modifier.fillMaxSize(),
         )
       } else {
+        val modelData: Any = localFile ?: safeMediaUrl
         val mediaReq =
-          remember(safeMediaUrl, retryKey, context, targetWidthPx, targetHeightPx) {
+          remember(modelData, retryKey, context, targetWidthPx, targetHeightPx) {
             ImageRequest.Builder(context)
-              .data(safeMediaUrl)
+              .data(modelData)
               .size(targetWidthPx, targetHeightPx)
               .precision(Precision.INEXACT)
               .crossfade(false)
@@ -1126,7 +1180,7 @@ fun LinkMediaCard(
               Log.w("CardinalMedia", "Failed to load media ($safeMediaUrl): ${st.result.throwable.message}")
             }
           },
-          modifier = Modifier.fillMaxWidth().heightIn(min = 150.dp, max = 260.dp),
+          modifier = Modifier.fillMaxSize(),
         )
       }
 
@@ -1159,14 +1213,20 @@ fun LinkMediaCard(
             }
             OutlinedButton(
               onClick = {
-                runCatching {
-                  context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeMediaUrl)))
+                scope.launch {
+                  downloadManager.download(
+                    url = safeMediaUrl,
+                    suggestedFileName = media.filename,
+                    mimeType = media.mime,
+                    category = DownloadCategory.IMAGE,
+                    chatTitle = chatTitle,
+                  )
                 }
               },
               contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
               modifier = Modifier.heightIn(min = 36.dp),
             ) {
-              Text("باز کردن لینک", style = MaterialTheme.typography.labelSmall)
+              Text("دانلود داخلی", style = MaterialTheme.typography.labelSmall)
             }
           }
         }
@@ -1176,6 +1236,19 @@ fun LinkMediaCard(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
+        if (downloadedRecord != null) {
+          Surface(
+            color = Color(0xFF10B981).copy(alpha = 0.88f),
+            shape = RoundedCornerShape(8.dp),
+          ) {
+            Text(
+              text = "دانلودشده",
+              color = Color.White,
+              style = MaterialTheme.typography.labelSmall,
+              modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+            )
+          }
+        }
         Surface(
           color = Color.Black.copy(alpha = 0.62f),
           shape = RoundedCornerShape(8.dp),
@@ -1211,6 +1284,22 @@ fun LinkMediaCard(
     val contentTint = textColor
     val subTint = metaColor
 
+    val startDownloadAction: () -> Unit = {
+      scope.launch {
+        val result =
+          downloadManager.download(
+            url = safeMediaUrl,
+            suggestedFileName = media.filename,
+            mimeType = media.mime,
+            category = category,
+            chatTitle = chatTitle,
+          )
+        if (result is DownloadState.Completed && isImage) {
+          isRevealed = true
+        }
+      }
+    }
+
     Surface(
       shape = RoundedCornerShape(12.dp),
       color = containerBg,
@@ -1225,12 +1314,16 @@ fun LinkMediaCard(
           .fillMaxWidth()
           .clip(RoundedCornerShape(12.dp))
           .clickable {
-            if (isImage) {
-              isRevealed = true
-            } else {
-              runCatching {
-                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeMediaUrl)))
+            when {
+              isDownloading -> downloadManager.cancelDownload(safeMediaUrl)
+              downloadedRecord != null -> {
+                if (isImage) {
+                  isRevealed = true
+                } else {
+                  downloadManager.openDownloadedFile(context, downloadedRecord)
+                }
               }
+              else -> startDownloadAction()
             }
           },
     ) {
@@ -1244,22 +1337,55 @@ fun LinkMediaCard(
             Modifier.size(44.dp)
               .clip(RoundedCornerShape(10.dp))
               .background(
-                if (isImage || isVideo) Color.Black.copy(alpha = 0.22f)
-                else MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                when {
+                  downloadedRecord != null -> Color(0xFF10B981).copy(alpha = 0.16f)
+                  isImage || isVideo -> Color.Black.copy(alpha = 0.20f)
+                  else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                }
               ),
           contentAlignment = Alignment.Center,
         ) {
-          Icon(
-            imageVector =
-              when {
-                isImage -> Icons.Default.Visibility
-                isVideo -> Icons.Default.PlayArrow
-                else -> Icons.AutoMirrored.Filled.InsertDriveFile
-              },
-            contentDescription = null,
-            tint = if (isInOutgoingBubble) textColor else MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(22.dp),
-          )
+          if (isDownloading) {
+            val prog = downloadingInfo?.progress ?: 0f
+            if (prog > 0.02f) {
+              CircularProgressIndicator(
+                progress = { prog },
+                strokeWidth = 2.5.dp,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(34.dp),
+              )
+            } else {
+              CircularProgressIndicator(
+                strokeWidth = 2.5.dp,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(32.dp),
+              )
+            }
+            Icon(
+              imageVector = Icons.Default.Close,
+              contentDescription = "لغو دانلود",
+              tint = MaterialTheme.colorScheme.primary,
+              modifier = Modifier.size(16.dp),
+            )
+          } else {
+            Icon(
+              imageVector =
+                when {
+                  downloadedRecord != null && isVideo -> Icons.Default.PlayArrow
+                  downloadedRecord != null && isImage -> Icons.Default.Visibility
+                  downloadedRecord != null -> Icons.AutoMirrored.Filled.InsertDriveFile
+                  else -> Icons.Rounded.Download
+                },
+              contentDescription = null,
+              tint =
+                when {
+                  downloadedRecord != null -> Color(0xFF10B981)
+                  isInOutgoingBubble -> textColor
+                  else -> MaterialTheme.colorScheme.primary
+                },
+              modifier = Modifier.size(22.dp),
+            )
+          }
         }
         Column(modifier = Modifier.weight(1f)) {
           val displayTitle =
@@ -1281,8 +1407,8 @@ fun LinkMediaCard(
                 val host = parsedUri?.host?.removePrefix("www.")?.takeIf { it.isNotBlank() }
                 when {
                   queryFile != null -> queryFile
-                  isImage -> "تصویر • برای نمایش لمس کنید"
-                  isVideo -> "ویدیو • برای نمایش لمس کنید"
+                  isImage -> "تصویر • برای دانلود لمس کنید"
+                  isVideo -> "ویدیو • برای دانلود لمس کنید"
                   host != null -> "فایل پیوست (${Formatters.ltrIsolate(host)})"
                   else -> "فایل پیوست"
                 }
@@ -1296,51 +1422,94 @@ fun LinkMediaCard(
             overflow = TextOverflow.Ellipsis,
           )
           Spacer(modifier = Modifier.height(2.dp))
-          val metaParts =
-            listOfNotNull(
-              media.format?.uppercase()?.takeIf { it.isNotBlank() },
-              Formatters.formatBytes(media.sizeBytes).ifBlank { null },
-              if (isImage || isVideo) "برای نمایش لمس کنید" else "باز کردن / دانلود",
-            )
+          val metaLine =
+            when {
+              isDownloading && downloadingInfo != null -> {
+                val pct = (downloadingInfo.progress * 100f).toInt()
+                val readStr = Formatters.formatBytes(downloadingInfo.bytesRead)
+                val totalStr =
+                  if (downloadingInfo.totalBytes > 0L) Formatters.formatBytes(downloadingInfo.totalBytes)
+                  else ""
+                if (totalStr.isNotEmpty()) "${Formatters.formatInt(pct)}٪ • $readStr / $totalStr • لغو"
+                else "در حال دانلود... $readStr • لغو"
+              }
+              failedInfo != null -> "${failedInfo.message} • تلاش مجدد"
+              downloadedRecord != null -> {
+                listOfNotNull(
+                  "دانلودشده",
+                  media.format?.uppercase()?.takeIf { it.isNotBlank() },
+                  Formatters.formatBytes(downloadedRecord.sizeBytes).ifBlank { null },
+                ).joinToString(" • ")
+              }
+              else -> {
+                listOfNotNull(
+                  media.format?.uppercase()?.takeIf { it.isNotBlank() },
+                  Formatters.formatBytes(media.sizeBytes).ifBlank { null },
+                  "دانلود درون‌برنامه‌ای",
+                ).joinToString(" • ")
+              }
+            }
           Text(
-            text = metaParts.joinToString(" • "),
+            text = metaLine,
             style = MaterialTheme.typography.labelSmall,
-            color = subTint,
+            color =
+              when {
+                failedInfo != null -> MaterialTheme.colorScheme.error
+                downloadedRecord != null -> Color(0xFF10B981)
+                else -> subTint
+              },
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
         }
-        IconButton(
-          onClick = {
-            clipboard.setText(AnnotatedString(safeMediaUrl))
-            Toast.makeText(context, "لینک رسانه کپی شد.", Toast.LENGTH_SHORT).show()
+        if (downloadedRecord != null) {
+          IconButton(
+            onClick = {
+              scope.launch {
+                val res = downloadManager.exportToPublicDeviceStorage(context, downloadedRecord)
+                Toast.makeText(context, res.getOrElse { it.message ?: "ذخیره ناموفق بود." }, Toast.LENGTH_SHORT).show()
+              }
+            }
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.SaveAlt,
+              contentDescription = "ذخیره در گوشی",
+              tint = subTint,
+              modifier = Modifier.size(18.dp),
+            )
           }
-        ) {
-          Icon(
-            imageVector = Icons.Default.ContentCopy,
-            contentDescription = "کپی لینک رسانه",
-            tint = subTint,
-            modifier = Modifier.size(18.dp),
-          )
-        }
-        Box(
-          modifier = Modifier.padding(end = 6.dp),
-          contentAlignment = Alignment.Center,
-        ) {
-          Icon(
-            imageVector = if (isImage) Icons.Default.Download else Icons.Default.OpenInNew,
-            contentDescription = if (isImage) "دانلود و نمایش تصویر" else "باز کردن لینک",
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(20.dp),
-          )
+          IconButton(onClick = { downloadManager.shareDownloadedFile(context, downloadedRecord) }) {
+            Icon(
+              imageVector = Icons.Rounded.Share,
+              contentDescription = "اشتراک‌گذاری",
+              tint = subTint,
+              modifier = Modifier.size(18.dp),
+            )
+          }
+        } else {
+          IconButton(
+            onClick = {
+              clipboard.setText(AnnotatedString(safeMediaUrl))
+              Toast.makeText(context, "لینک رسانه کپی شد.", Toast.LENGTH_SHORT).show()
+            }
+          ) {
+            Icon(
+              imageVector = Icons.Default.ContentCopy,
+              contentDescription = "کپی لینک رسانه",
+              tint = subTint,
+              modifier = Modifier.size(18.dp),
+            )
+          }
         }
       }
     }
   }
 
   if (showLightbox) {
+    val activeRec = downloadedRecord
     MediaLightboxDialog(
       url = safeMediaUrl,
+      localFilePath = activeRec?.localPath,
       title = media.filename ?: "تصویر",
       onDismiss = { showLightbox = false },
       onCopyLink = {
@@ -1348,10 +1517,49 @@ fun LinkMediaCard(
         Toast.makeText(context, "لینک تصویر کپی شد.", Toast.LENGTH_SHORT).show()
       },
       onOpenExternal = {
-        runCatching {
-          context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeMediaUrl)))
+        if (activeRec != null) {
+          downloadManager.openDownloadedFile(context, activeRec)
+        } else {
+          scope.launch {
+            val res =
+              downloadManager.download(
+                url = safeMediaUrl,
+                suggestedFileName = media.filename,
+                mimeType = media.mime,
+                category = DownloadCategory.IMAGE,
+                chatTitle = chatTitle,
+              )
+            if (res is DownloadState.Completed) {
+              Toast.makeText(context, "تصویر در حافظه برنامه ذخیره شد.", Toast.LENGTH_SHORT).show()
+            } else if (res is DownloadState.Failed) {
+              Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
+            }
+          }
         }
       },
+      onSaveToGallery = {
+        scope.launch {
+          val rec =
+            activeRec
+              ?: (downloadManager.download(
+                url = safeMediaUrl,
+                suggestedFileName = media.filename,
+                mimeType = media.mime,
+                category = DownloadCategory.IMAGE,
+                chatTitle = chatTitle,
+              ) as? DownloadState.Completed)?.record
+          if (rec != null) {
+            val res = downloadManager.exportToPublicDeviceStorage(context, rec)
+            Toast.makeText(context, res.getOrElse { it.message ?: "ذخیره تصویر ناموفق بود." }, Toast.LENGTH_SHORT).show()
+          } else {
+            Toast.makeText(context, "ابتدا تصویر را دانلود کنید.", Toast.LENGTH_SHORT).show()
+          }
+        }
+      },
+      onShare =
+        activeRec?.let { rec ->
+          { downloadManager.shareDownloadedFile(context, rec) }
+        },
     )
   }
 }
@@ -1387,6 +1595,9 @@ fun MediaLightboxDialog(
   onDismiss: () -> Unit,
   onCopyLink: () -> Unit,
   onOpenExternal: () -> Unit,
+  localFilePath: String? = null,
+  onSaveToGallery: (() -> Unit)? = null,
+  onShare: (() -> Unit)? = null,
 ) {
   var scale by remember { mutableFloatStateOf(1f) }
   var offset by remember { mutableStateOf(Offset.Zero) }
@@ -1473,10 +1684,14 @@ fun MediaLightboxDialog(
               },
           )
         } else {
+          val localFile = remember(localFilePath) {
+            localFilePath?.let { File(it) }?.takeIf { it.exists() }
+          }
+          val modelData: Any = localFile ?: url
           val lightboxReq =
-            remember(url, context) {
+            remember(modelData, context) {
               ImageRequest.Builder(context)
-                .data(url)
+                .data(modelData)
                 .crossfade(200)
                 .build()
             }
@@ -1540,11 +1755,21 @@ fun MediaLightboxDialog(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
           )
+          if (onShare != null) {
+            IconButton(onClick = onShare) {
+              Icon(Icons.Rounded.Share, contentDescription = "اشتراک‌گذاری", tint = Color.White)
+            }
+          }
+          if (onSaveToGallery != null) {
+            IconButton(onClick = onSaveToGallery) {
+              Icon(Icons.Rounded.SaveAlt, contentDescription = "ذخیره در گالری", tint = Color.White)
+            }
+          }
           IconButton(onClick = onCopyLink) {
             Icon(Icons.Default.ContentCopy, contentDescription = "کپی لینک", tint = Color.White)
           }
           IconButton(onClick = onOpenExternal) {
-            Icon(Icons.Default.Download, contentDescription = "دانلود در مرورگر", tint = Color.White)
+            Icon(Icons.Rounded.Download, contentDescription = "دانلود درون‌برنامه‌ای", tint = Color.White)
           }
         }
       }
@@ -1888,7 +2113,8 @@ private fun RichTextParagraph(
     style = baseStyle,
     onTextLayout = { layoutHolder.value = it },
     modifier =
-      modifier.pointerInput(hasDoubleTap) {
+      // Keyed on text too: an edited message must not keep the old layout/spoiler state.
+      modifier.pointerInput(text, hasDoubleTap) {
         detectTapGestures(
           onTap = { tapOffset ->
             val layout = layoutHolder.value
@@ -1992,11 +2218,13 @@ private fun buildRichMessageAnnotatedString(
   codeBg: Color,
   highlightUsername: String? = null,
 ): AnnotatedString {
+  val spoilerKey =
+    if (revealedSpoilers.isEmpty()) "" else revealedSpoilers.sorted().joinToString(",")
   val cacheKey =
-    "$raw|${revealedSpoilers.sorted().joinToString(",")}|${baseColor.value}|${linkColor.value}|${codeBg.value}|${highlightUsername.orEmpty()}"
+    "$raw|$spoilerKey|${baseColor.value}|${linkColor.value}|${codeBg.value}|${highlightUsername.orEmpty()}"
   RICH_MESSAGE_CACHE.get(cacheKey)?.let { return it }
   val built = buildAnnotatedString {
-  val lines = raw.split('\n')
+  val lines = if (!raw.contains('\n')) listOf(raw) else raw.split('\n')
   var spoilerCounter = 0
 
   lines.forEachIndexed { lineIdx, lineRaw ->

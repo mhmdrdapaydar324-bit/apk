@@ -34,7 +34,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.CardinalApplication
 import com.example.data.local.ThemeMode
+import com.example.data.media.StorageSummary
 import com.example.data.model.*
 import com.example.data.remote.ApiResult
 import com.example.data.repository.CardinalRepository
@@ -87,11 +89,20 @@ fun ProfileAndSettingsScreen(
         else "مجوز اعلان داده نشد؛ از تنظیمات گوشی می‌توانید آن را فعال کنید."
     }
 
+  val downloadPrefs by mainViewModel.downloadPreferencesFlow.collectAsStateWithLifecycle()
+  val app = remember(context) { context.applicationContext as CardinalApplication }
+  val downloadRecords by app.downloadManager.recordsFlow.collectAsStateWithLifecycle()
+  var storageSummary by remember { mutableStateOf(StorageSummary()) }
+  LaunchedEffect(downloadRecords) {
+    storageSummary = app.downloadManager.computeStorageSummary(context)
+  }
+
   var showEditProfileDialog by remember { mutableStateOf(false) }
   var showChangePasswordDialog by remember { mutableStateOf(false) }
   var showChangePhoneDialog by remember { mutableStateOf(false) }
   var showDeleteAccountDialog by remember { mutableStateOf(false) }
   var showEmojiStatusSheet by remember { mutableStateOf(false) }
+  var showDownloadsManagerSheet by remember { mutableStateOf(false) }
 
   fun refreshExtra() {
     scope.launch {
@@ -554,6 +565,13 @@ fun ProfileAndSettingsScreen(
                   modifier = Modifier.size(20.dp),
                 )
               }
+
+              HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.45f))
+
+              DownloadsStorageSummaryCard(
+                summary = storageSummary,
+                onOpenManager = { showDownloadsManagerSheet = true },
+              )
 
               HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.45f))
 
@@ -1402,6 +1420,20 @@ fun ProfileAndSettingsScreen(
         statusMessage = "وضعیت ایموجی ویژه دارندگان تیک طلایی (VIP) یا تیک آبی رسمی است."
       },
       onDismiss = { showEmojiStatusSheet = false },
+    )
+  }
+
+  if (showDownloadsManagerSheet) {
+    DownloadsManagerSheet(
+      downloadPrefs = downloadPrefs,
+      onSetAutoImagesWifi = { mainViewModel.setAutoDownloadImagesWifi(it) },
+      onSetAutoVoiceWifi = { mainViewModel.setAutoDownloadVoiceWifi(it) },
+      onSetAutoMobileData = { mainViewModel.setAutoDownloadMobileData(it) },
+      onSetAutoMaxMb = { mainViewModel.setAutoDownloadMaxMb(it) },
+      onSetRetentionDays = { mainViewModel.setDownloadRetentionDays(it) },
+      onClearHeavyAvatars = { mainViewModel.clearHeavyAvatarsRecord() },
+      onSummaryChanged = { storageSummary = it },
+      onDismiss = { showDownloadsManagerSheet = false },
     )
   }
 }

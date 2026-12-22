@@ -560,13 +560,13 @@ private fun CardinalMainNav(
     enterTransition = {
       slideIntoContainer(
         towards = AnimatedContentTransitionScope.SlideDirection.Start,
-        animationSpec = tween(180, easing = FastOutSlowInEasing),
+        animationSpec = tween(145, easing = FastOutSlowInEasing),
       )
     },
     exitTransition = {
       slideOutOfContainer(
         towards = AnimatedContentTransitionScope.SlideDirection.Start,
-        animationSpec = tween(180, easing = FastOutSlowInEasing),
+        animationSpec = tween(145, easing = FastOutSlowInEasing),
         targetOffset = { it / 4 },
       )
     },
@@ -576,7 +576,7 @@ private fun CardinalMainNav(
       } else {
         slideIntoContainer(
           towards = AnimatedContentTransitionScope.SlideDirection.End,
-          animationSpec = tween(165, easing = FastOutSlowInEasing),
+          animationSpec = tween(135, easing = FastOutSlowInEasing),
           initialOffset = { it / 4 },
         )
       }
@@ -587,7 +587,7 @@ private fun CardinalMainNav(
       } else {
         slideOutOfContainer(
           towards = AnimatedContentTransitionScope.SlideDirection.End,
-          animationSpec = tween(165, easing = FastOutSlowInEasing),
+          animationSpec = tween(135, easing = FastOutSlowInEasing),
         )
       }
     },

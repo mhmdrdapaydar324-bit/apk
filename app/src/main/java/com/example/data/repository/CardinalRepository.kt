@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import retrofit2.Response
 
@@ -48,9 +49,12 @@ class CardinalRepository(context: Context) {
     Collections.synchronizedSet(mutableSetOf())
 
   private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-  private val memoryMessagesCache = LruCache<Long, List<MessageDto>>(12)
+  private val memoryMessagesCache = LruCache<Long, List<MessageDto>>(24)
   private val parsedChatCache = LruCache<Long, Pair<String, ChatDto>>(96)
-  private val parsedMessageCache = LruCache<Long, Pair<String, MessageDto>>(450)
+  private val parsedMessageCache = LruCache<Long, Pair<String, MessageDto>>(1600)
+  // Chats whose older pages were loaded by an open screen (chatId -> number of screens).
+  // While held, the chat cache is not trimmed, so loaded history stays on screen.
+  private val historyHolds = ConcurrentHashMap<Long, Int>()
   private val lastSyncedAutoDelete = ConcurrentHashMap<Long, Int>()
   private val lastSyncedThemes = ConcurrentHashMap<Long, String>()
   private val lastSyncedReactionSignatures = ConcurrentHashMap<Long, String>()
@@ -61,7 +65,7 @@ class CardinalRepository(context: Context) {
       parsedChatCache.evictAll()
       parsedMessageCache.evictAll()
     } else {
-      memoryMessagesCache.trimToSize(4)
+      memoryMessagesCache.trimToSize(6)
       parsedChatCache.trimToSize(32)
       parsedMessageCache.trimToSize(120)
     }
@@ -91,7 +95,7 @@ class CardinalRepository(context: Context) {
 
   private fun putMemoryCachedMessages(chatId: Long, messages: List<MessageDto>) {
     if (chatId <= 0L) return
-    memoryMessagesCache.put(chatId, messages.take(80))
+    memoryMessagesCache.put(chatId, messages.take(60))
   }
 
   private fun decodeChatCached(chatId: Long, json: String): ChatDto? {
@@ -115,24 +119,25 @@ class CardinalRepository(context: Context) {
     if (mem.isNotEmpty()) return mem.take(limit)
     val uid = prefs.getUserId() ?: return emptyList()
     return withContext(Dispatchers.IO) {
-      messageDao
-        .getLatestMessages(uid, chatId, limit)
-        .mapNotNull { decodeMessageCached(it.messageId, it.messageJson) }
-        .distinctBy { it.id }
+      val msgs =
+        messageDao
+          .getLatestMessages(uid, chatId, limit)
+          .mapNotNull { decodeMessageCached(it.messageId, it.messageJson) }
+      if (msgs.isNotEmpty()) putMemoryCachedMessages(chatId, msgs)
+      msgs
     }
   }
 
   suspend fun prewarmTopChats(ownerUserId: Long, chatIds: List<Long>) {
     if (ownerUserId <= 0L || chatIds.isEmpty()) return
     withContext(Dispatchers.IO) {
-      for (chatId in chatIds.take(8)) {
+      for (chatId in chatIds.take(24)) {
         if (chatId <= 0L) continue
         if (memoryMessagesCache.get(chatId)?.isNotEmpty() == true) continue
         val msgs =
           messageDao
-            .getLatestMessages(ownerUserId, chatId, 30)
+            .getLatestMessages(ownerUserId, chatId, 25)
             .mapNotNull { decodeMessageCached(it.messageId, it.messageJson) }
-            .distinctBy { it.id }
         if (msgs.isNotEmpty()) {
           putMemoryCachedMessages(chatId, msgs)
         }
@@ -174,7 +179,6 @@ class CardinalRepository(context: Context) {
       .map { entities ->
         entities
           .mapNotNull { decodeMessageCached(it.messageId, it.messageJson) }
-          .distinctBy { it.id }
           .also { putMemoryCachedMessages(chatId, it) }
       }
       .distinctUntilChanged()
@@ -333,6 +337,7 @@ class CardinalRepository(context: Context) {
     lastSyncedAutoDelete.clear()
     lastSyncedThemes.clear()
     lastSyncedReactionSignatures.clear()
+    historyHolds.clear()
     tokenProvider.token = null
     prefs.clearSession()
   }
@@ -537,7 +542,7 @@ class CardinalRepository(context: Context) {
   suspend fun getCachedChat(ownerUserId: Long, chatId: Long): ChatDto? =
     withContext(Dispatchers.IO) {
       val entity = chatDao.getChat(ownerUserId, chatId) ?: return@withContext null
-      runCatching { chatAdapter.fromJson(entity.chatJson) }.getOrNull()
+      decodeChatCached(chatId, entity.chatJson)
     }
 
   suspend fun cacheSingleChat(chat: ChatDto) {
@@ -1247,6 +1252,28 @@ class CardinalRepository(context: Context) {
     api.getMessages(id = chatId, limit = limit, beforeId = beforeId)
   }
 
+  /** Call before loading older pages; pair with [releaseHistory] when the screen closes. */
+  fun holdHistory(chatId: Long) {
+    historyHolds.merge(chatId, 1) { a, b -> a + b }
+  }
+
+  fun releaseHistory(chatId: Long) {
+    val remaining = historyHolds.computeIfPresent(chatId) { _, n -> if (n > 1) n - 1 else null }
+    if (remaining == null) {
+      repoScope.launch {
+        val uid = prefs.getUserId() ?: return@launch
+        db.withTransaction { trimChatCache(uid, chatId) }
+      }
+    }
+  }
+
+  private suspend fun trimChatCache(ownerUserId: Long, chatId: Long) {
+    if (historyHolds.containsKey(chatId)) return
+    if (messageDao.getMessageCount(ownerUserId, chatId) > CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT) {
+      messageDao.trimMessagesToLimit(ownerUserId, chatId, CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT)
+    }
+  }
+
   private suspend fun cacheMessages(
     ownerUserId: Long,
     chatId: Long,
@@ -1279,13 +1306,7 @@ class CardinalRepository(context: Context) {
       if (entities.isEmpty()) return@withContext
       db.withTransaction {
         messageDao.upsertMessages(entities)
-        if (trimToLimit && messageDao.getMessageCount(ownerUserId, chatId) > CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT) {
-          messageDao.trimMessagesToLimit(
-            ownerUserId,
-            chatId,
-            CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT,
-          )
-        }
+        if (trimToLimit) trimChatCache(ownerUserId, chatId)
       }
     }
   }
@@ -1592,9 +1613,7 @@ class CardinalRepository(context: Context) {
                   }
                   if (changed.isNotEmpty()) {
                     messageDao.upsertMessages(changed)
-                    if (messageDao.getMessageCount(uid, cId) > CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT) {
-                      messageDao.trimMessagesToLimit(uid, cId, CardinalConstants.MAX_CACHE_MESSAGES_PER_CHAT)
-                    }
+                    trimChatCache(uid, cId)
                   }
                 }
             }

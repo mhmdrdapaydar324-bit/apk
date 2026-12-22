@@ -18,6 +18,8 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -53,8 +55,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.AbsoluteAlignment
@@ -109,15 +113,27 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import android.Manifest
 import android.app.Activity
+import android.content.pm.PackageManager
 import android.view.WindowManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import com.example.CardinalApplication
+import com.example.data.media.PomfUploadResult
+import com.example.data.media.RecordedVoiceFile
+import com.example.data.media.VoiceRecorderManager
+import com.example.data.media.VoiceStopResult
 import com.example.data.model.BadgeStatusDto
 import com.example.data.model.CardinalConstants
 import com.example.data.model.ChatDto
 import com.example.data.model.MessageDto
 import com.example.data.model.ReactionDto
 import com.example.ui.components.CardinalAndroidTextToolbar
+import com.example.ui.components.PomfUploadAndLinkSheet
 import com.example.ui.components.TextFormatMenuItem
+import com.example.ui.components.VoiceRecordingComposerBar
 import com.example.ui.components.rememberEffectiveImeOnlyBottomPx
 import com.example.ui.viewmodel.ChatBottomBadgesSlice
 import com.example.ui.viewmodel.ChatHeaderLiveSlice
@@ -513,7 +529,7 @@ fun ChatDetailScreen(
       s.hasMoreOlder &&
         !s.isLoadingOlder &&
         s.loadOlderError == null &&
-        lastVisible >= (s.messages.size - 4).coerceAtLeast(0) &&
+        lastVisible >= (s.messages.size - 20).coerceAtLeast(0) &&
         s.messages.isNotEmpty()
     }
   }
@@ -1725,6 +1741,22 @@ fun ChatDetailScreen(
               holdingHeightForImeOpen = holdHeight
             },
             onRecordRecentEmoji = { emoji -> mainViewModel.recordRecentEmoji(emoji) },
+            onVoiceUploaded = { uploadResult, recordedVoice ->
+              val app = context.applicationContext as CardinalApplication
+              viewModel.sendVoiceMessage(
+                mediaUrl = uploadResult.url,
+                filename = uploadResult.filename,
+                sizeBytes = uploadResult.sizeBytes,
+                durationSec = recordedVoice.durationSec,
+                waveform = recordedVoice.waveform,
+                localTempFile = recordedVoice.file,
+                downloadManager = app.downloadManager,
+                chatTitle = chat?.let { Formatters.chatDisplayTitle(it) },
+              )
+              if (state.searchResults == null) {
+                scope.launch { listState.animateScrollToItem(0) }
+              }
+            },
           )
         } else if (isSupportBot) {
           Column(modifier = Modifier.fillMaxWidth().background(extColors.topBarBackground)) {
@@ -2221,25 +2253,20 @@ fun ChatDetailScreen(
           itemsIndexed(
             items = displayedMessages,
             key = { _, msg -> msg.id },
-            contentType = { index, msg ->
-              val base =
-                when (msg.messageType) {
-                  "system" -> 0
-                  "text" -> 1
-                  "image" -> 2
-                  "video" -> 3
-                  "audio", "voice" -> 4
-                  "file", "document" -> 5
-                  "poll" -> 6
-                  "contact" -> 7
-                  "sticker" -> 8
-                  "deleted" -> 9
-                  else -> 10
-                }
-              val mineBit = if (msg.isMine && chat?.type != "channel") 16 else 0
-              val replyBit = if (msg.replyTo != null) 32 else 0
-              val dayBit = if (dayHeadersByIndex.getOrElse(index) { "" }.isNotEmpty()) 64 else 0
-              base or mineBit or replyBit or dayBit
+            contentType = { _, msg ->
+              when (msg.messageType) {
+                "system" -> 0
+                "text" -> 1
+                "image" -> 2
+                "video" -> 3
+                "audio", "voice" -> 4
+                "file", "document" -> 5
+                "poll" -> 6
+                "contact" -> 7
+                "sticker" -> 8
+                "deleted" -> 9
+                else -> 10
+              }
             },
           ) { index, msg ->
             val dayLabel = dayHeadersByIndex.getOrElse(index) { "" }
@@ -2651,11 +2678,24 @@ fun ChatDetailScreen(
   }
 
   if (showLinkMediaDialog) {
-    SendLinkMediaDialog(
+    PomfUploadAndLinkSheet(
       onDismiss = { showLinkMediaDialog = false },
-      onSend = { url, type, caption ->
+      onSendLink = { url, type, caption ->
         showLinkMediaDialog = false
         viewModel.sendMediaLink(url, type, caption)
+      },
+      onUploadedMedia = { result, caption, _ ->
+        showLinkMediaDialog = false
+        viewModel.sendUploadedMedia(
+          mediaUrl = result.url,
+          messageType = result.messageType,
+          filename = result.filename,
+          sizeBytes = result.sizeBytes,
+          caption = caption,
+        )
+        if (state.searchResults == null) {
+          scope.launch { listState.animateScrollToItem(0) }
+        }
       },
     )
   }
@@ -2860,7 +2900,10 @@ fun ChatDetailScreen(
                       ?: when (menuMsg.messageType) {
                         "image_link" -> "لینک تصویر"
                         "video_link" -> "لینک ویدیو"
-                        "file_link" -> "فایل پیوست"
+                        "voice_link" -> Formatters.formatVoicePreview(menuMsg.media?.durationSec)
+                        "file_link" ->
+                          if (menuMsg.media?.isVoice == true) Formatters.formatVoicePreview(menuMsg.media.durationSec)
+                          else "فایل پیوست"
                         "contact" -> "کارت مخاطب: ${menuMsg.contact?.fullName ?: ""}"
                         else -> "پیام"
                       },
@@ -3960,16 +4003,17 @@ private fun MessageBubbleItem(
   val bubbleHaptic = LocalHapticFeedback.current
   var heartBurstTrigger by remember(message.id) { mutableIntStateOf(0) }
   val formattedTime = remember(message.createdAt) { Formatters.formatMessageTime(message.createdAt) }
-  val onMenuClick = remember(message, actions) { { actions.onMenuClick(message) } }
-  val onEnterSelection = remember(message, actions) { { actions.onEnterSelection(message) } }
-  val onToggleSelect = remember(message, actions) { { actions.onToggleSelect(message) } }
+  val latestMessage by rememberUpdatedState(message)
+  val onMenuClick = remember(message.id, actions) { { actions.onMenuClick(latestMessage) } }
+  val onEnterSelection = remember(message.id, actions) { { actions.onEnterSelection(latestMessage) } }
+  val onToggleSelect = remember(message.id, actions) { { actions.onToggleSelect(latestMessage) } }
   val onQuickReact: (() -> Unit)? =
-    remember(canQuickReact, message, actions) {
-      if (canQuickReact) ({ actions.onQuickReact(message) }) else null
+    remember(canQuickReact, message.id, actions) {
+      if (canQuickReact) ({ actions.onQuickReact(latestMessage) }) else null
     }
   val onQuickForward: (() -> Unit)? =
-    remember(canQuickForward, message, actions) {
-      if (canQuickForward) ({ actions.onQuickForward(message) }) else null
+    remember(canQuickForward, message.id, actions) {
+      if (canQuickForward) ({ actions.onQuickForward(latestMessage) }) else null
     }
   val onSeenByClick = remember(message.id, actions) { { actions.onSeenByClick(message.id) } }
   val onVotePoll: (List<Int>) -> Unit = remember(message.id, actions) { { actions.onVotePoll(message.id, it) } }
@@ -4012,7 +4056,12 @@ private fun MessageBubbleItem(
       isHighlighted -> extColors.accent.copy(alpha = 0.22f)
       else -> Color.Transparent
     }
-  val isBeingSwiped = canReply && !isSelectionMode && swipeReplyState.targetMessageId == message.id
+  val isBeingSwiped by
+    remember(message.id, canReply, isSelectionMode, swipeReplyState) {
+      derivedStateOf {
+        canReply && !isSelectionMode && swipeReplyState.targetMessageId == message.id
+      }
+    }
 
   // In RTL: Start is RIGHT (outgoing), End is LEFT (incoming).
   // Grouped bubbles tighten adjacent vertical corners to 6dp while preserving 16dp outer corners and 4dp tail.
@@ -4456,6 +4505,7 @@ private fun MessageBubbleItem(
                 textColor = textColor,
                 metaColor = metaColor,
                 isInOutgoingBubble = isMine,
+                messageId = message.id,
                 modifier =
                   Modifier.padding(bottom = if (!message.body.isNullOrBlank()) 6.dp else 2.dp),
               )
@@ -5059,12 +5109,87 @@ private fun ChatComposerBar(
   onOpenAttachSheet: () -> Unit,
   onTrayModeChange: (InputTrayMode, Boolean) -> Unit,
   onRecordRecentEmoji: (String) -> Unit,
+  onVoiceUploaded: (PomfUploadResult.Success, RecordedVoiceFile) -> Unit = { _, _ -> },
 ) {
   val extColors = LocalCardinalColors.current
   val haptic = LocalHapticFeedback.current
   val keyboardController = LocalSoftwareKeyboardController.current
   val view = LocalView.current
+  val context = LocalContext.current
   val scope = rememberCoroutineScope()
+  val app = remember(context) { context.applicationContext as CardinalApplication }
+  val voiceRecorder = remember(context) { VoiceRecorderManager(context.applicationContext) }
+  val voiceRecState by voiceRecorder.state.collectAsStateWithLifecycle()
+  var isUploadingVoice by remember { mutableStateOf(false) }
+  var voiceUploadProgress by remember { mutableFloatStateOf(0f) }
+  var voiceUploadJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
+  val uploadRecordedVoice: (RecordedVoiceFile) -> Unit = { recorded ->
+    isUploadingVoice = true
+    voiceUploadProgress = 0f
+    voiceUploadJob =
+      scope.launch {
+        val res =
+          app.pomfUploadService.uploadFile(
+            file = recorded.file,
+            displayName = recorded.file.name,
+            mimeType = "audio/mp4",
+            isVoice = true,
+            onProgress = { p -> voiceUploadProgress = p },
+          )
+        isUploadingVoice = false
+        voiceUploadProgress = 0f
+        when (res) {
+          is PomfUploadResult.Success -> onVoiceUploaded(res, recorded)
+          is PomfUploadResult.Error -> {
+            runCatching { recorded.file.delete() }
+            Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+          }
+        }
+      }
+  }
+
+  LaunchedEffect(voiceRecorder) {
+    voiceRecorder.onAutoStopped = { result ->
+      when (result) {
+        is VoiceStopResult.Ready -> uploadRecordedVoice(result.voice)
+        is VoiceStopResult.Error -> Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
+      }
+    }
+  }
+
+  DisposableEffect(chatId) {
+    onDispose {
+      voiceRecorder.cancel()
+      voiceUploadJob?.cancel()
+      isUploadingVoice = false
+      voiceUploadProgress = 0f
+    }
+  }
+
+  val startVoiceRecording: () -> Unit = {
+    keyboardController?.hide()
+    onTrayModeChange(InputTrayMode.NONE, false)
+    val started = voiceRecorder.start()
+    if (started.isFailure) {
+      Toast.makeText(context, "امکان شروع ضبط صدا وجود نداشت.", Toast.LENGTH_SHORT).show()
+    } else {
+      haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+    }
+  }
+
+  val recordAudioPermLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+      if (granted) {
+        startVoiceRecording()
+      } else {
+        Toast.makeText(
+          context,
+          "برای ضبط و ارسال پیام صوتی، مجوز دسترسی به میکروفون لازم است.",
+          Toast.LENGTH_LONG,
+        ).show()
+      }
+    }
 
   val textFieldState = key(chatId) { rememberTextFieldState(initialText = initialDraft) }
   val draftTextSnapshot by remember(textFieldState) { derivedStateOf { textFieldState.text.toString() } }
@@ -5174,10 +5299,12 @@ private fun ChatComposerBar(
   HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
 
   // Modern RTL Telegram-style Composer Row:
-  // Rightmost (Start in RTL): Circular Send button (44.dp, 2s press-and-hold schedule ring)
+  // Rightmost (Start in RTL): Circular Mic / Send button (44.dp, 2s hold-to-schedule when text present)
   // Beside Send: Attach button (40.dp)
   // Center (weight 1f): Rounded pill BasicTextField with Emoji toggle inside Left (End) edge
   val waitSec = slowModeWaitSeconds
+  val hasAnyChar = draftTextSnapshot.isNotEmpty()
+  val isVoiceMode = !hasAnyChar && !isEditing && waitSec == 0
   val canTapSend = draftTextSnapshot.isNotBlank() && waitSec == 0
   var isSendPressed by remember { mutableStateOf(false) }
   val sendScale by
@@ -5191,26 +5318,55 @@ private fun ChatComposerBar(
       targetValue =
         when {
           canTapSend -> sendFabColor
+          isVoiceMode -> sendFabColor.copy(alpha = if (extColors.isDark) 0.18f else 0.14f)
           waitSec > 0 -> sendFabColor.copy(alpha = 0.72f)
           extColors.isDark -> Color(0xFF232B3A)
           else -> Color(0xFFDCE3EC)
         },
-      animationSpec = tween(durationMillis = 160),
+      animationSpec = tween(durationMillis = 150),
       label = "sendBtnBg",
     )
   val sendIconTint by
     animateColorAsState(
       targetValue =
-        if (canTapSend) Color.White
-        else if (extColors.isDark) Color(0xFFAEB6C4)
-        else Color(0xFF5A6577),
-      animationSpec = tween(durationMillis = 160),
+        when {
+          canTapSend -> Color.White
+          isVoiceMode -> sendFabColor
+          hasAnyChar -> Color.White
+          extColors.isDark -> Color(0xFFAEB6C4)
+          else -> Color(0xFF5A6577)
+        },
+      animationSpec = tween(durationMillis = 150),
       label = "sendBtnTint",
     )
   var holdProgress by remember { mutableFloatStateOf(0f) }
   val latestDraftText by rememberUpdatedState(draftTextSnapshot)
   val latestCanTapSend by rememberUpdatedState(canTapSend)
+  val latestIsVoiceMode by rememberUpdatedState(isVoiceMode)
 
+  if (voiceRecState.isRecording || isUploadingVoice) {
+    VoiceRecordingComposerBar(
+      recState = voiceRecState,
+      isUploading = isUploadingVoice,
+      uploadProgress = voiceUploadProgress,
+      sendFabColor = sendFabColor,
+      onSendClick = {
+        when (val result = voiceRecorder.stopAndCollect()) {
+          is VoiceStopResult.Ready -> uploadRecordedVoice(result.voice)
+          is VoiceStopResult.Error -> Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
+        }
+      },
+      onCancelClick = {
+        if (isUploadingVoice) {
+          voiceUploadJob?.cancel()
+          isUploadingVoice = false
+          voiceUploadProgress = 0f
+        } else {
+          voiceRecorder.cancel()
+        }
+      },
+    )
+  } else {
   Row(
     modifier =
       Modifier.fillMaxWidth()
@@ -5235,7 +5391,7 @@ private fun ChatComposerBar(
                 var holdJob: kotlinx.coroutines.Job? = null
                 var firedSchedule = false
                 try {
-                  if (!isEditing) {
+                  if (!isEditing && !latestIsVoiceMode) {
                     holdJob =
                       scope.launch {
                         delay(250L)
@@ -5272,7 +5428,18 @@ private fun ChatComposerBar(
                           pos.y >= -slopPx &&
                           pos.y <= size.height + slopPx
                       if (!firedSchedule && insideBounds) {
-                        if (heldMs < 450L) {
+                        if (latestIsVoiceMode) {
+                          val granted =
+                            ContextCompat.checkSelfPermission(
+                              context,
+                              Manifest.permission.RECORD_AUDIO,
+                            ) == PackageManager.PERMISSION_GRANTED
+                          if (granted) {
+                            startVoiceRecording()
+                          } else {
+                            recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                          }
+                        } else if (heldMs < 450L) {
                           if (latestCanTapSend) {
                             val textToSend = latestDraftText
                             textFieldState.clearText()
@@ -5324,7 +5491,7 @@ private fun ChatComposerBar(
               }
               .clip(CircleShape)
               .then(
-                if (canTapSend) {
+                if (canTapSend || (hasAnyChar && !isVoiceMode && waitSec == 0)) {
                   Modifier.background(
                     Brush.verticalGradient(
                       colors = listOf(sendFabColor, extColors.outgoingBubbleEnd.takeIf { extColors.isDark } ?: sendFabColor.copy(alpha = 0.88f))
@@ -5344,15 +5511,32 @@ private fun ChatComposerBar(
               fontWeight = FontWeight.Bold,
             )
           } else {
-            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-              Icon(
-                imageVector =
-                  if (isEditing) Icons.Default.Check
-                  else Icons.AutoMirrored.Filled.Send,
-                contentDescription = "ارسال (نگه‌داشتن ۲ ثانیه برای زمان‌بندی)",
-                tint = sendIconTint,
-                modifier = Modifier.size(20.dp),
-              )
+            AnimatedContent(
+              targetState = isVoiceMode,
+              transitionSpec = {
+                (fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.72f)) togetherWith
+                  (fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.72f))
+              },
+              label = "micSendSwap",
+            ) { voiceActive ->
+              CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Icon(
+                  imageVector =
+                    when {
+                      isEditing -> Icons.Default.Check
+                      voiceActive -> Icons.Rounded.Mic
+                      else -> Icons.AutoMirrored.Rounded.Send
+                    },
+                  contentDescription =
+                    when {
+                      isEditing -> "ذخیره ویرایش"
+                      voiceActive -> "ضبط و ارسال پیام صوتی"
+                      else -> "ارسال (نگه‌داشتن ۲ ثانیه برای زمان‌بندی)"
+                    },
+                  tint = sendIconTint,
+                  modifier = Modifier.size(21.dp),
+                )
+              }
             }
           }
         }
@@ -5505,6 +5689,7 @@ private fun ChatComposerBar(
         }
       }
     }
+  }
   }
 
   UnifiedInputTray(

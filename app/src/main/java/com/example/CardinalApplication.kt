@@ -16,6 +16,9 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.request.ErrorResult
 import coil.request.ImageRequest
+import com.example.data.media.CardinalDownloadManager
+import com.example.data.media.PomfUploadService
+import com.example.data.media.VoicePlayerManager
 import com.example.data.repository.CardinalRepository
 import com.example.sync.CardinalSyncEngine
 import com.example.ui.components.clearDataUriBitmapCache
@@ -24,6 +27,11 @@ import com.example.ui.components.trimRichTextCaches
 import com.example.ui.theme.clearWallpaperPatternCache
 import com.example.util.CardinalNotificationHelper
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 
@@ -34,6 +42,16 @@ class CardinalApplication : Application(), ImageLoaderFactory {
   lateinit var syncEngine: CardinalSyncEngine
     private set
 
+  lateinit var pomfUploadService: PomfUploadService
+    private set
+
+  lateinit var downloadManager: CardinalDownloadManager
+    private set
+
+  lateinit var voicePlayerManager: VoicePlayerManager
+    private set
+
+  private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
   @Volatile private var isLowRamProfile: Boolean = false
 
@@ -47,28 +65,41 @@ class CardinalApplication : Application(), ImageLoaderFactory {
     runCatching { CardinalNotificationHelper.ensureChannels(this) }
     repository = CardinalRepository(this)
     syncEngine = CardinalSyncEngine(repository)
+    pomfUploadService = PomfUploadService()
+    downloadManager = CardinalDownloadManager(this)
+    voicePlayerManager = VoicePlayerManager(this, downloadManager)
     registerNetworkCallbackSafely()
+    appScope.launch {
+      runCatching {
+        val prefs = repository.prefs.downloadPreferencesFlow.first()
+        downloadManager.applyRetentionPolicyIfNeeded(prefs.retentionDays)
+      }
+    }
   }
 
   @Suppress("DEPRECATION")
   override fun onTrimMemory(level: Int) {
     super.onTrimMemory(level)
-    when {
-      level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-        level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> {
+    // Levels are not ordered by severity: UI_HIDDEN (20) is numerically above RUNNING_CRITICAL (15),
+    // but only means the app went to the background. Match levels exactly.
+    // Coil trims its own memory cache through its own ComponentCallbacks2.
+    when (level) {
+      ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+      ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> {
         clearDataUriBitmapCache()
         clearWallpaperPatternCache()
         trimRichTextCaches(aggressive = true)
         if (::repository.isInitialized) repository.trimMemoryCaches(aggressive = true)
         runCatching { Coil.imageLoader(this).memoryCache?.clear() }
       }
-      level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-        level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE -> {
-        trimDataUriBitmapCache(aggressive = true)
+      ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
+      ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,
+      ComponentCallbacks2.TRIM_MEMORY_MODERATE -> {
+        trimDataUriBitmapCache(aggressive = false)
         trimRichTextCaches(aggressive = false)
         if (::repository.isInitialized) repository.trimMemoryCaches(aggressive = false)
-        runCatching { Coil.imageLoader(this).memoryCache?.trimMemory(level) }
       }
+      // UI_HIDDEN and RUNNING_MODERATE: keep caches so returning to the app is instant.
     }
   }
 

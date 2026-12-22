@@ -22,6 +22,14 @@ enum class ThemeMode {
   DARK,
 }
 
+data class DownloadPreferences(
+  val autoDownloadImagesWifi: Boolean = true,
+  val autoDownloadVoiceWifi: Boolean = true,
+  val autoDownloadMobileData: Boolean = false,
+  val autoDownloadMaxMb: Int = 5,
+  val retentionDays: Int = 0, // 0 = forever
+)
+
 class SessionPreferences(private val context: Context) {
   private val tokenKey = stringPreferencesKey("auth_token")
   private val userIdKey = longPreferencesKey("user_id")
@@ -37,7 +45,14 @@ class SessionPreferences(private val context: Context) {
   private val imeHeightPxKey = intPreferencesKey("ime_height_px_v1")
   private val hiddenDefaultTabsKey = stringSetPreferencesKey("hidden_default_tabs_v1")
   private val homeTabOrderKey = stringPreferencesKey("home_tab_order_v1")
+  private val autoDownloadImagesWifiKey = booleanPreferencesKey("auto_download_images_wifi_v1")
+  private val autoDownloadVoiceWifiKey = booleanPreferencesKey("auto_download_voice_wifi_v1")
+  private val autoDownloadMobileDataKey = booleanPreferencesKey("auto_download_mobile_data_v1")
+  private val autoDownloadMaxMbKey = intPreferencesKey("auto_download_max_mb_v1")
+  private val downloadRetentionDaysKey = intPreferencesKey("download_retention_days_v1")
 
+  @Volatile private var cachedToken: String? = null
+  @Volatile private var cachedUserId: Long? = null
   @Volatile private var cachedSinceMessageId: Long = 0L
   @Volatile private var cachedSinceEditedAt: String? = null
   @Volatile private var syncCursorHydrated: Boolean = false
@@ -52,11 +67,16 @@ class SessionPreferences(private val context: Context) {
     }
 
   val tokenFlow: Flow<String?> =
-    safeDataFlow.map { it[tokenKey] }.distinctUntilChanged()
+    safeDataFlow.map { prefs ->
+      prefs[tokenKey].also { cachedToken = it }
+    }.distinctUntilChanged()
 
   val currentUserFlow: Flow<UserDto?> =
     safeDataFlow
-      .map { it[userJsonKey] }
+      .map { prefs ->
+        cachedUserId = prefs[userIdKey]
+        prefs[userJsonKey]
+      }
       .distinctUntilChanged()
       .map { json -> json?.let { runCatching { userAdapter.fromJson(it) }.getOrNull() } }
       .distinctUntilChanged()
@@ -121,9 +141,24 @@ class SessionPreferences(private val context: Context) {
       }
       .distinctUntilChanged()
 
-  suspend fun getToken(): String? = safeDataFlow.first()[tokenKey]
+  val downloadPreferencesFlow: Flow<DownloadPreferences> =
+    safeDataFlow
+      .map { prefs ->
+        DownloadPreferences(
+          autoDownloadImagesWifi = prefs[autoDownloadImagesWifiKey] ?: true,
+          autoDownloadVoiceWifi = prefs[autoDownloadVoiceWifiKey] ?: true,
+          autoDownloadMobileData = prefs[autoDownloadMobileDataKey] ?: false,
+          autoDownloadMaxMb = (prefs[autoDownloadMaxMbKey] ?: 5).coerceIn(1, 200),
+          retentionDays = prefs[downloadRetentionDaysKey] ?: 0,
+        )
+      }
+      .distinctUntilChanged()
 
-  suspend fun getUserId(): Long? = safeDataFlow.first()[userIdKey]
+  suspend fun getToken(): String? =
+    cachedToken ?: safeDataFlow.first()[tokenKey].also { cachedToken = it }
+
+  suspend fun getUserId(): Long? =
+    cachedUserId ?: safeDataFlow.first()[userIdKey].also { cachedUserId = it }
 
   private suspend fun ensureSyncCursorHydrated() {
     if (syncCursorHydrated) return
@@ -144,6 +179,8 @@ class SessionPreferences(private val context: Context) {
   }
 
   suspend fun saveSession(token: String, user: UserDto) {
+    cachedToken = token
+    cachedUserId = user.id
     context.dataStore.edit { prefs ->
       val previousUserId = prefs[userIdKey]
       if (previousUserId != null && previousUserId != user.id) {
@@ -162,6 +199,7 @@ class SessionPreferences(private val context: Context) {
   }
 
   suspend fun updateUser(user: UserDto) {
+    cachedUserId = user.id
     context.dataStore.edit { prefs ->
       prefs[userIdKey] = user.id
       prefs[userJsonKey] = userAdapter.toJson(user)
@@ -285,7 +323,29 @@ class SessionPreferences(private val context: Context) {
     }
   }
 
+  suspend fun setAutoDownloadImagesWifi(enabled: Boolean) {
+    context.dataStore.edit { it[autoDownloadImagesWifiKey] = enabled }
+  }
+
+  suspend fun setAutoDownloadVoiceWifi(enabled: Boolean) {
+    context.dataStore.edit { it[autoDownloadVoiceWifiKey] = enabled }
+  }
+
+  suspend fun setAutoDownloadMobileData(enabled: Boolean) {
+    context.dataStore.edit { it[autoDownloadMobileDataKey] = enabled }
+  }
+
+  suspend fun setAutoDownloadMaxMb(maxMb: Int) {
+    context.dataStore.edit { it[autoDownloadMaxMbKey] = maxMb.coerceIn(1, 200) }
+  }
+
+  suspend fun setDownloadRetentionDays(days: Int) {
+    context.dataStore.edit { it[downloadRetentionDaysKey] = days.coerceAtLeast(0) }
+  }
+
   suspend fun clearSession() {
+    cachedToken = null
+    cachedUserId = null
     cachedSinceMessageId = 0L
     cachedSinceEditedAt = null
     syncCursorHydrated = false
@@ -300,6 +360,11 @@ class SessionPreferences(private val context: Context) {
       val savedBgSync = prefs[backgroundSyncEnabledKey]
       val savedHiddenTabs = prefs[hiddenDefaultTabsKey]
       val savedTabOrder = prefs[homeTabOrderKey]
+      val savedAutoImgWifi = prefs[autoDownloadImagesWifiKey]
+      val savedAutoVoiceWifi = prefs[autoDownloadVoiceWifiKey]
+      val savedAutoMobile = prefs[autoDownloadMobileDataKey]
+      val savedAutoMaxMb = prefs[autoDownloadMaxMbKey]
+      val savedRetention = prefs[downloadRetentionDaysKey]
       prefs.clear()
       if (savedTheme != null) prefs[themeModeKey] = savedTheme
       if (savedWallpaper != null) prefs[wallpaperKey] = savedWallpaper
@@ -309,6 +374,11 @@ class SessionPreferences(private val context: Context) {
       if (savedBgSync != null) prefs[backgroundSyncEnabledKey] = savedBgSync
       if (savedHiddenTabs != null) prefs[hiddenDefaultTabsKey] = savedHiddenTabs
       if (savedTabOrder != null) prefs[homeTabOrderKey] = savedTabOrder
+      if (savedAutoImgWifi != null) prefs[autoDownloadImagesWifiKey] = savedAutoImgWifi
+      if (savedAutoVoiceWifi != null) prefs[autoDownloadVoiceWifiKey] = savedAutoVoiceWifi
+      if (savedAutoMobile != null) prefs[autoDownloadMobileDataKey] = savedAutoMobile
+      if (savedAutoMaxMb != null) prefs[autoDownloadMaxMbKey] = savedAutoMaxMb
+      if (savedRetention != null) prefs[downloadRetentionDaysKey] = savedRetention
     }
   }
 }

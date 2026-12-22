@@ -4,11 +4,14 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.media.CardinalDownloadManager
+import com.example.data.media.DownloadCategory
 import com.example.data.model.*
 import com.example.data.remote.ApiResult
 import com.example.data.repository.CardinalRepository
 import com.example.sync.CardinalSyncEngine
 import com.example.util.Formatters
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -99,6 +102,7 @@ class ChatViewModel(
   private var channelViewRefreshJob: Job? = null
   private var draftSaveJob: Job? = null
   private var cacheObserverJob: Job? = null
+  private var heldHistoryChatId = 0L
   private var cacheObserverStarted = false
   private var searchJob: Job? = null
   private var savedDraftBeforeEdit: String? = null
@@ -391,33 +395,42 @@ class ChatViewModel(
       viewModelScope.launch {
         val uid = repo.prefs.getUserId() ?: return@launch
 
-        // Step 1: Hydrate cached chat metadata, count & draft in one IO hop.
-        val (cachedChat, cachedCount, savedDraft) =
+        // Step 1: Hydrate only what is missing in one IO hop.
+        val hasInitialChat = _uiState.value.chat != null
+        val hasPrehydratedMessages = _uiState.value.messages.isNotEmpty()
+        val (cachedChat, initialCachedMsgs, savedDraft) =
           withContext(Dispatchers.IO) {
             Triple(
-              repo.getCachedChat(uid, targetChatId),
-              repo.getCachedMessageCount(targetChatId),
+              if (hasInitialChat) null else repo.getCachedChat(uid, targetChatId),
+              if (hasPrehydratedMessages) emptyList() else repo.getLatestCachedMessages(targetChatId, limit = 30),
               repo.getDraftText(targetChatId),
             )
           }
 
-        if (cachedChat != null || savedDraft.isNotBlank()) {
+        if (cachedChat != null || initialCachedMsgs.isNotEmpty() || savedDraft.isNotBlank()) {
           _uiState.update { st ->
             val nextChat = st.chat ?: cachedChat
+            val nextMsgs =
+              if (st.messages.isEmpty() && initialCachedMsgs.isNotEmpty()) initialCachedMsgs
+              else st.messages
             val nextDraft =
               if (st.draftText.isEmpty() && savedDraft.isNotBlank()) savedDraft else st.draftText
-            if (nextChat === st.chat && nextDraft == st.draftText) st
+            if (nextChat === st.chat && nextMsgs === st.messages && nextDraft == st.draftText) st
             else {
               val nextNonce =
                 if (nextDraft != st.draftText) st.composerSyncNonce + 1L else st.composerSyncNonce
-              st.copy(chat = nextChat, draftText = nextDraft, composerSyncNonce = nextNonce)
+              st.copy(
+                chat = nextChat,
+                messages = nextMsgs,
+                draftText = nextDraft,
+                composerSyncNonce = nextNonce,
+              )
             }
           }
         }
 
         val showSpinner =
           !skipInitialSpinnerIfHasMessages &&
-            cachedCount == 0 &&
             _uiState.value.messages.isEmpty()
         if (showSpinner) {
           _uiState.update { it.copy(isLoadingInitial = true) }
@@ -462,8 +475,8 @@ class ChatViewModel(
         }
 
         // Step 3: Let the NavHost slide transition finish cleanly when messages are already on screen.
-        if (_uiState.value.messages.isNotEmpty() || cachedCount > 0) {
-          delay(260L)
+        if (_uiState.value.messages.isNotEmpty()) {
+          delay(160L)
         }
 
         // Step 4: Parallelize lean chat detail (membersLimit = 1) + message sync, applying in one update.
@@ -653,6 +666,10 @@ class ChatViewModel(
         if (state.isPreview || state.isDetachedWindow) {
           repo.loadPreviewOlderMessages(currentChatId, oldestId, limit = 40)
         } else {
+          if (heldHistoryChatId != currentChatId) {
+            repo.holdHistory(currentChatId)
+            heldHistoryChatId = currentChatId
+          }
           repo.loadOlderMessages(currentChatId, oldestId)
         }
       when (res) {
@@ -1258,6 +1275,98 @@ class ChatViewModel(
     }
   }
 
+  fun sendUploadedMedia(
+    mediaUrl: String,
+    messageType: String,
+    filename: String,
+    sizeBytes: Long,
+    caption: String?,
+  ) {
+    if (mediaUrl.isBlank()) return
+    viewModelScope.launch {
+      val targetId = ensureRealChatCreated() ?: return@launch
+      val req =
+        SendMessageRequest(
+          messageType = messageType,
+          mediaUrl = mediaUrl.trim(),
+          mediaFilename = filename.ifBlank { null },
+          mediaSizeBytes = sizeBytes.takeIf { it > 0L },
+          body = caption?.trim()?.ifBlank { null },
+          replyToId = _uiState.value.replyTo?.id,
+          isSilent = _uiState.value.isSilentSend,
+          clientMsgId = nextClientMsgId(),
+        )
+      when (val res = repo.sendMessage(targetId, req)) {
+        is ApiResult.Success -> {
+          _uiState.update { it.copy(replyTo = null, isSilentSend = false) }
+          if (_uiState.value.isDetachedWindow) snapBackToLatest()
+        }
+        is ApiResult.Error -> {
+          if (res.errorCode == "SLOW_MODE_ACTIVE" && res.waitSeconds != null) {
+            startSlowModeCountdown(res.waitSeconds)
+          }
+          _uiState.update { it.copy(errorMessage = res.message) }
+        }
+      }
+    }
+  }
+
+  fun sendVoiceMessage(
+    mediaUrl: String,
+    filename: String,
+    sizeBytes: Long,
+    durationSec: Int,
+    waveform: List<Int>,
+    localTempFile: File? = null,
+    downloadManager: CardinalDownloadManager? = null,
+    chatTitle: String? = null,
+  ) {
+    if (mediaUrl.isBlank()) return
+    viewModelScope.launch {
+      val targetId = ensureRealChatCreated() ?: return@launch
+      val req =
+        SendMessageRequest(
+          messageType = "voice_link",
+          mediaUrl = mediaUrl.trim(),
+          mediaFilename = filename.ifBlank { "voice.m4a" },
+          mediaSizeBytes = sizeBytes.takeIf { it > 0L },
+          isVoice = true,
+          durationSec = durationSec.coerceAtLeast(1),
+          waveform = waveform,
+          replyToId = _uiState.value.replyTo?.id,
+          isSilent = _uiState.value.isSilentSend,
+          clientMsgId = nextClientMsgId(),
+        )
+      when (val res = repo.sendMessage(targetId, req)) {
+        is ApiResult.Success -> {
+          if (localTempFile != null && localTempFile.exists()) {
+            withContext(Dispatchers.IO) {
+              runCatching {
+                downloadManager?.registerPreDownloadedFile(
+                  url = mediaUrl.trim(),
+                  sourceFile = localTempFile,
+                  fileName = filename.ifBlank { "voice.m4a" },
+                  category = DownloadCategory.VOICE,
+                  mimeType = "audio/mp4",
+                  chatTitle = chatTitle,
+                )
+              }
+              runCatching { localTempFile.delete() }
+            }
+          }
+          _uiState.update { it.copy(replyTo = null, isSilentSend = false) }
+          if (_uiState.value.isDetachedWindow) snapBackToLatest()
+        }
+        is ApiResult.Error -> {
+          if (res.errorCode == "SLOW_MODE_ACTIVE" && res.waitSeconds != null) {
+            startSlowModeCountdown(res.waitSeconds)
+          }
+          _uiState.update { it.copy(errorMessage = res.message) }
+        }
+      }
+    }
+  }
+
   fun loadContactsForShare() {
     viewModelScope.launch {
       val res = repo.getContacts()
@@ -1825,6 +1934,11 @@ class ChatViewModel(
 
   fun clearFeedback() {
     _uiState.update { it.copy(errorMessage = null, infoMessage = null) }
+  }
+
+  override fun onCleared() {
+    if (heldHistoryChatId > 0L) repo.releaseHistory(heldHistoryChatId)
+    super.onCleared()
   }
 
   class Factory(

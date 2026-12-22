@@ -330,7 +330,25 @@ data class MediaDto(
   val filename: String? = null,
   @Json(name = "blur_by_default") val blurByDefault: Boolean = true,
   @Json(name = "auto_download") val autoDownload: Boolean = false,
-)
+  @Json(name = "is_voice") val isVoice: Boolean = false,
+  @Json(name = "duration_sec") val durationSec: Int? = null,
+  val waveform: List<Int>? = null,
+) {
+  val isAudioOrVoice: Boolean
+    get() {
+      if (isVoice) return true
+      val ext =
+        format?.lowercase()?.trim()
+          ?: filename?.substringAfterLast('.', "")?.lowercase()?.trim()
+          ?: url.substringBefore('?').substringAfterLast('.', "").lowercase().trim()
+      return ext in AUDIO_EXTENSIONS
+    }
+
+  companion object {
+    private val AUDIO_EXTENSIONS =
+      setOf("m4a", "ogg", "opus", "mp3", "wav", "aac", "flac", "mid", "midi")
+  }
+}
 
 @JsonClass(generateAdapter = true)
 data class ContactCardDto(
@@ -1009,6 +1027,11 @@ data class SendMessageRequest(
   @Json(name = "message_type") val messageType: String = "text",
   val body: String? = null,
   @Json(name = "media_url") val mediaUrl: String? = null,
+  @Json(name = "media_filename") val mediaFilename: String? = null,
+  @Json(name = "media_size_bytes") val mediaSizeBytes: Long? = null,
+  @Json(name = "is_voice") val isVoice: Boolean? = null,
+  @Json(name = "duration_sec") val durationSec: Int? = null,
+  val waveform: List<Int>? = null,
   @Json(name = "contact_user_id") val contactUserId: Long? = null,
   @Json(name = "reply_to_id") val replyToId: Long? = null,
   @Json(name = "is_silent") val isSilent: Boolean = false,

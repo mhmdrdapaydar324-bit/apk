@@ -109,10 +109,13 @@ object CardinalNotificationHelper {
           if (formattedBody != null) "تصویر: $formattedBody" else "لینک تصویر جدید"
         "video_link" ->
           if (formattedBody != null) "ویدیو: $formattedBody" else "لینک ویدیوی جدید"
+        "voice_link" -> Formatters.formatVoicePreview(message.media?.durationSec)
         "audio_link" ->
-          if (formattedBody != null) "🎵 پیام صوتی: $formattedBody" else "🎵 پیام صوتی"
+          if (message.media?.isVoice == true) Formatters.formatVoicePreview(message.media.durationSec)
+          else if (formattedBody != null) "🎵 پیام صوتی: $formattedBody" else "🎵 پیام صوتی"
         "file_link" ->
-          if (formattedBody != null) "فایل: $formattedBody"
+          if (message.media?.isVoice == true) Formatters.formatVoicePreview(message.media.durationSec)
+          else if (formattedBody != null) "فایل: $formattedBody"
           else "فایل: ${message.media?.filename ?: "پیوست"}"
         "poll" -> {
           val q = message.poll?.question?.trim().orEmpty()

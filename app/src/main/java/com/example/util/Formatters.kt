@@ -14,10 +14,10 @@ object Formatters {
   private val persianDigits = charArrayOf('۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹')
   private val TEHRAN_TZ: TimeZone = TimeZone.getTimeZone("Asia/Tehran")
   private val UTC_TZ: TimeZone = TimeZone.getTimeZone("UTC")
-  private val isoMillisCache = LruCache<String, Long>(1024)
+  private val isoMillisCache = LruCache<String, Long>(2048)
   private val messageTimeCache = LruCache<String, String>(512)
   private val shortDateTimeCache = LruCache<String, String>(512)
-  private val dayKeyCache = LruCache<String, String>(512)
+  private val dayKeyCache = LruCache<String, String>(2048)
   private val dayHeaderCache = LruCache<String, String>(512)
   private val hexColorCache = LruCache<String, Int>(64)
   private val mediaUrlCache = LruCache<String, String>(256)
@@ -341,7 +341,37 @@ object Formatters {
     val kb = bytes / 1024.0
     if (kb < 1024.0) return toPersianDigits(String.format(Locale.US, "%.0f KB", kb))
     val mb = kb / 1024.0
-    return toPersianDigits(String.format(Locale.US, "%.1f MB", mb))
+    if (mb < 1024.0) return toPersianDigits(String.format(Locale.US, "%.1f MB", mb))
+    val gb = mb / 1024.0
+    return toPersianDigits(String.format(Locale.US, "%.2f GB", gb))
+  }
+
+  fun formatFileSize(bytes: Long): String {
+    if (bytes <= 0L) return "۰ بایت"
+    if (bytes < 1024L) return "${formatInt(bytes.toInt())} بایت"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return toPersianDigits(String.format(Locale.US, "%.0f کیلوبایت", kb))
+    val mb = kb / 1024.0
+    if (mb < 1024.0) return toPersianDigits(String.format(Locale.US, "%.1f مگابایت", mb))
+    val gb = mb / 1024.0
+    return toPersianDigits(String.format(Locale.US, "%.2f گیگابایت", gb))
+  }
+
+  fun formatDuration(seconds: Int?): String {
+    val safe = (seconds ?: 0).coerceAtLeast(0)
+    val mins = safe / 60
+    val secs = safe % 60
+    return toPersianDigits(String.format(Locale.US, "%d:%02d", mins, secs))
+  }
+
+  fun formatDurationMs(millis: Int): String = formatDuration((millis.coerceAtLeast(0)) / 1000)
+
+  fun formatVoicePreview(durationSec: Int?): String {
+    return if (durationSec != null && durationSec > 0) {
+      "🎤 پیام صوتی (${formatDuration(durationSec)})"
+    } else {
+      "🎤 پیام صوتی"
+    }
   }
 
   fun formatSlowMode(seconds: Int): String =
