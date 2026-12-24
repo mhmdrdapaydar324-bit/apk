@@ -302,13 +302,24 @@ class ChatViewModel(
     }
   }
 
-  fun joinFromPreview(onJoined: (ChatDto) -> Unit = {}) {
+  fun joinFromPreview(inviteCode: String? = null, onJoined: (ChatDto) -> Unit = {}) {
     if (_uiState.value.isJoiningPreview) return
     viewModelScope.launch {
       _uiState.update { it.copy(isJoiningPreview = true, errorMessage = null) }
-      when (val res = repo.joinChat(currentChatId)) {
+      val cleanCode =
+        (inviteCode ?: _uiState.value.chat?.inviteCode)
+          ?.let { com.example.util.AdTargetParser.extractInviteCode(it) }
+          ?.takeIf { it.isNotEmpty() }
+      val res =
+        if (cleanCode != null) {
+          repo.joinByInvite(cleanCode)
+        } else {
+          repo.joinChat(currentChatId, inviteCode = null)
+        }
+      when (res) {
         is ApiResult.Success -> {
           val joinedChat = res.data.chat
+          repo.upsertChat(joinedChat)
           _uiState.update {
             it.copy(
               isJoiningPreview = false,
@@ -720,17 +731,24 @@ class ChatViewModel(
         is ApiResult.Success -> {
           mergeSenderBadges(res.data.senderBadges)
           _uiState.update { st ->
-            val mergedMessages =
+            val maxInMemory = if (CardinalApplication.isLowRamProfile) 140 else 280
+            val rawMerged =
               if (st.isPreview || st.isDetachedWindow) {
                 (st.messages + res.data.messages).distinctBy { it.id }.sortedByDescending { it.id }
               } else {
                 st.messages
               }
+            val didTrimBottom = rawMerged.size > maxInMemory
+            // List is sorted newest-first (index 0 = bottom), so drop leading newest items to keep newly loaded older ones.
+            val mergedMessages =
+              if (didTrimBottom) rawMerged.drop(rawMerged.size - maxInMemory) else rawMerged
             st.copy(
               messages = mergedMessages,
               isLoadingOlder = false,
               loadOlderError = null,
               hasMoreOlder = res.data.hasMore && res.data.messages.isNotEmpty(),
+              hasMoreNewer = if (didTrimBottom) true else st.hasMoreNewer,
+              isDetachedWindow = if (didTrimBottom) true else st.isDetachedWindow,
             )
           }
         }

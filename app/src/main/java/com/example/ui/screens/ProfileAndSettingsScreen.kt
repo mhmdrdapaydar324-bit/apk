@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
@@ -36,6 +37,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.CardinalApplication
 import com.example.data.local.ThemeMode
+import com.example.data.media.AvatarUploadHelper
+import com.example.data.media.AvatarUploadState
 import com.example.data.media.StorageSummary
 import com.example.data.model.*
 import com.example.data.remote.ApiResult
@@ -183,21 +186,92 @@ fun ProfileAndSettingsScreen(
             val meStatusEmoji =
               if (meHasVip) (meLiveBadge?.statusEmoji ?: me.statusEmoji)?.takeIf { it.isNotBlank() } else null
             var zoomedOwnAvatarUrl by remember { mutableStateOf<String?>(null) }
+            var isUploadingOwnAvatar by remember { mutableStateOf(false) }
+            val ownAvatarPicker =
+              rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+                if (uri == null) return@rememberLauncherForActivityResult
+                isUploadingOwnAvatar = true
+                scope.launch {
+                  when (val uploadRes = AvatarUploadHelper.uploadAvatar(context, uri)) {
+                    is AvatarUploadState.Success -> {
+                      when (
+                        val apiRes =
+                          repo.updateMe(
+                            UpdateProfileRequest(
+                              avatarUrl = uploadRes.result.url,
+                              avatarSizeBytes = uploadRes.result.sizeBytes,
+                            )
+                          )
+                      ) {
+                        is ApiResult.Success -> {
+                          statusMessage = "تصویر پروفایل به‌روزرسانی شد."
+                          refreshExtra()
+                        }
+                        is ApiResult.Error -> statusMessage = apiRes.message
+                      }
+                    }
+                    is AvatarUploadState.Error -> statusMessage = uploadRes.message
+                  }
+                  isUploadingOwnAvatar = false
+                }
+              }
             val ownAvatarUrl = me.avatarUrl?.takeIf { it.isNotBlank() }
-            CardinalAvatar(
-              title = me.fullName,
-              avatarUrl = ownAvatarUrl,
-              avatarColor = me.avatarColor,
-              avatarIsHeavy = me.avatarIsHeavy,
-              isOnline = true,
-              onlineBorderColor = extColors.topBarBackground,
-              ringStyle = resolveAvatarRingStyle(
-                isVerifiedBlue = meIsVerifiedBlue,
-                isPremiumYellow = meIsPremiumYellow,
-              ),
-              size = 86.dp,
-              onClick = ownAvatarUrl?.let { url -> { zoomedOwnAvatarUrl = url } },
-            )
+            Box(contentAlignment = Alignment.Center) {
+              CardinalAvatar(
+                title = me.fullName,
+                avatarUrl = ownAvatarUrl,
+                avatarColor = me.avatarColor,
+                avatarIsHeavy = me.avatarIsHeavy,
+                isOnline = true,
+                onlineBorderColor = extColors.topBarBackground,
+                ringStyle = resolveAvatarRingStyle(
+                  isVerifiedBlue = meIsVerifiedBlue,
+                  isPremiumYellow = meIsPremiumYellow,
+                ),
+                size = 86.dp,
+                onClick = ownAvatarUrl?.let { url -> { zoomedOwnAvatarUrl = url } },
+              )
+              if (isUploadingOwnAvatar) {
+                Surface(
+                  color = Color.Black.copy(alpha = 0.45f),
+                  shape = CircleShape,
+                  modifier = Modifier.size(86.dp),
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(
+                      strokeWidth = 2.5.dp,
+                      color = Color.White,
+                      modifier = Modifier.size(28.dp),
+                    )
+                  }
+                }
+              }
+              Surface(
+                color = extColors.accent,
+                shape = CircleShape,
+                shadowElevation = 2.dp,
+                border = BorderStroke(2.dp, extColors.topBarBackground),
+                modifier =
+                  Modifier.align(Alignment.BottomEnd)
+                    .minimumInteractiveComponentSize()
+                    .size(32.dp)
+                    .clickable(enabled = !isUploadingOwnAvatar) {
+                      ownAvatarPicker.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                      )
+                    }
+                    .testTag("profile_avatar_camera_badge"),
+              ) {
+                Box(contentAlignment = Alignment.Center) {
+                  Icon(
+                    Icons.Default.PhotoCamera,
+                    contentDescription = "تغییر تصویر پروفایل",
+                    tint = Color.White,
+                    modifier = Modifier.size(16.dp),
+                  )
+                }
+              }
+            }
             if (zoomedOwnAvatarUrl != null) {
               AvatarLightboxDialog(
                 imageUrl = zoomedOwnAvatarUrl.orEmpty(),
@@ -920,6 +994,22 @@ fun ProfileAndSettingsScreen(
                 }
               }
               HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+              PrivacySelectorRow(
+                label = "تماس‌های صوتی و تصویری",
+                subtitle = "چه کسانی بتوانند با شما تماس صوتی یا تصویری برقرار کنند؟",
+                currentValue = me.callPrivacy,
+              ) { value ->
+                scope.launch {
+                  when (val res = repo.updateMe(UpdateProfileRequest(callPrivacy = value))) {
+                    is ApiResult.Success -> {
+                      statusMessage = "تنظیم حریم خصوصی تماس ذخیره شد."
+                      refreshExtra()
+                    }
+                    is ApiResult.Error -> statusMessage = res.message
+                  }
+                }
+              }
+              HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
               PrivacySelectorRow("افزودن به گروه و کانال", me.groupInvitePrivacy) { value ->
                 scope.launch {
                   when (val res = repo.updateMe(UpdateProfileRequest(groupInvitePrivacy = value))) {
@@ -1166,16 +1256,32 @@ fun ProfileAndSettingsScreen(
     var username by remember(me.id, showEditProfileDialog) { mutableStateOf(me.username.orEmpty()) }
     var bio by remember(me.id, showEditProfileDialog) { mutableStateOf(me.bio.orEmpty()) }
     var avatarUrl by remember(me.id, showEditProfileDialog) { mutableStateOf(me.avatarUrl.orEmpty()) }
+    var avatarSizeBytes by remember(me.id, showEditProfileDialog) { mutableStateOf<Long?>(null) }
+    var isAvatarUploading by remember(me.id, showEditProfileDialog) { mutableStateOf(false) }
     var birthDate by remember(me.id, showEditProfileDialog) { mutableStateOf(me.birthDate.orEmpty()) }
 
     CardinalAlertDialog(
-      onDismissRequest = { showEditProfileDialog = false },
+      onDismissRequest = { if (!isAvatarUploading) showEditProfileDialog = false },
       title = { Text("ویرایش پروفایل") },
       text = {
         Column(
           modifier = Modifier.verticalScroll(rememberScrollState()),
           verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+          AvatarPickerRow(
+            title = fullName.ifBlank { me.fullName },
+            avatarUrl = avatarUrl,
+            avatarColor = me.avatarColor,
+            onAvatarUploaded = { url, sizeBytes ->
+              avatarUrl = url
+              avatarSizeBytes = sizeBytes
+            },
+            onAvatarRemoved = {
+              avatarUrl = ""
+              avatarSizeBytes = null
+            },
+            onUploadingChanged = { isAvatarUploading = it },
+          )
           CardinalTextField(
             value = fullName,
             onValueChange = { fullName = it },
@@ -1200,14 +1306,6 @@ fun ProfileAndSettingsScreen(
             modifier = Modifier.fillMaxWidth(),
           )
           CardinalTextField(
-            value = avatarUrl,
-            onValueChange = { avatarUrl = it },
-            label = { Text("لینک تصویر آواتار (https://...)") },
-            singleLine = true,
-            isLtr = true,
-            modifier = Modifier.fillMaxWidth(),
-          )
-          CardinalTextField(
             value = birthDate,
             onValueChange = { birthDate = it },
             label = { Text("تاریخ تولد (YYYY-MM-DD)") },
@@ -1219,6 +1317,7 @@ fun ProfileAndSettingsScreen(
       },
       confirmButton = {
         Button(
+          enabled = !isAvatarUploading,
           onClick = {
             showEditProfileDialog = false
             scope.launch {
@@ -1230,6 +1329,7 @@ fun ProfileAndSettingsScreen(
                       username = username.trim().removePrefix("@"),
                       bio = bio.trim(),
                       avatarUrl = avatarUrl.trim(),
+                      avatarSizeBytes = avatarSizeBytes,
                       birthDate = birthDate.trim().ifBlank { null },
                     )
                   )

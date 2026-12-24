@@ -149,6 +149,8 @@ data class UserDto(
   @Json(name = "avatar_privacy") val avatarPrivacy: String? = null,
   @Json(name = "birthday_privacy") val birthdayPrivacy: String? = null,
   @Json(name = "forward_privacy") val forwardPrivacy: String? = null,
+  @Json(name = "call_privacy") val callPrivacy: String = "contacts",
+  @Json(name = "can_call") val canCall: Boolean? = null,
   @Json(name = "is_verified_blue") val isVerifiedBlue: Boolean = false,
   @Json(name = "is_premium_yellow") val isPremiumYellow: Boolean = false,
   @Json(name = "is_support_bot") val isSupportBot: Boolean = false,
@@ -890,12 +892,14 @@ data class UpdateProfileRequest(
   val bio: String? = null,
   val username: String? = null,
   @Json(name = "avatar_url") val avatarUrl: String? = null,
+  @Json(name = "avatar_size_bytes") val avatarSizeBytes: Long? = null,
   @Json(name = "birth_date") val birthDate: String? = null,
   @Json(name = "phone_privacy") val phonePrivacy: String? = null,
   @Json(name = "last_seen_privacy") val lastSeenPrivacy: String? = null,
   @Json(name = "avatar_privacy") val avatarPrivacy: String? = null,
   @Json(name = "birthday_privacy") val birthdayPrivacy: String? = null,
   @Json(name = "forward_privacy") val forwardPrivacy: String? = null,
+  @Json(name = "call_privacy") val callPrivacy: String? = null,
   @Json(name = "group_invite_privacy") val groupInvitePrivacy: String? = null,
 )
 
@@ -935,6 +939,7 @@ data class CreateGroupRequest(
   val title: String,
   val description: String? = null,
   @Json(name = "avatar_url") val avatarUrl: String? = null,
+  @Json(name = "avatar_size_bytes") val avatarSizeBytes: Long? = null,
   @Json(name = "is_public") val isPublic: Boolean = false,
   val username: String? = null,
   @Json(name = "allow_glass_messages") val allowGlassMessages: Boolean = true,
@@ -946,6 +951,7 @@ data class CreateChannelRequest(
   val title: String,
   val description: String? = null,
   @Json(name = "avatar_url") val avatarUrl: String? = null,
+  @Json(name = "avatar_size_bytes") val avatarSizeBytes: Long? = null,
   val username: String? = null,
   @Json(name = "is_public") val isPublic: Boolean = true,
   @Json(name = "subscriber_ids") val subscriberIds: List<Long>? = null,
@@ -956,6 +962,7 @@ data class UpdateChatRequest(
   val title: String? = null,
   val description: String? = null,
   @Json(name = "avatar_url") val avatarUrl: String? = null,
+  @Json(name = "avatar_size_bytes") val avatarSizeBytes: Long? = null,
   @Json(name = "is_public") val isPublic: Boolean? = null,
   @Json(name = "channel_username") val channelUsername: String? = null,
   @Json(name = "history_visible") val historyVisible: Boolean? = null,
@@ -1320,10 +1327,11 @@ data class IceServerDto(
 @JsonClass(generateAdapter = true)
 data class CallParticipantDto(
   @Json(name = "user_id") val userId: Long,
-  val username: String = "",
+  val username: String? = "",
   @Json(name = "full_name") val fullName: String = "",
   @Json(name = "avatar_url") val avatarUrl: String? = null,
   @Json(name = "role") val role: String = "member",
+  val state: String = "joined",
   @Json(name = "can_speak") val canSpeak: Boolean = true,
   @Json(name = "hand_raised") val handRaised: Boolean = false,
   @Json(name = "is_muted") val isMuted: Boolean = false,
@@ -1422,7 +1430,8 @@ data class LeaveCallRequest(
 @JsonClass(generateAdapter = true)
 data class SendCallSignalRequest(
   @Json(name = "to_user_id") val toUserId: Long,
-  val type: String,
+  @Json(name = "type") val type: String,
+  @Json(name = "signal_type") val signalType: String = type,
   val payload: String,
 )
 

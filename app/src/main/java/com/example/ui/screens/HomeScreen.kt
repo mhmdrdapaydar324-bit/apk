@@ -71,6 +71,7 @@ import com.example.data.model.BadgeStatusDto
 import com.example.data.model.ChatDto
 import com.example.data.model.ChatFolderDto
 import com.example.data.model.DiscoverChannelDto
+import com.example.ui.components.AvatarPickerRow
 import com.example.ui.components.CardinalAlertDialog
 import com.example.ui.components.CardinalAvatar
 import com.example.ui.components.CardinalRowDivider
@@ -1500,7 +1501,7 @@ fun HomeScreen(
   if (showNewGroupDialog) {
     CreateGroupDialog(
       onDismiss = { showNewGroupDialog = false },
-      onConfirm = { title, desc, avatarUrl, isPublic, username, allowGlassMessages ->
+      onConfirm = { title, desc, avatarUrl, avatarSizeBytes, isPublic, username, allowGlassMessages ->
         showNewGroupDialog = false
         viewModel.createGroup(
           title = title,
@@ -1511,6 +1512,7 @@ fun HomeScreen(
           onCreated = onOpenChat,
           username = username,
           allowGlassMessages = allowGlassMessages,
+          avatarSizeBytes = avatarSizeBytes,
         )
       },
     )
@@ -1519,9 +1521,17 @@ fun HomeScreen(
   if (showNewChannelDialog) {
     CreateChannelDialog(
       onDismiss = { showNewChannelDialog = false },
-      onConfirm = { title, desc, avatarUrl, username, isPublic ->
+      onConfirm = { title, desc, avatarUrl, avatarSizeBytes, username, isPublic ->
         showNewChannelDialog = false
-        viewModel.createChannel(title, desc, avatarUrl, username, isPublic, onOpenChat)
+        viewModel.createChannel(
+          title = title,
+          description = desc,
+          avatarUrl = avatarUrl,
+          username = username,
+          isPublic = isPublic,
+          onCreated = onOpenChat,
+          avatarSizeBytes = avatarSizeBytes,
+        )
       },
     )
   }
@@ -2684,23 +2694,38 @@ private fun StartPrivateDialog(onDismiss: () -> Unit, onConfirm: (String) -> Uni
 @Composable
 private fun CreateGroupDialog(
   onDismiss: () -> Unit,
-  onConfirm: (String, String, String, Boolean, String, Boolean) -> Unit,
+  onConfirm: (String, String, String, Long?, Boolean, String, Boolean) -> Unit,
 ) {
   var title by remember { mutableStateOf("") }
   var description by remember { mutableStateOf("") }
   var avatarUrl by remember { mutableStateOf("") }
+  var avatarSizeBytes by remember { mutableStateOf<Long?>(null) }
+  var isAvatarUploading by remember { mutableStateOf(false) }
   var username by remember { mutableStateOf("") }
   var isPublic by remember { mutableStateOf(false) }
   var allowGlassMessages by remember { mutableStateOf(true) }
 
   CardinalAlertDialog(
-    onDismissRequest = onDismiss,
+    onDismissRequest = { if (!isAvatarUploading) onDismiss() },
     title = { Text("ساخت گروه جدید") },
     text = {
       Column(
         modifier = Modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
+        AvatarPickerRow(
+          title = title.ifBlank { "گ" },
+          avatarUrl = avatarUrl,
+          onAvatarUploaded = { url, sizeBytes ->
+            avatarUrl = url
+            avatarSizeBytes = sizeBytes
+          },
+          onAvatarRemoved = {
+            avatarUrl = ""
+            avatarSizeBytes = null
+          },
+          onUploadingChanged = { isAvatarUploading = it },
+        )
         CardinalTextField(
           value = title,
           onValueChange = { title = it },
@@ -2714,14 +2739,6 @@ private fun CreateGroupDialog(
           label = { Text("توضیحات (اختیاری)") },
           singleLine = false,
           maxLines = 3,
-          modifier = Modifier.fillMaxWidth(),
-        )
-        CardinalTextField(
-          value = avatarUrl,
-          onValueChange = { avatarUrl = it },
-          label = { Text("لینک تصویر آواتار (اختیاری)") },
-          singleLine = true,
-          isLtr = true,
           modifier = Modifier.fillMaxWidth(),
         )
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2748,38 +2765,54 @@ private fun CreateGroupDialog(
     },
     confirmButton = {
       Button(
+        enabled = !isAvatarUploading,
         onClick = {
           if (title.trim().length >= 2) {
-            onConfirm(title, description, avatarUrl, isPublic, username, allowGlassMessages)
+            onConfirm(title, description, avatarUrl, avatarSizeBytes, isPublic, username, allowGlassMessages)
           }
         }
       ) {
         Text("ایجاد گروه")
       }
     },
-    dismissButton = { TextButton(onClick = onDismiss) { Text("لغو") } },
+    dismissButton = { TextButton(enabled = !isAvatarUploading, onClick = onDismiss) { Text("لغو") } },
   )
 }
 
 @Composable
 private fun CreateChannelDialog(
   onDismiss: () -> Unit,
-  onConfirm: (String, String, String, String, Boolean) -> Unit,
+  onConfirm: (String, String, String, Long?, String, Boolean) -> Unit,
 ) {
   var title by remember { mutableStateOf("") }
   var description by remember { mutableStateOf("") }
   var avatarUrl by remember { mutableStateOf("") }
+  var avatarSizeBytes by remember { mutableStateOf<Long?>(null) }
+  var isAvatarUploading by remember { mutableStateOf(false) }
   var username by remember { mutableStateOf("") }
   var isPublic by remember { mutableStateOf(true) }
 
   CardinalAlertDialog(
-    onDismissRequest = onDismiss,
+    onDismissRequest = { if (!isAvatarUploading) onDismiss() },
     title = { Text("ساخت کانال جدید") },
     text = {
       Column(
         modifier = Modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
+        AvatarPickerRow(
+          title = title.ifBlank { "ک" },
+          avatarUrl = avatarUrl,
+          onAvatarUploaded = { url, sizeBytes ->
+            avatarUrl = url
+            avatarSizeBytes = sizeBytes
+          },
+          onAvatarRemoved = {
+            avatarUrl = ""
+            avatarSizeBytes = null
+          },
+          onUploadingChanged = { isAvatarUploading = it },
+        )
         CardinalTextField(
           value = title,
           onValueChange = { title = it },
@@ -2803,14 +2836,6 @@ private fun CreateChannelDialog(
           maxLines = 3,
           modifier = Modifier.fillMaxWidth(),
         )
-        CardinalTextField(
-          value = avatarUrl,
-          onValueChange = { avatarUrl = it },
-          label = { Text("لینک تصویر آواتار (اختیاری)") },
-          singleLine = true,
-          isLtr = true,
-          modifier = Modifier.fillMaxWidth(),
-        )
         Row(verticalAlignment = Alignment.CenterVertically) {
           Switch(checked = isPublic, onCheckedChange = { isPublic = it })
           Spacer(modifier = Modifier.width(8.dp))
@@ -2820,16 +2845,17 @@ private fun CreateChannelDialog(
     },
     confirmButton = {
       Button(
+        enabled = !isAvatarUploading,
         onClick = {
           if (title.trim().length >= 2) {
-            onConfirm(title, description, avatarUrl, username, isPublic)
+            onConfirm(title, description, avatarUrl, avatarSizeBytes, username, isPublic)
           }
         }
       ) {
         Text("ایجاد کانال")
       }
     },
-    dismissButton = { TextButton(onClick = onDismiss) { Text("لغو") } },
+    dismissButton = { TextButton(enabled = !isAvatarUploading, onClick = onDismiss) { Text("لغو") } },
   )
 }
 

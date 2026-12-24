@@ -641,14 +641,22 @@ class CardinalRepository(context: Context) {
     return res
   }
 
-  suspend fun joinChat(id: Long): ApiResult<ChatWrapperDto> {
-    var res = safeCall { api.joinChat(id) }
+  suspend fun joinChat(id: Long, inviteCode: String? = null): ApiResult<ChatWrapperDto> {
+    val body =
+      inviteCode?.let { AdTargetParser.extractInviteCode(it) }?.takeIf { it.isNotBlank() }
+        ?.let { mapOf("invite_code" to it, "code" to it) }
+        ?: emptyMap()
+    var res = safeCall { api.joinChat(id, body) }
     if (res is ApiResult.Error && (res.httpCode == 503 || res.errorCode.equals("SERVICE_BUSY", ignoreCase = true))) {
       delay(500L)
-      res = safeCall { api.joinChat(id) }
+      res = safeCall { api.joinChat(id, body) }
     }
     if (res is ApiResult.Success) cacheSingleChat(res.data.chat)
     return res
+  }
+
+  suspend fun upsertChat(chat: ChatDto) {
+    cacheSingleChat(chat)
   }
 
   suspend fun leaveChat(id: Long): ApiResult<GenericActionResponseDto> {
@@ -733,10 +741,11 @@ class CardinalRepository(context: Context) {
     if (cleanCode.isBlank()) {
       return ApiResult.Error(400, "INVALID_INVITE", "کد دعوت نامعتبر است.")
     }
-    var res = safeCall { api.joinByInvite(cleanCode) }
+    val payload = mapOf("code" to cleanCode)
+    var res = safeCall { api.joinByInvite(cleanCode, payload) }
     if (res is ApiResult.Error && (res.httpCode == 503 || res.errorCode.equals("SERVICE_BUSY", ignoreCase = true))) {
       delay(500L)
-      res = safeCall { api.joinByInvite(cleanCode) }
+      res = safeCall { api.joinByInvite(cleanCode, payload) }
     }
     if (res is ApiResult.Success) cacheSingleChat(res.data.chat)
     return res
@@ -1765,7 +1774,10 @@ class CardinalRepository(context: Context) {
     type: String,
     payload: String,
   ): ApiResult<GenericActionResponseDto> = safeCall {
-    api.sendCallSignal(callId, SendCallSignalRequest(toUserId = toUserId, type = type, payload = payload))
+    api.sendCallSignal(
+      callId,
+      SendCallSignalRequest(toUserId = toUserId, type = type, signalType = type, payload = payload),
+    )
   }
 
   suspend fun pollCall(

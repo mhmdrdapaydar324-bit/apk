@@ -368,7 +368,7 @@ fun ActiveCallScreen(
                   )
                 } else {
                   CardinalAvatar(
-                    title = p.fullName.ifBlank { p.username },
+                    title = p.fullName.ifBlank { p.username.orEmpty() },
                     avatarUrl = p.avatarUrl,
                     avatarColor = null,
                     size = 64.dp,
@@ -402,7 +402,7 @@ fun ActiveCallScreen(
                     )
                   }
                   Text(
-                    text = p.fullName.ifBlank { p.username },
+                    text = p.fullName.ifBlank { p.username.orEmpty() },
                     color = Color.White,
                     fontSize = 11.sp,
                     maxLines = 1,
@@ -660,14 +660,14 @@ private fun CallParticipantRow(
         modifier = Modifier.weight(1f),
       ) {
         CardinalAvatar(
-          title = participant.fullName.ifBlank { participant.username },
+          title = participant.fullName.ifBlank { participant.username.orEmpty() },
           avatarUrl = participant.avatarUrl,
           avatarColor = null,
           size = 40.dp,
         )
         Column {
           Text(
-            text = participant.fullName.ifBlank { participant.username },
+            text = participant.fullName.ifBlank { participant.username.orEmpty() },
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,

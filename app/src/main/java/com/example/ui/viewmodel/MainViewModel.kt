@@ -1112,6 +1112,10 @@ class MainViewModel(
           if (data.isMember && data.chat != null && onAlreadyMember != null) {
             _inviteModalState.value = InviteModalState()
             _uiState.update { it.copy(isLoadingInvitePreview = false, invitePreview = null) }
+            viewModelScope.launch {
+              repo.upsertChat(data.chat)
+              repo.refreshChats()
+            }
             onAlreadyMember(data.chat.id)
           } else {
             _inviteModalState.value = InviteModalState(preview = data)
@@ -1169,6 +1173,7 @@ class MainViewModel(
       _inviteModalState.value = InviteModalState(isLoading = true, loadingCode = cleanCode)
       when (val res = repo.joinByInvite(cleanCode)) {
         is ApiResult.Success -> {
+          repo.upsertChat(res.data.chat)
           dismissInviteModal()
           repo.refreshChats()
           onJoined(res.data.chat.id)
@@ -1333,6 +1338,7 @@ class MainViewModel(
     onCreated: (Long) -> Unit,
     username: String? = null,
     allowGlassMessages: Boolean = true,
+    avatarSizeBytes: Long? = null,
   ) {
     viewModelScope.launch {
       when (
@@ -1342,6 +1348,7 @@ class MainViewModel(
               title = title.trim(),
               description = description?.trim()?.ifBlank { null },
               avatarUrl = avatarUrl?.trim()?.ifBlank { null },
+              avatarSizeBytes = avatarSizeBytes,
               isPublic = isPublic,
               username = if (isPublic) username?.trim()?.removePrefix("@")?.ifBlank { null } else null,
               allowGlassMessages = allowGlassMessages,
@@ -1365,6 +1372,7 @@ class MainViewModel(
     username: String?,
     isPublic: Boolean,
     onCreated: (Long) -> Unit,
+    avatarSizeBytes: Long? = null,
   ) {
     viewModelScope.launch {
       when (
@@ -1374,6 +1382,7 @@ class MainViewModel(
               title = title.trim(),
               description = description?.trim()?.ifBlank { null },
               avatarUrl = avatarUrl?.trim()?.ifBlank { null },
+              avatarSizeBytes = avatarSizeBytes,
               username = username?.trim()?.removePrefix("@")?.ifBlank { null },
               isPublic = isPublic,
             )

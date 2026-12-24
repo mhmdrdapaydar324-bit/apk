@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.SurfaceTexture
 import android.media.MediaPlayer
@@ -233,13 +234,15 @@ fun PremiumYellowBadge(size: Dp = 16.dp) {
 val LocalIsChatScrolling = compositionLocalOf { false }
 
 private object GifVideoPlayerCoordinator {
-  private const val MAX_ACTIVE = 3
+  private val maxActive: Int
+    get() = if (CardinalApplication.isLowRamProfile) 1 else 3
   private val activePlayers = LinkedHashMap<Any, () -> Unit>(8, 0.75f, true)
 
   @Synchronized
   fun register(key: Any, stopAction: () -> Unit) {
     activePlayers[key] = stopAction
-    while (activePlayers.size > MAX_ACTIVE) {
+    val limit = maxActive
+    while (activePlayers.size > limit) {
       val it = activePlayers.entries.iterator()
       if (it.hasNext()) {
         val oldest = it.next()
@@ -257,7 +260,7 @@ private object GifVideoPlayerCoordinator {
   }
 }
 
-private val avatarRingBitmapCache = LruCache<Long, ImageBitmap>(24)
+private val avatarRingBitmapCache = LruCache<Long, ImageBitmap>(12)
 
 private fun renderAvatarRingBitmap(
   sizePx: Int,
@@ -492,6 +495,7 @@ fun CardinalAvatar(
   ringStyle: AvatarRingStyle = AvatarRingStyle.NONE,
   size: Dp = 48.dp,
   onlineBorderColor: Color? = null,
+  compactListMode: Boolean = false,
   modifier: Modifier = Modifier,
   onClick: (() -> Unit)? = null,
 ) {
@@ -598,6 +602,7 @@ fun CardinalAvatar(
               shouldLoadImage = shouldLoadImage,
               canRequestHeavy = canRequestHeavy,
               size = size - innerRingPad * 2,
+              compactListMode = compactListMode,
               onRequestHeavy = {
                 sessionRequestedHeavyLoad = true
                 if (!resolvedUrl.isNullOrBlank()) onMarkHeavyDownloaded(resolvedUrl)
@@ -627,6 +632,7 @@ fun CardinalAvatar(
         shouldLoadImage = shouldLoadImage,
         canRequestHeavy = canRequestHeavy,
         size = size,
+        compactListMode = compactListMode,
         onRequestHeavy = {
           sessionRequestedHeavyLoad = true
           if (!resolvedUrl.isNullOrBlank()) onMarkHeavyDownloaded(resolvedUrl)
@@ -664,6 +670,7 @@ private fun CardinalAvatarInner(
   shouldLoadImage: Boolean,
   canRequestHeavy: Boolean,
   size: Dp,
+  compactListMode: Boolean = false,
   onRequestHeavy: () -> Unit,
 ) {
   val context = LocalContext.current
@@ -704,15 +711,22 @@ private fun CardinalAvatarInner(
         modifier = Modifier.fillMaxSize(),
       )
     } else if (shouldLoadImage && resolvedUrl != null) {
+      val lowRamOrCompact = compactListMode || CardinalApplication.isLowRamProfile
       val decodePx = with(LocalDensity.current) { size.roundToPx().coerceAtLeast(32) }
-      val targetPx = if (size <= 64.dp) 96 else decodePx
+      val targetPx =
+        when {
+          lowRamOrCompact -> decodePx.coerceAtMost(96)
+          size <= 64.dp -> 96
+          else -> decodePx
+        }
       val imageRequest =
-        remember(resolvedUrl, context, targetPx) {
+        remember(resolvedUrl, context, targetPx, lowRamOrCompact) {
           ImageRequest.Builder(context)
             .data(resolvedUrl)
             .memoryCacheKey("${resolvedUrl}_${targetPx}")
             .size(targetPx, targetPx)
-            .precision(Precision.EXACT)
+            .precision(if (lowRamOrCompact) Precision.INEXACT else Precision.EXACT)
+            .bitmapConfig(if (lowRamOrCompact) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
             .crossfade(false)
             .build()
         }

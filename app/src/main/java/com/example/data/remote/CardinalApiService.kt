@@ -125,7 +125,10 @@ interface CardinalApiService {
   ): Response<ApiEnvelope<PublicChatPreviewResponseDto>>
 
   @POST("chats/{id}/join")
-  suspend fun joinChat(@Path("id") id: Long): Response<ApiEnvelope<ChatWrapperDto>>
+  suspend fun joinChat(
+    @Path("id") id: Long,
+    @Body body: Map<String, String> = emptyMap(),
+  ): Response<ApiEnvelope<ChatWrapperDto>>
 
   @POST("chats/{id}/leave")
   suspend fun leaveChat(@Path("id") id: Long): Response<ApiEnvelope<GenericActionResponseDto>>
@@ -195,7 +198,10 @@ interface CardinalApiService {
   ): Response<ApiEnvelope<PublicChatPreviewResponseDto>>
 
   @POST("chats/invite/{code}")
-  suspend fun joinByInvite(@Path("code") code: String): Response<ApiEnvelope<ChatWrapperDto>>
+  suspend fun joinByInvite(
+    @Path("code") code: String,
+    @Body body: Map<String, String> = mapOf("code" to code),
+  ): Response<ApiEnvelope<ChatWrapperDto>>
 
   @GET("chats/{id}/bans")
   suspend fun getChatBans(@Path("id") id: Long): Response<ApiEnvelope<ChatBansWrapperDto>>

@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.app.Application
 import android.content.ComponentCallbacks2
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
@@ -37,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 
@@ -64,13 +66,12 @@ class CardinalApplication : Application(), ImageLoaderFactory {
 
   private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
-  @Volatile private var isLowRamProfile: Boolean = false
 
   override fun onCreate() {
     super.onCreate()
     isLowRamProfile = runCatching {
       val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-      am != null && (am.isLowRamDevice || am.memoryClass <= 192)
+      am != null && (am.isLowRamDevice || am.memoryClass <= 256)
     }.getOrDefault(false)
     Coil.setImageLoader(this)
     runCatching { CardinalNotificationHelper.ensureChannels(this) }
@@ -145,8 +146,14 @@ class CardinalApplication : Application(), ImageLoaderFactory {
   }
 
   override fun newImageLoader(): ImageLoader {
+    val dispatcher =
+      Dispatcher().apply {
+        maxRequests = if (isLowRamProfile) 12 else 24
+        maxRequestsPerHost = if (isLowRamProfile) 5 else 10
+      }
     val okHttpClient =
       OkHttpClient.Builder()
+        .dispatcher(dispatcher)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
@@ -183,9 +190,11 @@ class CardinalApplication : Application(), ImageLoaderFactory {
       }
       .allowHardware(Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
       .allowRgb565(true)
+      .bitmapConfig(if (isLowRamProfile) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
       .memoryCache {
         MemoryCache.Builder(this)
-          .maxSizePercent(if (isLowRamProfile) 0.10 else 0.15)
+          .maxSizePercent(if (isLowRamProfile) 0.08 else 0.15)
+          .weakReferencesEnabled(!isLowRamProfile)
           .build()
       }
       .diskCache {
@@ -206,5 +215,10 @@ class CardinalApplication : Application(), ImageLoaderFactory {
       )
       .respectCacheHeaders(false)
       .build()
+  }
+
+  companion object {
+    @Volatile var isLowRamProfile: Boolean = false
+      private set
   }
 }

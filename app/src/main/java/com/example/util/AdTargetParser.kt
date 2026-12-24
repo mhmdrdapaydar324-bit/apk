@@ -24,24 +24,40 @@ object AdTargetParser {
   private val BARE_JOIN_REGEX =
     Regex("""^join=([A-Za-z0-9_-]{4,128})(?:/(\d+))?""", RegexOption.IGNORE_CASE)
 
+  private val INVISIBLE_CHARS_REGEX = Regex("[\\u200B-\\u200F\\u202A-\\u202E\\uFEFF]")
+  private val VALID_INVITE_CODE_REGEX = Regex("^[A-Za-z0-9_-]{4,64}$")
+
   fun trimTrailingPunctuation(raw: String): String =
-    raw.trim().trimEnd(*TRAILING_PUNCT_CHARS)
+    INVISIBLE_CHARS_REGEX.replace(raw, "").trim().trimEnd(*TRAILING_PUNCT_CHARS)
 
   fun extractInviteCode(raw: String): String {
     val trimmed = trimTrailingPunctuation(raw)
     if (trimmed.isEmpty()) return ""
-    INVITE_PARAM_REGEX.find(trimmed)?.let { return trimTrailingPunctuation(it.groupValues[1]) }
-    INVITE_TME_PLUS_REGEX.find(trimmed)?.let { return trimTrailingPunctuation(it.groupValues[1]) }
-    BARE_JOIN_REGEX.find(trimmed)?.let { return trimTrailingPunctuation(it.groupValues[1]) }
-    return trimmed
-      .substringAfter("#join=", missingDelimiterValue = trimmed)
-      .substringAfter("?join=", missingDelimiterValue = trimmed)
-      .substringAfter("&join=", missingDelimiterValue = trimmed)
-      .substringBefore('/')
-      .substringBefore('&')
-      .substringBefore('#')
-      .trimEnd(*TRAILING_PUNCT_CHARS)
-      .trim()
+    INVITE_PARAM_REGEX.find(trimmed)?.let {
+      val cand = trimTrailingPunctuation(it.groupValues[1]).substringBefore('?').substringBefore('/').take(64)
+      if (VALID_INVITE_CODE_REGEX.matches(cand)) return cand
+    }
+    INVITE_TME_PLUS_REGEX.find(trimmed)?.let {
+      val cand = trimTrailingPunctuation(it.groupValues[1]).substringBefore('?').substringBefore('/').take(64)
+      if (VALID_INVITE_CODE_REGEX.matches(cand)) return cand
+    }
+    BARE_JOIN_REGEX.find(trimmed)?.let {
+      val cand = trimTrailingPunctuation(it.groupValues[1]).substringBefore('?').substringBefore('/').take(64)
+      if (VALID_INVITE_CODE_REGEX.matches(cand)) return cand
+    }
+    val cleaned =
+      trimmed
+        .substringAfter("#join=", missingDelimiterValue = trimmed)
+        .substringAfter("?join=", missingDelimiterValue = trimmed)
+        .substringAfter("&join=", missingDelimiterValue = trimmed)
+        .substringAfter("/invite/", missingDelimiterValue = trimmed)
+        .substringBefore('?')
+        .substringBefore('/')
+        .substringBefore('&')
+        .substringBefore('#')
+        .trimEnd(*TRAILING_PUNCT_CHARS)
+        .trim()
+    return if (VALID_INVITE_CODE_REGEX.matches(cleaned)) cleaned else ""
   }
 
   fun parseAd(ad: AdDto): ParsedTarget {

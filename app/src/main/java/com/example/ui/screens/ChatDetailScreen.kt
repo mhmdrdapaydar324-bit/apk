@@ -37,6 +37,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListPrefetchStrategy
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -234,7 +235,15 @@ fun ChatDetailScreen(
         if (hasDup) list.distinctBy { it.id } else list
       }
     }
-  val listState = rememberLazyListState()
+  val listState =
+    rememberLazyListState(
+      prefetchStrategy =
+        remember {
+          LazyListPrefetchStrategy(
+            nestedPrefetchItemCount = if (com.example.CardinalApplication.isLowRamProfile) 1 else 2
+          )
+        }
+    )
 
   var showTopMenu by remember { mutableStateOf(false) }
   var showSearchBar by remember { mutableStateOf(false) }
@@ -1818,7 +1827,7 @@ fun ChatDetailScreen(
             val isChannelPreview = chat?.type == "channel"
             Button(
               onClick = {
-                viewModel.joinFromPreview {
+                viewModel.joinFromPreview(inviteCode = chat?.inviteCode) {
                   mainViewModel.refreshChatsSilently()
                 }
               },
@@ -2765,6 +2774,11 @@ fun ChatDetailScreen(
                 msg.isMine ||
                   chat?.myRole == "owner" ||
                   chat?.myRole == "admin"
+              val resolvedMediaUrl =
+                remember(msg.media?.url) {
+                  msg.media?.url?.let { raw -> Formatters.resolveMediaUrl(raw) ?: raw }
+                }
+              val curUser = mainState.currentUser
               MessageBubbleItem(
                 message = effectiveMsg,
                 reactions = liveReactions,
@@ -2785,7 +2799,11 @@ fun ChatDetailScreen(
                 isLastInGroup = isLastInGroup,
                 maxBubbleWidth = bubbleMaxWidth,
                 liveSenderBadge = liveSenderBadge,
-                currentUser = mainState.currentUser,
+                currentUserName = curUser?.fullName,
+                currentUserAvatarUrl = curUser?.avatarUrl,
+                currentUserAvatarColor = curUser?.avatarColor,
+                currentUserAvatarIsHeavy = curUser?.avatarIsHeavy == true,
+                currentUserIsSupportBot = curUser?.isSupportBot == true,
                 currentUserIsVerifiedBlue = hoistedCurrentUserIsVerifiedBlue,
                 currentUserIsPremiumYellow = hoistedCurrentUserIsPremiumYellow,
                 peerMaxReadId = peerMaxReadId,
@@ -2797,18 +2815,9 @@ fun ChatDetailScreen(
                 swipeReplyState = swipeReplyState,
                 swipeTriggerPx = swipeTriggerPx,
                 pendingUpload = pendingUploads[msg.id],
-                downloadedRecordOverride =
-                  msg.media?.url?.let { raw ->
-                    recordsByUrlMap[Formatters.resolveMediaUrl(raw) ?: raw]
-                  },
-                downloadTaskStateOverride =
-                  msg.media?.url?.let { raw ->
-                    activeDownloadTasks[Formatters.resolveMediaUrl(raw) ?: raw]
-                  },
-                isGifSavedOverride =
-                  msg.media?.url?.let { raw ->
-                    (Formatters.resolveMediaUrl(raw) ?: raw) in savedGifUrlsSet
-                  } == true,
+                downloadedRecordOverride = resolvedMediaUrl?.let { recordsByUrlMap[it] },
+                downloadTaskStateOverride = resolvedMediaUrl?.let { activeDownloadTasks[it] },
+                isGifSavedOverride = resolvedMediaUrl != null && resolvedMediaUrl in savedGifUrlsSet,
                 downloadPrefsOverride = screenDownloadPrefs,
                 actions = bubbleActions,
               )
@@ -2973,7 +2982,7 @@ fun ChatDetailScreen(
         Button(
           onClick = {
             showPreviewInfoSheet = false
-            viewModel.joinFromPreview {
+            viewModel.joinFromPreview(inviteCode = chat.inviteCode) {
               mainViewModel.refreshChatsSilently()
             }
           },
@@ -4381,7 +4390,11 @@ private fun MessageBubbleItem(
   isLastInGroup: Boolean = true,
   maxBubbleWidth: androidx.compose.ui.unit.Dp = 300.dp,
   liveSenderBadge: BadgeStatusDto? = null,
-  currentUser: UserDto? = null,
+  currentUserName: String? = null,
+  currentUserAvatarUrl: String? = null,
+  currentUserAvatarColor: String? = null,
+  currentUserAvatarIsHeavy: Boolean = false,
+  currentUserIsSupportBot: Boolean = false,
   currentUserIsVerifiedBlue: Boolean = false,
   currentUserIsPremiumYellow: Boolean = false,
   peerMaxReadId: Long?,
@@ -4513,7 +4526,7 @@ private fun MessageBubbleItem(
         Formatters.isJumboEmoji(message.body)
     }
   val showGroupAvatarSlot = !isMine && chatType == "group" && message.sender != null
-  val showOutgoingGroupAvatarSlot = isMine && chatType == "group" && currentUser != null
+  val showOutgoingGroupAvatarSlot = isMine && chatType == "group" && currentUserName != null
   val effectiveMaxWidth =
     if (showGroupAvatarSlot || showOutgoingGroupAvatarSlot) (maxBubbleWidth - 36.dp).coerceAtLeast(180.dp)
     else maxBubbleWidth
@@ -4621,24 +4634,25 @@ private fun MessageBubbleItem(
     horizontalArrangement = if (isMine) Arrangement.Start else Arrangement.End,
     verticalAlignment = Alignment.Bottom,
   ) {
-    if (showOutgoingGroupAvatarSlot && currentUser != null) {
+    if (showOutgoingGroupAvatarSlot && currentUserName != null) {
       if (isLastInGroup) {
         Box(
           modifier = Modifier.width(34.dp),
           contentAlignment = Alignment.BottomStart,
         ) {
           CardinalAvatar(
-            title = currentUser.fullName.ifBlank { "من" },
-            avatarUrl = currentUser.avatarUrl,
-            avatarColor = currentUser.avatarColor,
-            avatarIsHeavy = currentUser.avatarIsHeavy,
-            isSupportBot = currentUser.isSupportBot,
+            title = currentUserName.ifBlank { "من" },
+            avatarUrl = currentUserAvatarUrl,
+            avatarColor = currentUserAvatarColor,
+            avatarIsHeavy = currentUserAvatarIsHeavy,
+            isSupportBot = currentUserIsSupportBot,
             ringStyle = resolveAvatarRingStyle(
               isVerifiedBlue = senderIsVerifiedBlue,
               isPremiumYellow = senderIsPremiumYellow,
-              isSupportBot = currentUser.isSupportBot,
+              isSupportBot = currentUserIsSupportBot,
             ),
             size = 30.dp,
+            compactListMode = true,
             modifier = Modifier.testTag("group_outgoing_avatar"),
           )
         }
@@ -5316,6 +5330,7 @@ private fun MessageBubbleItem(
               isPremiumYellow = senderIsPremiumYellow,
             ),
             size = 32.dp,
+            compactListMode = true,
             modifier = Modifier.testTag("group_sender_avatar_${message.sender.id}"),
             onClick = onGroupSenderClick,
           )

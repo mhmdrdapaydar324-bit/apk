@@ -2,6 +2,9 @@ package com.example.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -16,6 +19,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -42,6 +46,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.media.AvatarUploadHelper
+import com.example.data.media.AvatarUploadState
 import com.example.data.model.*
 import com.example.data.remote.ApiResult
 import com.example.data.repository.CardinalRepository
@@ -297,25 +303,100 @@ fun ChatInfoScreen(
           ) {
             val heroAvatarUrl =
               currentChat.avatarUrl?.ifBlank { null } ?: peerProfile?.avatarUrl?.ifBlank { null }
-            CardinalAvatar(
-              title = displayTitle,
-              avatarUrl = heroAvatarUrl,
-              avatarColor = currentChat.avatarColor?.ifBlank { null } ?: peerProfile?.avatarColor?.ifBlank { null },
-              avatarIsHeavy =
-                currentChat.avatarIsHeavy || (peerProfile?.avatarIsHeavy == true),
-              isOnline = !isSupportBot && peerProfile?.isOnline == true,
-              isSavedMessages = isSaved,
-              isSupportBot = isSupportBot,
-              ringStyle = resolveAvatarRingStyle(
-                isVerifiedBlue = vBlue,
-                isPremiumYellow = pYellow,
+            val canUploadChatAvatar = canChangeInfo && currentChat.type != "private"
+            var isUploadingChatAvatar by remember { mutableStateOf(false) }
+            val chatAvatarPicker =
+              rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+                if (uri == null || !canUploadChatAvatar) return@rememberLauncherForActivityResult
+                isUploadingChatAvatar = true
+                scope.launch {
+                  when (val uploadRes = AvatarUploadHelper.uploadAvatar(context, uri)) {
+                    is AvatarUploadState.Success -> {
+                      when (
+                        val apiRes =
+                          repo.updateChat(
+                            chatId,
+                            UpdateChatRequest(
+                              avatarUrl = uploadRes.result.url,
+                              avatarSizeBytes = uploadRes.result.sizeBytes,
+                            ),
+                          )
+                      ) {
+                        is ApiResult.Success -> {
+                          viewModel.setStatusMessage("تصویر به‌روزرسانی شد.")
+                          loadAll()
+                        }
+                        is ApiResult.Error -> viewModel.setStatusMessage(apiRes.message)
+                      }
+                    }
+                    is AvatarUploadState.Error -> viewModel.setStatusMessage(uploadRes.message)
+                  }
+                  isUploadingChatAvatar = false
+                }
+              }
+            Box(contentAlignment = Alignment.Center) {
+              CardinalAvatar(
+                title = displayTitle,
+                avatarUrl = heroAvatarUrl,
+                avatarColor = currentChat.avatarColor?.ifBlank { null } ?: peerProfile?.avatarColor?.ifBlank { null },
+                avatarIsHeavy =
+                  currentChat.avatarIsHeavy || (peerProfile?.avatarIsHeavy == true),
+                isOnline = !isSupportBot && peerProfile?.isOnline == true,
                 isSavedMessages = isSaved,
                 isSupportBot = isSupportBot,
-              ),
-              onlineBorderColor = extColors.topBarBackground,
-              size = 86.dp,
-              onClick = heroAvatarUrl?.let { url -> { zoomedAvatarUrl = url } },
-            )
+                ringStyle = resolveAvatarRingStyle(
+                  isVerifiedBlue = vBlue,
+                  isPremiumYellow = pYellow,
+                  isSavedMessages = isSaved,
+                  isSupportBot = isSupportBot,
+                ),
+                onlineBorderColor = extColors.topBarBackground,
+                size = 86.dp,
+                onClick = heroAvatarUrl?.let { url -> { zoomedAvatarUrl = url } },
+              )
+              if (isUploadingChatAvatar) {
+                Surface(
+                  color = Color.Black.copy(alpha = 0.45f),
+                  shape = CircleShape,
+                  modifier = Modifier.size(86.dp),
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(
+                      strokeWidth = 2.5.dp,
+                      color = Color.White,
+                      modifier = Modifier.size(28.dp),
+                    )
+                  }
+                }
+              }
+              if (canUploadChatAvatar) {
+                Surface(
+                  color = extColors.accent,
+                  shape = CircleShape,
+                  shadowElevation = 2.dp,
+                  border = BorderStroke(2.dp, extColors.topBarBackground),
+                  modifier =
+                    Modifier.align(Alignment.BottomEnd)
+                      .minimumInteractiveComponentSize()
+                      .size(32.dp)
+                      .clickable(enabled = !isUploadingChatAvatar) {
+                        chatAvatarPicker.launch(
+                          PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                      }
+                      .testTag("chat_info_avatar_camera_badge"),
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                      Icons.Default.PhotoCamera,
+                      contentDescription = "تغییر تصویر",
+                      tint = Color.White,
+                      modifier = Modifier.size(16.dp),
+                    )
+                  }
+                }
+              }
+            }
             if (zoomedAvatarUrl != null) {
               AvatarLightboxDialog(
                 imageUrl = zoomedAvatarUrl.orEmpty(),
@@ -1763,6 +1844,8 @@ private fun EditChatSettingsDialog(
   var title by remember { mutableStateOf(chat.title.orEmpty()) }
   var description by remember { mutableStateOf(chat.description.orEmpty()) }
   var avatarUrl by remember { mutableStateOf(chat.avatarUrl.orEmpty()) }
+  var avatarSizeBytes by remember { mutableStateOf<Long?>(null) }
+  var isAvatarUploading by remember { mutableStateOf(false) }
   var channelUsername by remember { mutableStateOf(chat.channelUsername.orEmpty()) }
   var isPublic by remember { mutableStateOf(chat.isPublic) }
   var historyVisible by remember { mutableStateOf(chat.historyVisible) }
@@ -1785,13 +1868,27 @@ private fun EditChatSettingsDialog(
   var canViewAdmins by remember { mutableStateOf(chat.memberPermissions?.canViewAdmins ?: true) }
 
   CardinalAlertDialog(
-    onDismissRequest = onDismiss,
+    onDismissRequest = { if (!isAvatarUploading) onDismiss() },
     title = { Text("تنظیمات گروه / کانال") },
     text = {
       Column(
         modifier = Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
+        AvatarPickerRow(
+          title = title.ifBlank { chat.title.orEmpty() },
+          avatarUrl = avatarUrl,
+          avatarColor = chat.avatarColor,
+          onAvatarUploaded = { url, sizeBytes ->
+            avatarUrl = url
+            avatarSizeBytes = sizeBytes
+          },
+          onAvatarRemoved = {
+            avatarUrl = ""
+            avatarSizeBytes = null
+          },
+          onUploadingChanged = { isAvatarUploading = it },
+        )
         CardinalTextField(
           value = title,
           onValueChange = { title = it },
@@ -1805,14 +1902,6 @@ private fun EditChatSettingsDialog(
           label = { Text("توضیحات") },
           singleLine = false,
           maxLines = 3,
-          modifier = Modifier.fillMaxWidth(),
-        )
-        CardinalTextField(
-          value = avatarUrl,
-          onValueChange = { avatarUrl = it },
-          label = { Text("لینک تصویر آواتار (یا خالی برای حذف)") },
-          singleLine = true,
-          isLtr = true,
           modifier = Modifier.fillMaxWidth(),
         )
         if (chat.type == "channel" || isPublic) {
@@ -1891,12 +1980,14 @@ private fun EditChatSettingsDialog(
     },
     confirmButton = {
       Button(
+        enabled = !isAvatarUploading,
         onClick = {
           onSave(
             UpdateChatRequest(
               title = title.trim().ifBlank { null },
               description = description.trim(),
               avatarUrl = avatarUrl.trim(),
+              avatarSizeBytes = avatarSizeBytes,
               isPublic = isPublic,
               channelUsername = channelUsername.trim().removePrefix("@"),
               historyVisible = historyVisible,
@@ -1919,7 +2010,7 @@ private fun EditChatSettingsDialog(
         Text("ذخیره")
       }
     },
-    dismissButton = { TextButton(onClick = onDismiss) { Text("لغو") } },
+    dismissButton = { TextButton(enabled = !isAvatarUploading, onClick = onDismiss) { Text("لغو") } },
   )
 }
 
