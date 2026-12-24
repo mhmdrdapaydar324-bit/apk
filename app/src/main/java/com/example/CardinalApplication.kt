@@ -49,20 +49,55 @@ class CardinalApplication : Application(), ImageLoaderFactory {
   lateinit var syncEngine: CardinalSyncEngine
     private set
 
-  lateinit var pomfUploadService: PomfUploadService
-    private set
-
   lateinit var downloadManager: CardinalDownloadManager
     private set
 
-  lateinit var voicePlayerManager: VoicePlayerManager
-    private set
+  val sharedOkHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    val dispatcher =
+      Dispatcher().apply {
+        maxRequests = if (isLowRamProfile) 12 else 24
+        maxRequestsPerHost = if (isLowRamProfile) 5 else 10
+      }
+    OkHttpClient.Builder()
+      .dispatcher(dispatcher)
+      .followRedirects(true)
+      .followSslRedirects(true)
+      .retryOnConnectionFailure(true)
+      .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+      .connectTimeout(25, TimeUnit.SECONDS)
+      .readTimeout(30, TimeUnit.SECONDS)
+      .addInterceptor { chain ->
+        val req =
+          chain
+            .request()
+            .newBuilder()
+            .header(
+              "User-Agent",
+              "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+            )
+            .build()
+        chain.proceed(req)
+      }
+      .build()
+  }
 
-  lateinit var gifRepository: CardinalGifRepository
-    private set
+  val pomfUploadService: PomfUploadService by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    PomfUploadService()
+  }
 
-  lateinit var callManager: CardinalCallManager
-    private set
+  val voicePlayerManager: VoicePlayerManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    VoicePlayerManager(this, downloadManager)
+  }
+
+  val gifRepository: CardinalGifRepository by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    CardinalGifRepository(this)
+  }
+
+  @Volatile private var callManagerCreated = false
+  val callManager: CardinalCallManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    callManagerCreated = true
+    CardinalCallManager(this, repository)
+  }
 
   private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -77,17 +112,16 @@ class CardinalApplication : Application(), ImageLoaderFactory {
     runCatching { CardinalNotificationHelper.ensureChannels(this) }
     repository = CardinalRepository(this)
     syncEngine = CardinalSyncEngine(repository)
-    pomfUploadService = PomfUploadService()
-    downloadManager = CardinalDownloadManager(this)
-    voicePlayerManager = VoicePlayerManager(this, downloadManager)
-    gifRepository = CardinalGifRepository(this)
-    callManager = CardinalCallManager(this, repository)
+    downloadManager = CardinalDownloadManager(this, sharedOkHttpClient)
     syncEngine.setCallSyncListener { incoming, activeMap ->
-      callManager.onSyncSnapshot(incoming, activeMap)
+      if (callManagerCreated || incoming != null || activeMap.isNotEmpty()) {
+        callManager.onSyncSnapshot(incoming, activeMap)
+      }
     }
     registerNetworkCallbackSafely()
     appScope.launch {
       runCatching {
+        downloadManager.hydrateIfNeeded()
         val prefs = repository.prefs.downloadPreferencesFlow.first()
         downloadManager.applyRetentionPolicyIfNeeded(prefs.retentionDays)
       }
@@ -146,29 +180,14 @@ class CardinalApplication : Application(), ImageLoaderFactory {
   }
 
   override fun newImageLoader(): ImageLoader {
-    val dispatcher =
-      Dispatcher().apply {
-        maxRequests = if (isLowRamProfile) 12 else 24
-        maxRequestsPerHost = if (isLowRamProfile) 5 else 10
-      }
     val okHttpClient =
-      OkHttpClient.Builder()
-        .dispatcher(dispatcher)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .retryOnConnectionFailure(true)
-        .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+      sharedOkHttpClient
+        .newBuilder()
         .addInterceptor { chain ->
           val req =
             chain
               .request()
               .newBuilder()
-              .header(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
-              )
               .header(
                 "Accept",
                 "image/webp,image/png,image/jpeg,image/gif,image/bmp,image/*;q=0.8",

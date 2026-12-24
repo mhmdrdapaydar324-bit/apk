@@ -16,6 +16,8 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -507,6 +509,7 @@ class MainActivity : ComponentActivity() {
               onToggleSpeaker = { callManager.toggleSpeaker() },
               onToggleHandRaise = { callManager.toggleHandRaise() },
               onAllowSpeak = { uid, allow -> callManager.setParticipantCanSpeak(uid, allow) },
+              onKickParticipant = { uid -> callManager.kickParticipant(uid) },
               onHangup = { endForAll -> callManager.leaveCall(endForAll = endForAll) },
             )
           } else if (callState.isInCall && callState.isMinimized) {
@@ -636,21 +639,31 @@ private fun CardinalMainNav(
     navController = navController,
     startDestination = "home",
     enterTransition = {
-      slideIntoContainer(
-        towards = AnimatedContentTransitionScope.SlideDirection.Start,
-        animationSpec = tween(145, easing = FastOutSlowInEasing),
-      )
+      if (CardinalApplication.isLowRamProfile) {
+        fadeIn(animationSpec = tween(160))
+      } else {
+        slideIntoContainer(
+          towards = AnimatedContentTransitionScope.SlideDirection.Start,
+          animationSpec = tween(145, easing = FastOutSlowInEasing),
+        )
+      }
     },
     exitTransition = {
-      slideOutOfContainer(
-        towards = AnimatedContentTransitionScope.SlideDirection.Start,
-        animationSpec = tween(145, easing = FastOutSlowInEasing),
-        targetOffset = { it / 4 },
-      )
+      if (CardinalApplication.isLowRamProfile) {
+        fadeOut(animationSpec = tween(120))
+      } else {
+        slideOutOfContainer(
+          towards = AnimatedContentTransitionScope.SlideDirection.Start,
+          animationSpec = tween(145, easing = FastOutSlowInEasing),
+          targetOffset = { it / 4 },
+        )
+      }
     },
     popEnterTransition = {
       if (skipNextPopTransition) {
         EnterTransition.None
+      } else if (CardinalApplication.isLowRamProfile) {
+        fadeIn(animationSpec = tween(160))
       } else {
         slideIntoContainer(
           towards = AnimatedContentTransitionScope.SlideDirection.End,
@@ -662,6 +675,8 @@ private fun CardinalMainNav(
     popExitTransition = {
       if (skipNextPopTransition) {
         ExitTransition.None
+      } else if (CardinalApplication.isLowRamProfile) {
+        fadeOut(animationSpec = tween(120))
       } else {
         slideOutOfContainer(
           towards = AnimatedContentTransitionScope.SlideDirection.End,

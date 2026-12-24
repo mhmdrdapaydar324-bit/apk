@@ -73,3 +73,8 @@
 # Keep debug stacktrace line numbers
 -keepattributes SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile
+
+# AndroidX Media3 ExoPlayer
+-keep class androidx.media3.** { *; }
+-dontwarn androidx.media3.**
+

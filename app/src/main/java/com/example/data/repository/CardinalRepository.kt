@@ -1793,4 +1793,11 @@ class CardinalRepository(context: Context) {
   ): ApiResult<CallActionResponseDto> = safeCall {
     api.updateCallState(callId, request)
   }
+
+  suspend fun kickCallParticipant(
+    callId: Long,
+    targetUserId: Long,
+  ): ApiResult<CallActionResponseDto> = safeCall {
+    api.kickCallParticipant(callId, KickCallParticipantRequest(targetUserId = targetUserId))
+  }
 }

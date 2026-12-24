@@ -14,6 +14,15 @@ import android.view.TextureView
 import android.widget.MediaController
 import android.widget.Toast
 import android.widget.VideoView
+import androidx.annotation.OptIn as Media3OptIn
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.ui.PlayerView
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -34,6 +43,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -112,6 +123,7 @@ import coil.size.Precision
 import com.example.CardinalApplication
 import com.example.data.local.DownloadPreferences
 import com.example.data.media.CardinalDownloadManager
+import com.example.data.media.CardinalVideoCache
 import com.example.data.media.DownloadCategory
 import com.example.data.media.DownloadState
 import com.example.data.media.DownloadedFileRecord
@@ -119,6 +131,8 @@ import com.example.data.media.GifItem
 import com.example.data.media.GifStreamCache
 import com.example.data.model.MediaDto
 import java.io.File
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import com.example.ui.theme.*
 import com.example.util.AdTargetParser
@@ -1603,12 +1617,19 @@ fun LinkMediaCard(
   val isGifSavedState: Boolean
 
   if (useHoistedState) {
+    val perCardTask by
+      remember(safeMediaUrl, downloadManager) {
+        downloadManager.activeTasksFlow.map { it[safeMediaUrl] }.distinctUntilChanged()
+      }.collectAsStateWithLifecycle(initialValue = null)
     downloadedRecord = downloadedRecordOverride
-    taskState = downloadTaskStateOverride
+    taskState = downloadTaskStateOverride ?: perCardTask
     downloadPrefs = downloadPrefsOverride ?: DownloadPreferences()
     isGifSavedState = isGifSavedOverride == true
   } else {
-    val activeTasks by downloadManager.activeTasksFlow.collectAsStateWithLifecycle()
+    val perCardTask by
+      remember(safeMediaUrl, downloadManager) {
+        downloadManager.activeTasksFlow.map { it[safeMediaUrl] }.distinctUntilChanged()
+      }.collectAsStateWithLifecycle(initialValue = null)
     val records by downloadManager.recordsFlow.collectAsStateWithLifecycle()
     val prefs by
       app.repository.prefs.downloadPreferencesFlow.collectAsStateWithLifecycle(
@@ -1617,7 +1638,7 @@ fun LinkMediaCard(
     val savedGifs by app.gifRepository.savedGifsFlow.collectAsStateWithLifecycle()
     downloadedRecord =
       remember(safeMediaUrl, records) { downloadManager.getDownloadedRecord(safeMediaUrl) }
-    taskState = activeTasks[safeMediaUrl]
+    taskState = perCardTask
     downloadPrefs = prefs
     isGifSavedState = remember(savedGifs, safeMediaUrl) { savedGifs.any { it.url == safeMediaUrl } }
   }
@@ -2249,11 +2270,11 @@ fun LinkMediaCard(
             )
           )
           .clickable {
-            when {
-              isDownloading -> downloadManager.cancelDownload(safeMediaUrl)
-              localFile != null -> showVideoPlayer = true
-              else -> startDownloadAndMaybeOpen(true)
+            val validLocal = localFile?.takeIf { it.exists() && it.length() > 1024L }
+            if (downloadedRecord != null && validLocal == null) {
+              scope.launch { downloadManager.deleteRecord(downloadedRecord.id) }
             }
+            showVideoPlayer = true
           },
       contentAlignment = Alignment.Center,
     ) {
@@ -2339,12 +2360,34 @@ fun LinkMediaCard(
           }
           else -> {
             Icon(
-              imageVector = Icons.Rounded.Download,
-              contentDescription = "دانلود ویدیو",
+              imageVector = Icons.Rounded.PlayArrow,
+              contentDescription = "پخش آنلاین ویدیو",
               tint = Color.White,
-              modifier = Modifier.size(26.dp),
+              modifier = Modifier.size(32.dp),
             )
           }
+        }
+      }
+
+      if (localFile == null && !isDownloading) {
+        Box(
+          modifier =
+            Modifier.align(Alignment.BottomEnd)
+              .padding(6.dp)
+              .minimumInteractiveComponentSize()
+              .size(32.dp)
+              .clip(CircleShape)
+              .background(Color.Black.copy(alpha = 0.62f))
+              .clickable { startDownloadAndMaybeOpen(false) }
+              .testTag("video_card_download_btn"),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Download,
+            contentDescription = "دانلود ویدیو",
+            tint = Color.White,
+            modifier = Modifier.size(18.dp),
+          )
         }
       }
 
@@ -2567,13 +2610,18 @@ fun LinkMediaCard(
 
   if (showVideoPlayer) {
     val activeRec = downloadedRecord
-    val playUri = if (localFile != null) Uri.fromFile(localFile) else Uri.parse(safeMediaUrl)
+    val validLocalFile = localFile?.takeIf { it.exists() && it.length() > 1024L }
     CardinalVideoPlayerDialog(
-      videoUri = playUri,
+      localFile = validLocalFile,
+      streamUrl = safeMediaUrl,
       title = media.filename ?: "ویدیو",
+      downloadState = taskState ?: DownloadState.Idle,
+      isDownloaded = validLocalFile != null,
+      onStartDownload = { startDownloadAndMaybeOpen(false) },
+      onCancelDownload = { downloadManager.cancelDownload(safeMediaUrl) },
       onDismiss = { showVideoPlayer = false },
       onSaveToGallery =
-        activeRec?.let { rec ->
+        activeRec?.takeIf { validLocalFile != null }?.let { rec ->
           {
             scope.launch {
               val res = downloadManager.exportToPublicDeviceStorage(context, rec)
@@ -2582,7 +2630,7 @@ fun LinkMediaCard(
           }
         },
       onOpenExternal = {
-        if (activeRec != null) {
+        if (activeRec != null && validLocalFile != null) {
           downloadManager.openDownloadedFile(context, activeRec)
         } else {
           runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeMediaUrl))) }
@@ -2870,44 +2918,173 @@ fun LoopingGifVideoBox(
   }
 }
 
+@Media3OptIn(UnstableApi::class)
 @Composable
 fun CardinalVideoPlayerDialog(
-  videoUri: Uri,
+  localFile: File?,
+  streamUrl: String,
   title: String,
+  downloadState: DownloadState = DownloadState.Idle,
+  isDownloaded: Boolean = localFile != null,
+  onStartDownload: () -> Unit = {},
+  onCancelDownload: () -> Unit = {},
   onDismiss: () -> Unit,
   onSaveToGallery: (() -> Unit)? = null,
   onOpenExternal: () -> Unit = {},
 ) {
+  val context = LocalContext.current
+  val app = remember(context) { context.applicationContext as CardinalApplication }
+  val speeds = remember { listOf(0.5f, 1.0f, 1.5f, 2.0f) }
+  var speedIndex by remember { mutableIntStateOf(1) }
+  var isMuted by remember { mutableStateOf(false) }
+  var isBuffering by remember { mutableStateOf(true) }
+  var errorText by remember { mutableStateOf<String?>(null) }
+  var retryNonce by remember { mutableIntStateOf(0) }
+
+  val useLocal = localFile != null && localFile.exists() && localFile.length() > 1024L
+  val playbackUri = remember(useLocal, localFile, streamUrl) {
+    if (useLocal && localFile != null) Uri.fromFile(localFile) else Uri.parse(streamUrl)
+  }
+
+  val exoPlayer =
+    remember(playbackUri, retryNonce) {
+      ExoPlayer.Builder(context).build().apply {
+        val dataSourceFactory =
+          if (useLocal) {
+            DefaultDataSource.Factory(context)
+          } else {
+            CardinalVideoCache.createDataSourceFactory(context, app.sharedOkHttpClient)
+          }
+        val mediaSource =
+          ProgressiveMediaSource.Factory(dataSourceFactory)
+            .createMediaSource(MediaItem.fromUri(playbackUri))
+        setMediaSource(mediaSource)
+        setPlaybackSpeed(speeds[speedIndex])
+        volume = if (isMuted) 0f else 1f
+        playWhenReady = true
+        prepare()
+      }
+    }
+
+  DisposableEffect(exoPlayer) {
+    val listener =
+      object : Player.Listener {
+        override fun onPlaybackStateChanged(playbackState: Int) {
+          isBuffering = playbackState == Player.STATE_BUFFERING
+          if (playbackState == Player.STATE_READY) errorText = null
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+          isBuffering = false
+          errorText = "پخش ویدیو با خطا مواجه شد. اتصال اینترنت یا پخش‌کننده گوشی را بررسی کنید."
+        }
+      }
+    exoPlayer.addListener(listener)
+    onDispose {
+      exoPlayer.removeListener(listener)
+      runCatching { exoPlayer.release() }
+    }
+  }
+
+  LaunchedEffect(speedIndex, exoPlayer) {
+    exoPlayer.setPlaybackSpeed(speeds[speedIndex])
+  }
+
+  LaunchedEffect(isMuted, exoPlayer) {
+    exoPlayer.volume = if (isMuted) 0f else 1f
+  }
+
   Dialog(
     onDismissRequest = onDismiss,
     properties = DialogProperties(usePlatformDefaultWidth = false),
   ) {
     Box(
-      modifier = Modifier.fillMaxSize().background(Color.Black).systemBarsPadding()
+      modifier =
+        Modifier.fillMaxSize()
+          .background(Color.Black)
+          .systemBarsPadding()
+          .testTag("cardinal_video_player_dialog"),
     ) {
       AndroidView(
         modifier = Modifier.fillMaxSize().align(Alignment.Center),
         factory = { ctx ->
-          VideoView(ctx).apply {
-            val controller = MediaController(ctx)
-            controller.setAnchorView(this)
-            setMediaController(controller)
-            setVideoURI(videoUri)
-            setOnPreparedListener { mp ->
-              mp.isLooping = false
-              start()
-            }
+          PlayerView(ctx).apply {
+            useController = true
+            keepScreenOn = true
+            controllerShowTimeoutMs = 3000
+            player = exoPlayer
           }
         },
-        onRelease = { vv -> runCatching { vv.stopPlayback() } },
+        update = { view ->
+          if (view.player !== exoPlayer) {
+            view.player = exoPlayer
+          }
+        },
+        onRelease = { view ->
+          view.player = null
+        },
       )
+
+      if (isBuffering && errorText == null) {
+        CircularProgressIndicator(
+          color = Color.White,
+          strokeWidth = 3.dp,
+          modifier = Modifier.align(Alignment.Center).size(42.dp),
+        )
+      }
+
+      errorText?.let { msg ->
+        Surface(
+          color = Color.Black.copy(alpha = 0.82f),
+          shape = RoundedCornerShape(16.dp),
+          modifier = Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
+        ) {
+          Column(
+            modifier = Modifier.padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            Icon(
+              Icons.Default.ErrorOutline,
+              contentDescription = null,
+              tint = Color(0xFFFCA5A5),
+              modifier = Modifier.size(34.dp),
+            )
+            Text(
+              text = msg,
+              color = Color.White,
+              style = MaterialTheme.typography.bodyMedium,
+              textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+              Button(
+                onClick = {
+                  errorText = null
+                  isBuffering = true
+                  retryNonce++
+                },
+                modifier = Modifier.testTag("video_player_retry_btn"),
+              ) {
+                Text("تلاش مجدد")
+              }
+              OutlinedButton(
+                onClick = onOpenExternal,
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.45f)),
+              ) {
+                Text("باز کردن با پخش‌کننده گوشی")
+              }
+            }
+          }
+        }
+      }
 
       Surface(
         color = Color.Black.copy(alpha = 0.68f),
         modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth(),
       ) {
         Row(
-          modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
           verticalAlignment = Alignment.CenterVertically,
         ) {
           IconButton(onClick = onDismiss) {
@@ -2919,9 +3096,71 @@ fun CardinalVideoPlayerDialog(
             style = MaterialTheme.typography.titleSmall,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
+            modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
           )
-          if (onSaveToGallery != null) {
+          Surface(
+            color = Color.White.copy(alpha = 0.16f),
+            shape = RoundedCornerShape(999.dp),
+            modifier =
+              Modifier.minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(999.dp))
+                .clickable { speedIndex = (speedIndex + 1) % speeds.size }
+                .testTag("video_player_speed_btn"),
+          ) {
+            val spd = speeds[speedIndex]
+            val spdLabel = if (spd % 1f == 0f) "${spd.toInt()}x" else "${spd}x"
+            Text(
+              text = spdLabel,
+              color = Color.White,
+              style = MaterialTheme.typography.labelSmall,
+              fontWeight = FontWeight.Bold,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+          }
+          IconButton(
+            onClick = { isMuted = !isMuted },
+            modifier = Modifier.testTag("video_player_mute_btn"),
+          ) {
+            Icon(
+              imageVector =
+                if (isMuted) Icons.AutoMirrored.Rounded.VolumeOff
+                else Icons.AutoMirrored.Rounded.VolumeUp,
+              contentDescription = if (isMuted) "وصل صدا" else "بی‌صدا",
+              tint = Color.White,
+            )
+          }
+          if (!isDownloaded) {
+            val dl = downloadState as? DownloadState.Downloading
+            if (dl != null) {
+              IconButton(
+                onClick = onCancelDownload,
+                modifier = Modifier.testTag("video_player_cancel_dl_btn"),
+              ) {
+                Box(contentAlignment = Alignment.Center) {
+                  CircularProgressIndicator(
+                    progress = { dl.progress.coerceIn(0.05f, 1f) },
+                    color = Color.White,
+                    trackColor = Color.White.copy(alpha = 0.25f),
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(24.dp),
+                  )
+                  Icon(
+                    Icons.Default.Close,
+                    contentDescription = "لغو دانلود",
+                    tint = Color.White,
+                    modifier = Modifier.size(12.dp),
+                  )
+                }
+              }
+            } else {
+              IconButton(
+                onClick = onStartDownload,
+                modifier = Modifier.testTag("video_player_download_btn"),
+              ) {
+                Icon(Icons.Rounded.Download, contentDescription = "دانلود ویدیو", tint = Color.White)
+              }
+            }
+          } else if (onSaveToGallery != null) {
             IconButton(onClick = onSaveToGallery) {
               Icon(Icons.Rounded.SaveAlt, contentDescription = "ذخیره در گالری", tint = Color.White)
             }

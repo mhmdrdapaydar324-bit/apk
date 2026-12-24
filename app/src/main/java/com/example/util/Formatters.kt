@@ -407,6 +407,7 @@ object Formatters {
       "can_invite_via_link" -> "مدیریت لینک دعوت"
       "can_restrict_members" -> "اخراج و مسدود کردن اعضا"
       "can_promote_members" -> "افزودن و عزل مدیران"
+      "can_manage_voice_chats" -> "مدیریت تماس صوتی و تصویری"
       else -> key
     }
 

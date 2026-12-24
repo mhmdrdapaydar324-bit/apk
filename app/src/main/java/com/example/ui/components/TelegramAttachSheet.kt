@@ -17,8 +17,10 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -108,6 +110,11 @@ fun TelegramStyleAttachSheet(
   }
   var galleryItems by remember { mutableStateOf<List<DeviceVisualMediaItem>>(emptyList()) }
   var isLoadingGallery by remember { mutableStateOf(false) }
+  var isLoadingMoreGallery by remember { mutableStateOf(false) }
+  var hasMoreGallery by remember { mutableStateOf(false) }
+  var nextImageOffset by remember { mutableIntStateOf(0) }
+  var nextVideoOffset by remember { mutableIntStateOf(0) }
+  val galleryGridState = rememberLazyGridState()
   var selectedGalleryUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
   var galleryCaption by remember { mutableStateOf("") }
 
@@ -137,8 +144,44 @@ fun TelegramStyleAttachSheet(
   LaunchedEffect(hasVisualPerm, activeTab) {
     if (activeTab == AttachTab.GALLERY && hasVisualPerm) {
       isLoadingGallery = true
-      galleryItems = DeviceMediaLoader.loadRecentVisualMedia(context, limit = 120)
+      val page = DeviceMediaLoader.loadVisualMediaPage(context, pageSize = 90, imageOffset = 0, videoOffset = 0)
+      galleryItems = page.items
+      nextImageOffset = page.nextImageOffset
+      nextVideoOffset = page.nextVideoOffset
+      hasMoreGallery = page.hasMore
       isLoadingGallery = false
+    }
+  }
+
+  val shouldLoadMoreGallery by
+    remember(hasMoreGallery, isLoadingGallery, isLoadingMoreGallery, galleryItems.size) {
+      derivedStateOf {
+        val lastVisible = galleryGridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+        hasMoreGallery &&
+          !isLoadingGallery &&
+          !isLoadingMoreGallery &&
+          galleryItems.isNotEmpty() &&
+          lastVisible >= galleryItems.size - 12
+      }
+    }
+
+  LaunchedEffect(shouldLoadMoreGallery, nextImageOffset, nextVideoOffset) {
+    if (shouldLoadMoreGallery) {
+      isLoadingMoreGallery = true
+      val page =
+        DeviceMediaLoader.loadVisualMediaPage(
+          context = context,
+          pageSize = 90,
+          imageOffset = nextImageOffset,
+          videoOffset = nextVideoOffset,
+        )
+      val existingIds = galleryItems.mapTo(HashSet(galleryItems.size + page.items.size)) { it.id }
+      val fresh = page.items.filter { it.id !in existingIds }
+      galleryItems = galleryItems + fresh
+      nextImageOffset = page.nextImageOffset
+      nextVideoOffset = page.nextVideoOffset
+      hasMoreGallery = page.hasMore && fresh.isNotEmpty()
+      isLoadingMoreGallery = false
     }
   }
 
@@ -303,6 +346,7 @@ fun TelegramStyleAttachSheet(
                   val thumbPx =
                     remember(density) { with(density) { 140.dp.roundToPx() }.coerceIn(180, 280) }
                   LazyVerticalGrid(
+                    state = galleryGridState,
                     columns = GridCells.Fixed(3),
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                     verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -341,13 +385,73 @@ fun TelegramStyleAttachSheet(
                             imageVector = Icons.Rounded.CameraAlt,
                             contentDescription = "دوربین",
                             tint = extColors.textPrimary,
-                            modifier = Modifier.size(32.dp),
+                            modifier = Modifier.size(30.dp),
                           )
                           Text(
                             text = "دوربین",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Medium,
                             color = extColors.textPrimary,
+                          )
+                        }
+                      }
+                    }
+
+                    item(key = "pick_gallery_tile") {
+                      val pickerBrush =
+                        if (extColors.isDark) {
+                          Brush.verticalGradient(
+                            listOf(
+                              extColors.accent.copy(alpha = 0.30f),
+                              extColors.accent.copy(alpha = 0.16f),
+                            )
+                          )
+                        } else {
+                          Brush.verticalGradient(
+                            listOf(
+                              extColors.accent.copy(alpha = 0.18f),
+                              extColors.accent.copy(alpha = 0.08f),
+                            )
+                          )
+                        }
+                      Box(
+                        modifier =
+                          Modifier.aspectRatio(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(pickerBrush)
+                            .border(
+                              width = 1.dp,
+                              color = extColors.accent.copy(alpha = 0.35f),
+                              shape = RoundedCornerShape(8.dp),
+                            )
+                            .clickable {
+                              multiVisualPicker.launch(
+                                PickVisualMediaRequest(
+                                  ActivityResultContracts.PickVisualMedia.ImageAndVideo
+                                )
+                              )
+                            }
+                            .testTag("attach_pick_gallery_tile"),
+                        contentAlignment = Alignment.Center,
+                      ) {
+                        Column(
+                          horizontalAlignment = Alignment.CenterHorizontally,
+                          verticalArrangement = Arrangement.spacedBy(4.dp),
+                          modifier = Modifier.padding(horizontal = 4.dp),
+                        ) {
+                          Icon(
+                            imageVector = Icons.Rounded.PhotoLibrary,
+                            contentDescription = "انتخاب از گالری",
+                            tint = extColors.accentText,
+                            modifier = Modifier.size(30.dp),
+                          )
+                          Text(
+                            text = "انتخاب از گالری",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = extColors.accentText,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
                           )
                         }
                       }
@@ -463,6 +567,21 @@ fun TelegramStyleAttachSheet(
                               fontWeight = FontWeight.Bold,
                             )
                           }
+                        }
+                      }
+                    }
+
+                    if (isLoadingMoreGallery) {
+                      item(key = "gallery_loading_more", span = { GridItemSpan(3) }) {
+                        Box(
+                          modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                          contentAlignment = Alignment.Center,
+                        ) {
+                          CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            color = extColors.accent,
+                            modifier = Modifier.size(22.dp),
+                          )
                         }
                       }
                     }

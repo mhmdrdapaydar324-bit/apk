@@ -175,6 +175,7 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -288,7 +289,6 @@ fun ChatDetailScreen(
       }
       map
     }
-  val activeDownloadTasks by appForEmojiPrefs.downloadManager.activeTasksFlow.collectAsStateWithLifecycle()
   val savedGifsList by appForEmojiPrefs.gifRepository.savedGifsFlow.collectAsStateWithLifecycle()
   val savedGifUrlsSet = remember(savedGifsList) { savedGifsList.mapTo(HashSet()) { it.url } }
   val screenDownloadPrefs by
@@ -296,7 +296,15 @@ fun ChatDetailScreen(
       initialValue = DownloadPreferences()
     )
   val callManager = appForEmojiPrefs.callManager
-  val callUiState by callManager.state.collectAsStateWithLifecycle()
+  val activeCallSnapshot by
+    remember(callManager, effectiveChatId) {
+      callManager.state
+        .map { s -> Triple(s.activeChatCalls[effectiveChatId], s.isInCall, s.callId) }
+        .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = Triple(null, false, 0L))
+  val activeCallHere = activeCallSnapshot.first
+  val isCurrentlyInCall = activeCallSnapshot.second
+  val currentCallId = activeCallSnapshot.third
   var pendingCallAction by remember { mutableStateOf<(() -> Unit)?>(null) }
   val callPermLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
@@ -1321,7 +1329,6 @@ fun ChatDetailScreen(
                   }
 
                   if (!state.isPreview) {
-                    val activeCallHere = callUiState.activeChatCalls[effectiveChatId]
                     val chatObj = chat
                     if (chatObj != null && !isSaved && !isSupportBot && effectiveChatId > 0L) {
                       val launchCallWithPerms: (Boolean, () -> Unit) -> Unit = { needVideo, action ->
@@ -1384,9 +1391,10 @@ fun ChatDetailScreen(
                           )
                         }
                       } else if (
-                        chatObj.type == "group" ||
-                          (chatObj.type == "channel" &&
-                            (chatObj.myRole == "owner" || chatObj.myRole == "admin" || activeCallHere != null))
+                        (chatObj.type == "group" || chatObj.type == "channel") &&
+                          (activeCallHere != null ||
+                            chatObj.myRole == "owner" ||
+                            chatObj.myPermissions?.get("can_manage_voice_chats") == true)
                       ) {
                         IconButton(
                           onClick = {
@@ -1603,10 +1611,10 @@ fun ChatDetailScreen(
 
           HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
 
-          val liveCallForChat = callUiState.activeChatCalls[effectiveChatId]
+          val liveCallForChat = activeCallHere
           if (
             liveCallForChat != null &&
-              (!callUiState.isInCall || callUiState.callId != liveCallForChat.id)
+              (!isCurrentlyInCall || currentCallId != liveCallForChat.id)
           ) {
             LiveChatCallBanner(
               call = liveCallForChat,
@@ -2816,7 +2824,7 @@ fun ChatDetailScreen(
                 swipeTriggerPx = swipeTriggerPx,
                 pendingUpload = pendingUploads[msg.id],
                 downloadedRecordOverride = resolvedMediaUrl?.let { recordsByUrlMap[it] },
-                downloadTaskStateOverride = resolvedMediaUrl?.let { activeDownloadTasks[it] },
+                downloadTaskStateOverride = null,
                 isGifSavedOverride = resolvedMediaUrl != null && resolvedMediaUrl in savedGifUrlsSet,
                 downloadPrefsOverride = screenDownloadPrefs,
                 actions = bubbleActions,

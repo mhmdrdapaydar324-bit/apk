@@ -33,10 +33,12 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.PhoneInTalk
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -49,8 +51,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -320,9 +322,11 @@ fun ActiveCallScreen(
   onToggleSpeaker: () -> Unit,
   onToggleHandRaise: () -> Unit,
   onAllowSpeak: (Long, Boolean) -> Unit,
+  onKickParticipant: (Long) -> Unit = {},
   onHangup: (Boolean) -> Unit,
 ) {
   var showParticipantsSheet by remember { mutableStateOf(false) }
+  var kickConfirmTarget by remember { mutableStateOf<CallParticipantDto?>(null) }
 
   Box(
     modifier =
@@ -360,12 +364,15 @@ fun ActiveCallScreen(
             ) {
               Box(contentAlignment = Alignment.Center) {
                 if (remoteTrack != null && p.isVideoOn && eglBaseContext != null) {
-                  WebRtcVideoView(
-                    videoTrack = remoteTrack,
-                    eglContext = eglBaseContext,
-                    mirror = false,
-                    modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(16.dp)),
-                  )
+                  key(p.userId, remoteTrack.id()) {
+                    WebRtcVideoView(
+                      videoTrack = remoteTrack,
+                      eglContext = eglBaseContext,
+                      mirror = false,
+                      isOverlay = false,
+                      modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(16.dp)),
+                    )
+                  }
                 } else {
                   CardinalAvatar(
                     title = p.fullName.ifBlank { p.username.orEmpty() },
@@ -463,6 +470,7 @@ fun ActiveCallScreen(
           videoTrack = localVideoTrack,
           eglContext = eglBaseContext,
           mirror = callState.isFrontCamera,
+          isOverlay = true,
           modifier = Modifier.fillMaxSize(),
         )
       }
@@ -628,7 +636,9 @@ fun ActiveCallScreen(
             CallParticipantRow(
               participant = p,
               isAdmin = callState.isAdmin,
+              myUserId = callState.myUserId,
               onAllowSpeak = { allow -> onAllowSpeak(p.userId, allow) },
+              onKickClick = { kickConfirmTarget = p },
             )
           }
         }
@@ -636,13 +646,44 @@ fun ActiveCallScreen(
       }
     }
   }
+
+  kickConfirmTarget?.let { target ->
+    AlertDialog(
+      onDismissRequest = { kickConfirmTarget = null },
+      title = { Text("حذف از تماس") },
+      text = {
+        Text(
+          "آیا مطمئن هستید که می‌خواهید ${target.fullName.ifBlank { target.username.orEmpty() }} را از این تماس حذف کنید؟"
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            onKickParticipant(target.userId)
+            kickConfirmTarget = null
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = CallRed, contentColor = Color.White),
+          modifier = Modifier.testTag("confirm_kick_participant_btn"),
+        ) {
+          Text("حذف")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { kickConfirmTarget = null }) {
+          Text("لغو")
+        }
+      },
+    )
+  }
 }
 
 @Composable
 private fun CallParticipantRow(
   participant: CallParticipantDto,
   isAdmin: Boolean,
+  myUserId: Long,
   onAllowSpeak: (Boolean) -> Unit,
+  onKickClick: () -> Unit,
 ) {
   Surface(
     color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -685,9 +726,27 @@ private fun CallParticipantRow(
           )
         }
       }
-      if (isAdmin && participant.role != "owner") {
-        TextButton(onClick = { onAllowSpeak(!participant.canSpeak) }) {
-          Text(if (participant.canSpeak) "شنونده" else "اجازه صحبت", fontSize = 12.sp)
+      val canModerate =
+        isAdmin &&
+          participant.userId != myUserId &&
+          participant.chatRole != "owner" &&
+          participant.role != "owner"
+      if (canModerate) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          TextButton(onClick = { onAllowSpeak(!participant.canSpeak) }) {
+            Text(if (participant.canSpeak) "شنونده" else "اجازه صحبت", fontSize = 12.sp)
+          }
+          IconButton(
+            onClick = onKickClick,
+            modifier = Modifier.testTag("kick_participant_${participant.userId}"),
+          ) {
+            Icon(
+              Icons.Default.PersonRemove,
+              contentDescription = "حذف از تماس",
+              tint = CallRed,
+              modifier = Modifier.size(20.dp),
+            )
+          }
         }
       }
     }
@@ -723,32 +782,45 @@ private fun WebRtcVideoView(
   videoTrack: VideoTrack,
   eglContext: EglBase.Context,
   mirror: Boolean,
+  isOverlay: Boolean = false,
   modifier: Modifier = Modifier,
 ) {
-  var rendererRef by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
-  DisposableEffect(videoTrack, eglContext) {
-    onDispose {
-      rendererRef?.let { renderer ->
-        runCatching { videoTrack.removeSink(renderer) }
+  key(eglContext) {
+    val attachedTrackHolder = remember { arrayOfNulls<VideoTrack>(1) }
+    AndroidView(
+      factory = { ctx ->
+        SurfaceViewRenderer(ctx).apply {
+          init(eglContext, null)
+          setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+          setEnableHardwareScaler(true)
+          if (isOverlay) {
+            setZOrderMediaOverlay(true)
+          }
+          setMirror(mirror)
+          attachedTrackHolder[0] = videoTrack
+          runCatching { videoTrack.addSink(this) }
+        }
+      },
+      update = { renderer ->
+        renderer.setMirror(mirror)
+        val prev = attachedTrackHolder[0]
+        if (prev !== videoTrack) {
+          if (prev != null) {
+            runCatching { prev.removeSink(renderer) }
+          }
+          attachedTrackHolder[0] = videoTrack
+          runCatching { videoTrack.addSink(renderer) }
+        }
+      },
+      onRelease = { renderer ->
+        val prev = attachedTrackHolder[0]
+        if (prev != null) {
+          runCatching { prev.removeSink(renderer) }
+        }
+        attachedTrackHolder[0] = null
         runCatching { renderer.release() }
-      }
-      rendererRef = null
-    }
+      },
+      modifier = modifier,
+    )
   }
-  AndroidView(
-    factory = { ctx ->
-      SurfaceViewRenderer(ctx).apply {
-        init(eglContext, null)
-        setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-        setEnableHardwareScaler(true)
-        setMirror(mirror)
-        videoTrack.addSink(this)
-        rendererRef = this
-      }
-    },
-    update = { renderer ->
-      renderer.setMirror(mirror)
-    },
-    modifier = modifier,
-  )
 }

@@ -77,19 +77,23 @@ data class StorageSummary(
   val fileBytes: Long = 0L,
   val fileCount: Int = 0,
   val imageCacheBytes: Long = 0L,
+  val videoStreamCacheBytes: Long = 0L,
 ) {
   val totalDownloadsBytes: Long get() = imageBytes + gifBytes + voiceBytes + videoBytes + fileBytes
   val totalDownloadsCount: Int get() = imageCount + gifCount + voiceCount + videoCount + fileCount
 }
 
-class CardinalDownloadManager(private val appContext: Context) {
-  private val rootDir: File = File(appContext.filesDir, "cardinal_downloads").apply { mkdirs() }
+class CardinalDownloadManager(
+  private val appContext: Context,
+  sharedClient: OkHttpClient? = null,
+) {
+  private val rootDir: File = File(appContext.filesDir, "cardinal_downloads")
   private val indexFile: File = File(rootDir, "downloads_index.json")
   private val listType = Types.newParameterizedType(List::class.java, DownloadedFileRecord::class.java)
   private val indexAdapter = NetworkModule.moshi.adapter<List<DownloadedFileRecord>>(listType)
 
   private val client: OkHttpClient =
-    OkHttpClient.Builder()
+    (sharedClient?.newBuilder() ?: OkHttpClient.Builder())
       .followRedirects(true)
       .followSslRedirects(true)
       .retryOnConnectionFailure(true)
@@ -111,16 +115,24 @@ class CardinalDownloadManager(private val appContext: Context) {
 
   @Volatile private var hydrated = false
 
-  init {
-    // Ensure category directories exist early without heavy I/O.
-    DownloadCategory.entries.forEach { File(rootDir, it.folderName).mkdirs() }
-    hydrateIndexFromDisk()
+  fun hydrateIfNeeded() {
+    if (!hydrated) {
+      hydrateIndexFromDisk()
+    }
+  }
+
+  private fun ensureDirectories() {
+    runCatching {
+      rootDir.mkdirs()
+      DownloadCategory.entries.forEach { File(rootDir, it.folderName).mkdirs() }
+    }
   }
 
   private fun hydrateIndexFromDisk() {
     synchronized(indexLock) {
       if (hydrated) return
       hydrated = true
+      ensureDirectories()
       val loaded =
         runCatching {
           if (!indexFile.exists()) return@runCatching emptyList<DownloadedFileRecord>()
@@ -376,9 +388,12 @@ class CardinalDownloadManager(private val appContext: Context) {
           }
         }
 
-        if (partFile.length() <= 0L) {
+        if (partFile.length() <= 0L || (total > 0L && readTotal != total)) {
           partFile.delete()
-          val fail = DownloadState.Failed("فایل دانلودشده خالی بود.")
+          val failMsg =
+            if (partFile.length() <= 0L && readTotal <= 0L) "فایل دانلودشده خالی بود."
+            else "دانلود ناقص بود. لطفاً دوباره تلاش کنید."
+          val fail = DownloadState.Failed(failMsg)
           _activeTasksFlow.update { it + (resolvedUrl to fail) }
           return@withContext fail
         }
@@ -590,7 +605,12 @@ class CardinalDownloadManager(private val appContext: Context) {
     }
   }
 
+  suspend fun clearVideoStreamCache(context: Context) = withContext(Dispatchers.IO) {
+    CardinalVideoCache.clearStreamCache(context)
+  }
+
   suspend fun computeStorageSummary(context: Context): StorageSummary = withContext(Dispatchers.IO) {
+    hydrateIfNeeded()
     var imgBytes = 0L
     var imgCount = 0
     var gifBytes = 0L
@@ -629,6 +649,7 @@ class CardinalDownloadManager(private val appContext: Context) {
 
     val cacheDir = File(context.cacheDir, "cardinal_image_cache_v3")
     val cacheBytes = dirSizeBytes(cacheDir)
+    val streamBytes = CardinalVideoCache.streamCacheSizeBytes(context)
 
     StorageSummary(
       imageBytes = imgBytes,
@@ -642,10 +663,12 @@ class CardinalDownloadManager(private val appContext: Context) {
       fileBytes = fileBytes,
       fileCount = fileCount,
       imageCacheBytes = cacheBytes,
+      videoStreamCacheBytes = streamBytes,
     )
   }
 
   suspend fun applyRetentionPolicyIfNeeded(policyDays: Int) = withContext(Dispatchers.IO) {
+    hydrateIfNeeded()
     if (policyDays <= 0) return@withContext
     val cutoffMs = System.currentTimeMillis() - (policyDays.toLong() * 86_400_000L)
     val expiredIds =

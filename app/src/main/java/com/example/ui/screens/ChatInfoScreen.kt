@@ -2067,14 +2067,22 @@ private fun AdminPermissionsDialog(
               modifier = Modifier.fillMaxWidth(),
               verticalAlignment = Alignment.CenterVertically,
             ) {
-              Text(
-                text = Formatters.adminPermissionLabel(key),
-                style = MaterialTheme.typography.bodySmall,
-                color =
-                  if (canDelegate) MaterialTheme.colorScheme.onSurface
-                  else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                modifier = Modifier.weight(1f),
-              )
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = Formatters.adminPermissionLabel(key),
+                  style = MaterialTheme.typography.bodySmall,
+                  color =
+                    if (canDelegate) MaterialTheme.colorScheme.onSurface
+                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                )
+                if (key == "can_manage_voice_chats") {
+                  Text(
+                    text = "ایجاد، مدیریت، بستن کامل و اخراج اعضا از تماس گروه/کانال",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                  )
+                }
+              }
               Switch(
                 checked = perms[key] == true,
                 onCheckedChange = { if (canDelegate) perms[key] = it },

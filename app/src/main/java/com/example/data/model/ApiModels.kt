@@ -67,6 +67,7 @@ object CardinalConstants {
       "can_invite_via_link",
       "can_restrict_members",
       "can_promote_members",
+      "can_manage_voice_chats",
     )
 }
 
@@ -1331,6 +1332,7 @@ data class CallParticipantDto(
   @Json(name = "full_name") val fullName: String = "",
   @Json(name = "avatar_url") val avatarUrl: String? = null,
   @Json(name = "role") val role: String = "member",
+  @Json(name = "chat_role") val chatRole: String = "member",
   val state: String = "joined",
   @Json(name = "can_speak") val canSpeak: Boolean = true,
   @Json(name = "hand_raised") val handRaised: Boolean = false,
@@ -1368,6 +1370,9 @@ data class CallDetailDto(
   val status: String = "active",
   @Json(name = "initiator_id") val initiatorId: Long = 0L,
   @Json(name = "is_admin") val isAdmin: Boolean = false,
+  @Json(name = "can_manage") val canManage: Boolean = false,
+  @Json(name = "my_state") val myState: String? = null,
+  @Json(name = "is_kicked") val isKicked: Boolean = false,
   @Json(name = "can_speak") val canSpeak: Boolean = true,
   val participants: List<CallParticipantDto> = emptyList(),
   @Json(name = "ice_servers") val iceServers: List<IceServerDto> = emptyList(),
@@ -1401,6 +1406,9 @@ data class CallPollResponseDto(
   val signals: List<CallSignalDto> = emptyList(),
   @Json(name = "latest_signal_id") val latestSignalId: Long = 0L,
   @Json(name = "ice_servers") val iceServers: List<IceServerDto> = emptyList(),
+  @Json(name = "can_manage") val canManage: Boolean = false,
+  @Json(name = "my_state") val myState: String? = null,
+  @Json(name = "is_kicked") val isKicked: Boolean = false,
   @Json(name = "ended_reason") val endedReason: String? = null,
 )
 
@@ -1442,6 +1450,12 @@ data class UpdateCallStateRequest(
   @Json(name = "hand_raised") val handRaised: Boolean? = null,
   @Json(name = "target_user_id") val targetUserId: Long? = null,
   @Json(name = "can_speak") val canSpeak: Boolean? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class KickCallParticipantRequest(
+  @Json(name = "target_user_id") val targetUserId: Long,
+  @Json(name = "user_id") val userId: Long = targetUserId,
 )
 
 

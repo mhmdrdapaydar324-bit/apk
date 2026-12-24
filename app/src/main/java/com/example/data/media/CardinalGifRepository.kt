@@ -50,7 +50,14 @@ class CardinalGifRepository(context: Context) {
   val isSyncingFlow: StateFlow<Boolean> = _isSyncingFlow.asStateFlow()
 
   init {
-    _savedGifsFlow.value = readSavedFromDisk()
+    CoroutineScope(Dispatchers.IO).launch {
+      val loaded = readSavedFromDisk()
+      synchronized(lock) {
+        if (_savedGifsFlow.value.isEmpty() && loaded.isNotEmpty()) {
+          _savedGifsFlow.value = loaded
+        }
+      }
+    }
   }
 
   fun isGifSaved(url: String): Boolean {

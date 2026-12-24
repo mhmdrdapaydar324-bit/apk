@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
@@ -92,6 +93,7 @@ data class ActiveCallUiState(
   val connectedPeerCount: Int = 0,
   val localVideoTrackVersion: Int = 0,
   val remoteVideoTracksVersion: Int = 0,
+  val myUserId: Long = 0L,
   val activeChatCalls: Map<Long, CallSummaryDto> = emptyMap(),
 ) {
   val isInCall: Boolean
@@ -132,10 +134,12 @@ class CardinalCallManager(
   private val pendingIceCandidates = ConcurrentHashMap<Long, MutableList<IceCandidate>>()
   private val remoteVideoTracks = ConcurrentHashMap<Long, VideoTrack>()
   private val makingOffer = ConcurrentHashMap<Long, Boolean>()
+  private val pendingRenegotiate = ConcurrentHashMap<Long, Boolean>()
   private val ignoreOffer = ConcurrentHashMap<Long, Boolean>()
   private val iceRestartAttempts = ConcurrentHashMap<Long, Int>()
   private val iceRestartJobs = ConcurrentHashMap<Long, Job>()
   private val iceServersCache = mutableListOf<PeerConnection.IceServer>()
+  @Volatile private var isVideoCapturing: Boolean = false
 
   private var pollJob: Job? = null
   private var timerJob: Job? = null
@@ -404,6 +408,18 @@ class CardinalCallManager(
         renegotiateAllPeers()
       } else {
         stopLocalVideoCapture()
+        peerConnections.values.forEach { pc ->
+          val videoTransceiver =
+            pc.transceivers.firstOrNull {
+              it.mediaType == org.webrtc.MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
+            }
+          if (videoTransceiver != null) {
+            runCatching {
+              videoTransceiver.direction = RtpTransceiver.RtpTransceiverDirection.RECV_ONLY
+              videoTransceiver.sender.setTrack(null, false)
+            }
+          }
+        }
         updateCallServiceNotification()
         renegotiateAllPeers()
       }
@@ -458,6 +474,26 @@ class CardinalCallManager(
     }
   }
 
+  fun kickParticipant(targetUserId: Long) {
+    val cur = _state.value
+    if (cur.callId <= 0L || !cur.isAdmin || targetUserId <= 0L || targetUserId == myUserId) return
+    scope.launch {
+      when (val res = repo.kickCallParticipant(cur.callId, targetUserId)) {
+        is ApiResult.Success -> {
+          closePeer(targetUserId)
+          _state.update { s ->
+            s.copy(participants = s.participants.filterNot { it.userId == targetUserId })
+          }
+        }
+        is ApiResult.Error -> {
+          _state.update { s ->
+            s.copy(errorMessage = res.message.ifBlank { "امکان حذف کاربر از تماس وجود ندارد." })
+          }
+        }
+      }
+    }
+  }
+
   private fun failCall(message: String) {
     stopRingtone()
     cleanupWebRtcAndAudio()
@@ -471,14 +507,19 @@ class CardinalCallManager(
     }
   }
 
-  private fun enterCallWithDetail(detail: CallDetailDto, wantVideo: Boolean, startMuted: Boolean) {
+  private suspend fun enterCallWithDetail(
+    detail: CallDetailDto,
+    wantVideo: Boolean,
+    startMuted: Boolean,
+  ) {
     latestSignalId = 0L
     val serverIce = mapIceServers(detail.iceServers)
     synchronized(iceServersCache) {
       iceServersCache.clear()
       iceServersCache.addAll(serverIce)
     }
-    val canSpeak = detail.canSpeak || detail.isAdmin || detail.chatType != "channel"
+    val effectiveIsAdmin = detail.canManage || detail.isAdmin
+    val canSpeak = detail.canSpeak || effectiveIsAdmin || detail.chatType != "channel"
     val effectiveMuted = if (!canSpeak) true else startMuted
     val effectiveVideo = if (!canSpeak) false else wantVideo
     val joinedParticipants = detail.participants.onlyJoined()
@@ -503,11 +544,12 @@ class CardinalCallManager(
         chatAvatarUrl = detail.chatAvatarUrl ?: it.chatAvatarUrl,
         callType = detail.callType,
         initiatorId = detail.initiatorId,
-        isAdmin = detail.isAdmin,
+        isAdmin = effectiveIsAdmin,
         canSpeak = canSpeak,
         isMuted = effectiveMuted,
         isVideoOn = effectiveVideo,
         participants = joinedParticipants,
+        myUserId = myUserId,
         errorMessage = null,
       )
     }
@@ -516,9 +558,9 @@ class CardinalCallManager(
     configureAudioMode(speakerOn = effectiveVideo || detail.chatType != "private")
     createLocalAudioTrack(enabled = canSpeak && !effectiveMuted)
     if (effectiveVideo) {
-      scope.launch(Dispatchers.Main) {
+      // Await local video capture on Main before creating PeerConnections to avoid track race
+      withContext(Dispatchers.Main) {
         startLocalVideoCapture()
-        renegotiateAllPeers()
       }
     }
     updateCallServiceNotification()
@@ -611,14 +653,27 @@ class CardinalCallManager(
           enumerator.deviceNames.firstOrNull { enumerator.isFrontFacing(it) }
             ?: enumerator.deviceNames.firstOrNull()
             ?: return
-        cameraCapturer = enumerator.createCapturer(deviceName, null)
+        val created =
+          enumerator.createCapturer(deviceName, null)
+            ?: Camera1Enumerator(true).let { fb ->
+              val fbName =
+                fb.deviceNames.firstOrNull { fb.isFrontFacing(it) }
+                  ?: fb.deviceNames.firstOrNull()
+                  ?: return
+              fb.createCapturer(fbName, null)
+            }
+            ?: return
+        cameraCapturer = created
         surfaceTextureHelper = SurfaceTextureHelper.create("CardinalCallCap", egl.eglBaseContext)
         videoSource = f.createVideoSource(false)
-        cameraCapturer?.initialize(surfaceTextureHelper, appContext, videoSource?.capturerObserver)
+        created.initialize(surfaceTextureHelper, appContext, videoSource?.capturerObserver)
         localVideoTrack = f.createVideoTrack("ARDAMSv0", videoSource)
         _state.update { it.copy(localVideoTrackVersion = it.localVideoTrackVersion + 1) }
       }
-      cameraCapturer?.startCapture(640, 480, 24)
+      if (!isVideoCapturing) {
+        cameraCapturer?.startCapture(640, 480, 24)
+        isVideoCapturing = true
+      }
       localVideoTrack?.setEnabled(true)
       // Attach to existing peer connections (upgrade RECV_ONLY video transceiver when present)
       val vTrack = localVideoTrack
@@ -649,7 +704,10 @@ class CardinalCallManager(
   private fun stopLocalVideoCapture() {
     runCatching {
       localVideoTrack?.setEnabled(false)
-      cameraCapturer?.stopCapture()
+      if (isVideoCapturing) {
+        cameraCapturer?.stopCapture()
+        isVideoCapturing = false
+      }
     }
   }
 
@@ -661,6 +719,27 @@ class CardinalCallManager(
           when (val res = repo.pollCall(callId, sinceSignalId = latestSignalId)) {
             is ApiResult.Success -> {
               val data = res.data
+              val kicked =
+                data.isKicked ||
+                  data.myState.equals("kicked", ignoreCase = true) ||
+                  data.call?.isKicked == true ||
+                  data.call?.myState.equals("kicked", ignoreCase = true)
+              if (kicked) {
+                stopRingtone()
+                pollJob = null
+                timerJob?.cancel()
+                timerJob = null
+                cleanupWebRtcAndAudio()
+                CardinalCallService.stop(appContext)
+                _state.update {
+                  ActiveCallUiState(
+                    phase = CallPhase.IDLE,
+                    errorMessage = "شما توسط مدیر از این تماس حذف شدید.",
+                    activeChatCalls = it.activeChatCalls.filterValues { c -> c.id != callId },
+                  )
+                }
+                break
+              }
               if (data.status.equals("ended", ignoreCase = true) ||
                 data.status.equals("declined", ignoreCase = true) ||
                 data.status.equals("missed", ignoreCase = true)
@@ -684,7 +763,8 @@ class CardinalCallManager(
               val prevCanSpeak = _state.value.canSpeak
               val nextCanSpeak =
                 meParticipant?.canSpeak ?: detail?.canSpeak ?: _state.value.canSpeak
-              val nextIsAdmin = detail?.isAdmin ?: _state.value.isAdmin
+              val nextIsAdmin =
+                if (detail != null) (detail.canManage || detail.isAdmin) else _state.value.isAdmin
               val nextPhase =
                 if (_state.value.chatType != "private" ||
                   data.status.equals("active", ignoreCase = true) ||
@@ -766,7 +846,15 @@ class CardinalCallManager(
       }
     val observer =
       object : PeerConnection.Observer {
-        override fun onSignalingChange(newState: PeerConnection.SignalingState?) {}
+        override fun onSignalingChange(newState: PeerConnection.SignalingState?) {
+          if (newState == PeerConnection.SignalingState.STABLE &&
+            pendingRenegotiate.remove(peerId) == true
+          ) {
+            peerConnections[peerId]?.let { stablePc ->
+              createAndSendOffer(peerId, stablePc)
+            }
+          }
+        }
         override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
           updateConnectedPeerCount()
           when (newState) {
@@ -820,6 +908,17 @@ class CardinalCallManager(
           if (track is AudioTrack) {
             runCatching { track.setEnabled(true) }
           } else if (track is VideoTrack) {
+            runCatching { track.setEnabled(true) }
+            remoteVideoTracks[peerId] = track
+            _state.update { it.copy(remoteVideoTracksVersion = it.remoteVideoTracksVersion + 1) }
+          }
+        }
+        override fun onTrack(transceiver: RtpTransceiver?) {
+          val track = transceiver?.receiver?.track()
+          if (track is AudioTrack) {
+            runCatching { track.setEnabled(true) }
+          } else if (track is VideoTrack) {
+            runCatching { track.setEnabled(true) }
             remoteVideoTracks[peerId] = track
             _state.update { it.copy(remoteVideoTracksVersion = it.remoteVideoTracksVersion + 1) }
           }
@@ -882,7 +981,10 @@ class CardinalCallManager(
   ) {
     val callId = _state.value.callId
     if (callId <= 0L) return
-    if (makingOffer[peerId] == true) return
+    if (makingOffer[peerId] == true || pc.signalingState() != PeerConnection.SignalingState.STABLE) {
+      pendingRenegotiate[peerId] = true
+      return
+    }
     val constraints =
       MediaConstraints().apply {
         mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
@@ -1061,6 +1163,7 @@ class CardinalCallManager(
     iceRestartJobs.remove(peerId)?.cancel()
     iceRestartAttempts.remove(peerId)
     makingOffer.remove(peerId)
+    pendingRenegotiate.remove(peerId)
     ignoreOffer.remove(peerId)
     pendingIceCandidates.remove(peerId)
     remoteVideoTracks.remove(peerId)
@@ -1222,6 +1325,7 @@ class CardinalCallManager(
     iceRestartJobs.clear()
     iceRestartAttempts.clear()
     makingOffer.clear()
+    pendingRenegotiate.clear()
     ignoreOffer.clear()
     pendingIceCandidates.clear()
     remoteVideoTracks.clear()
@@ -1232,6 +1336,7 @@ class CardinalCallManager(
       }
     }
     runCatching { cameraCapturer?.stopCapture() }
+    isVideoCapturing = false
     runCatching { cameraCapturer?.dispose() }
     cameraCapturer = null
     runCatching { localVideoTrack?.dispose() }

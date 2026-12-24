@@ -517,5 +517,11 @@ interface CardinalApiService {
     @Path("id") callId: Long,
     @Body body: UpdateCallStateRequest,
   ): Response<ApiEnvelope<CallActionResponseDto>>
+
+  @POST("calls/{id}/kick")
+  suspend fun kickCallParticipant(
+    @Path("id") callId: Long,
+    @Body body: KickCallParticipantRequest,
+  ): Response<ApiEnvelope<CallActionResponseDto>>
 }
 
