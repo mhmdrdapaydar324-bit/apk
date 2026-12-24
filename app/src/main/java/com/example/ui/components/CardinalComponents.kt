@@ -20,8 +20,9 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
@@ -129,6 +130,7 @@ import com.example.data.media.DownloadState
 import com.example.data.media.DownloadedFileRecord
 import com.example.data.media.GifItem
 import com.example.data.media.GifStreamCache
+import com.example.data.media.HtmlVideoUrlResolver
 import com.example.data.model.MediaDto
 import java.io.File
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -245,7 +247,7 @@ fun PremiumYellowBadge(size: Dp = 16.dp) {
   )
 }
 
-val LocalIsChatScrolling = compositionLocalOf { false }
+val LocalIsChatScrolling = staticCompositionLocalOf<() -> Boolean> { { false } }
 
 private object GifVideoPlayerCoordinator {
   private val maxActive: Int
@@ -739,7 +741,7 @@ private fun CardinalAvatarInner(
             .data(resolvedUrl)
             .memoryCacheKey("${resolvedUrl}_${targetPx}")
             .size(targetPx, targetPx)
-            .precision(if (lowRamOrCompact) Precision.INEXACT else Precision.EXACT)
+            .precision(Precision.EXACT)
             .bitmapConfig(if (lowRamOrCompact) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
             .crossfade(false)
             .build()
@@ -1611,6 +1613,16 @@ fun LinkMediaCard(
   val clipboard = LocalClipboardManager.current
   val safeMediaUrl = remember(media.url) { Formatters.resolveMediaUrl(media.url) ?: media.url }
 
+  val isFileMode = media.type.equals("file", ignoreCase = true) && !media.isVoice
+  val isGif = !isFileMode && media.isGifMedia
+  val isVideoFile =
+    !isFileMode &&
+      (media.type.equals("video", ignoreCase = true) ||
+        media.mime?.lowercase()?.startsWith("video/") == true)
+  val isImage = !isFileMode && !isGif && !isVideoFile && media.type.equals("image", ignoreCase = true)
+  val isVideo = !isFileMode && !isGif && isVideoFile
+  val category = remember(media) { CardinalDownloadManager.resolveCategory(media) }
+
   val downloadedRecord: DownloadedFileRecord?
   val taskState: DownloadState?
   val downloadPrefs: DownloadPreferences
@@ -1621,41 +1633,59 @@ fun LinkMediaCard(
       remember(safeMediaUrl, downloadManager) {
         downloadManager.activeTasksFlow.map { it[safeMediaUrl] }.distinctUntilChanged()
       }.collectAsStateWithLifecycle(initialValue = null)
-    downloadedRecord = downloadedRecordOverride
+    val perCardRecord by
+      remember(safeMediaUrl, downloadManager, downloadedRecordOverride) {
+        if (downloadedRecordOverride != null) {
+          kotlinx.coroutines.flow.flowOf(downloadedRecordOverride)
+        } else {
+          downloadManager.observeRecord(safeMediaUrl)
+        }
+      }.collectAsStateWithLifecycle(
+        initialValue = downloadedRecordOverride ?: downloadManager.getDownloadedRecord(safeMediaUrl)
+      )
+    val perCardGifSaved by
+      remember(safeMediaUrl, app.gifRepository, isGif, isGifSavedOverride) {
+        if (!isGif || isGifSavedOverride != null) {
+          kotlinx.coroutines.flow.flowOf(isGifSavedOverride == true)
+        } else {
+          app.gifRepository.savedGifsFlow
+            .map { list -> list.any { it.url == safeMediaUrl } }
+            .distinctUntilChanged()
+        }
+      }.collectAsStateWithLifecycle(initialValue = isGifSavedOverride == true)
+    downloadedRecord = downloadedRecordOverride ?: perCardRecord
     taskState = downloadTaskStateOverride ?: perCardTask
     downloadPrefs = downloadPrefsOverride ?: DownloadPreferences()
-    isGifSavedState = isGifSavedOverride == true
+    isGifSavedState = isGifSavedOverride ?: perCardGifSaved
   } else {
     val perCardTask by
       remember(safeMediaUrl, downloadManager) {
         downloadManager.activeTasksFlow.map { it[safeMediaUrl] }.distinctUntilChanged()
       }.collectAsStateWithLifecycle(initialValue = null)
-    val records by downloadManager.recordsFlow.collectAsStateWithLifecycle()
+    val perCardRecord by
+      remember(safeMediaUrl, downloadManager) {
+        downloadManager.observeRecord(safeMediaUrl)
+      }.collectAsStateWithLifecycle(initialValue = downloadManager.getDownloadedRecord(safeMediaUrl))
     val prefs by
       app.repository.prefs.downloadPreferencesFlow.collectAsStateWithLifecycle(
         initialValue = DownloadPreferences()
       )
-    val savedGifs by app.gifRepository.savedGifsFlow.collectAsStateWithLifecycle()
-    downloadedRecord =
-      remember(safeMediaUrl, records) { downloadManager.getDownloadedRecord(safeMediaUrl) }
+    val perCardGifSaved by
+      remember(safeMediaUrl, app.gifRepository, isGif) {
+        if (!isGif) kotlinx.coroutines.flow.flowOf(false)
+        else app.gifRepository.savedGifsFlow
+          .map { list -> list.any { it.url == safeMediaUrl } }
+          .distinctUntilChanged()
+      }.collectAsStateWithLifecycle(initialValue = false)
+    downloadedRecord = perCardRecord
     taskState = perCardTask
     downloadPrefs = prefs
-    isGifSavedState = remember(savedGifs, safeMediaUrl) { savedGifs.any { it.url == safeMediaUrl } }
+    isGifSavedState = perCardGifSaved
   }
 
   val isDownloading = taskState is DownloadState.Downloading
   val downloadingInfo = taskState as? DownloadState.Downloading
   val failedInfo = taskState as? DownloadState.Failed
-
-  val isFileMode = media.type.equals("file", ignoreCase = true) && !media.isVoice
-  val isGif = !isFileMode && media.isGifMedia
-  val isVideoFile =
-    !isFileMode &&
-      (media.type.equals("video", ignoreCase = true) ||
-        media.mime?.lowercase()?.startsWith("video/") == true)
-  val isImage = !isFileMode && !isGif && !isVideoFile && media.type.equals("image", ignoreCase = true)
-  val isVideo = !isFileMode && !isGif && isVideoFile
-  val category = remember(media) { CardinalDownloadManager.resolveCategory(media) }
   // NEVER auto-open un-downloaded GIFs over the network; images still respect auto-download prefs
   var isRevealed by remember(media.url) {
     mutableStateOf(
@@ -1703,7 +1733,6 @@ fun LinkMediaCard(
       media.type.equals("video", ignoreCase = true) ||
         media.mime?.lowercase()?.startsWith("video/") == true
     val sizeText = Formatters.formatBytes(media.sizeBytes).ifBlank { null }
-    val isChatScrolling = LocalIsChatScrolling.current
     val isGifSaved = isGifSavedState
     var userTappedToPlayGif by remember(safeMediaUrl, downloadPrefs.autoPlayGifs) { mutableStateOf(false) }
     var gifError by remember(safeMediaUrl) { mutableStateOf(false) }
@@ -1858,6 +1887,13 @@ fun LinkMediaCard(
               onError = { gifError = true },
             )
           } else {
+            val scrollQuery = LocalIsChatScrolling.current
+            var isChatScrolling by remember { mutableStateOf(scrollQuery()) }
+            LaunchedEffect(scrollQuery) {
+              snapshotFlow { scrollQuery() }
+                .distinctUntilChanged()
+                .collect { isChatScrolling = it }
+            }
             val gifReq =
               remember(downloadedGifFile.absolutePath, retryKey, isChatScrolling, context) {
                 ImageRequest.Builder(context)
@@ -2245,15 +2281,19 @@ fun LinkMediaCard(
     // Telegram-style inline video preview frame with VideoFrameDecoder thumbnail & play/download button
     val sizeLabel = Formatters.formatBytes(media.sizeBytes).ifBlank { null }
     val extLabel = media.format?.uppercase()?.takeIf { it.isNotBlank() } ?: "MP4"
+    val skipRemoteVideoThumb = localFile == null && CardinalApplication.isLowRamProfile
     val thumbData: Any = localFile ?: safeMediaUrl
     val thumbReq =
-      remember(thumbData, context) {
-        ImageRequest.Builder(context)
-          .data(thumbData)
-          .videoFrameMillis(800L)
-          .precision(Precision.INEXACT)
-          .crossfade(false)
-          .build()
+      remember(thumbData, context, skipRemoteVideoThumb) {
+        if (skipRemoteVideoThumb) null
+        else {
+          ImageRequest.Builder(context)
+            .data(thumbData)
+            .videoFrameMillis(800L)
+            .precision(Precision.INEXACT)
+            .crossfade(false)
+            .build()
+        }
       }
     var thumbFailed by remember(thumbData) { mutableStateOf(false) }
 
@@ -2278,7 +2318,7 @@ fun LinkMediaCard(
           },
       contentAlignment = Alignment.Center,
     ) {
-      if (!thumbFailed) {
+      if (!skipRemoteVideoThumb && thumbReq != null && !thumbFailed) {
         AsyncImage(
           model = thumbReq,
           contentDescription = media.filename ?: "ویدیو",
@@ -2744,7 +2784,13 @@ fun LoopingGifVideoBox(
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
-  val isChatScrolling = LocalIsChatScrolling.current
+  val scrollQuery = LocalIsChatScrolling.current
+  var isChatScrolling by remember { mutableStateOf(scrollQuery()) }
+  LaunchedEffect(scrollQuery) {
+    snapshotFlow { scrollQuery() }
+      .distinctUntilChanged()
+      .collect { isChatScrolling = it }
+  }
   var resolvedFile by remember(sourceUrl, localFile) {
     mutableStateOf(
       localFile ?: if (allowRemoteFetch) GifStreamCache.peekCachedGifFile(context, sourceUrl) else null
@@ -2940,58 +2986,141 @@ fun CardinalVideoPlayerDialog(
   var isBuffering by remember { mutableStateOf(true) }
   var errorText by remember { mutableStateOf<String?>(null) }
   var retryNonce by remember { mutableIntStateOf(0) }
+  var useDirectFallback by remember(streamUrl, localFile) { mutableStateOf(false) }
+  var autoRetryCount by remember(streamUrl, localFile) { mutableIntStateOf(0) }
+  var pendingDelayedRetry by remember(streamUrl, localFile) { mutableStateOf(false) }
+  var resumePositionMs by remember(streamUrl, localFile) { mutableLongStateOf(0L) }
+  var showSlowServerHint by remember { mutableStateOf(false) }
 
   val useLocal = localFile != null && localFile.exists() && localFile.length() > 1024L
-  val playbackUri = remember(useLocal, localFile, streamUrl) {
-    if (useLocal && localFile != null) Uri.fromFile(localFile) else Uri.parse(streamUrl)
+  var resolvedUrl by remember(streamUrl, useLocal, retryNonce) { mutableStateOf(streamUrl) }
+  var resolvedReferer by remember(streamUrl, useLocal, retryNonce) { mutableStateOf<String?>(null) }
+  var isResolvingLink by remember(streamUrl, useLocal, retryNonce) { mutableStateOf(!useLocal) }
+
+  LaunchedEffect(streamUrl, useLocal, retryNonce) {
+    if (useLocal) {
+      resolvedUrl = streamUrl
+      resolvedReferer = null
+      isResolvingLink = false
+    } else {
+      isResolvingLink = true
+      val res = HtmlVideoUrlResolver.resolveIfNeeded(streamUrl, app.sharedOkHttpClient)
+      resolvedUrl = res.directUrl
+      resolvedReferer = res.referer
+      isResolvingLink = false
+    }
+  }
+
+  val playbackUri = remember(useLocal, localFile, resolvedUrl) {
+    if (useLocal && localFile != null) Uri.fromFile(localFile) else Uri.parse(resolvedUrl)
   }
 
   val exoPlayer =
-    remember(playbackUri, retryNonce) {
-      ExoPlayer.Builder(context).build().apply {
-        val dataSourceFactory =
-          if (useLocal) {
-            DefaultDataSource.Factory(context)
-          } else {
-            CardinalVideoCache.createDataSourceFactory(context, app.sharedOkHttpClient)
+    remember(playbackUri, resolvedReferer, retryNonce, useDirectFallback, isResolvingLink) {
+      if (isResolvingLink) {
+        null
+      } else {
+        val loadControl =
+          DefaultLoadControl.Builder()
+            .setBufferDurationsMs(3_000, 45_000, 1_000, 2_000)
+            .build()
+        ExoPlayer.Builder(context)
+          .setLoadControl(loadControl)
+          .build()
+          .apply {
+            val dataSourceFactory =
+              when {
+                useLocal -> DefaultDataSource.Factory(context)
+                useDirectFallback ->
+                  CardinalVideoCache.createDirectDataSourceFactory(
+                    app.sharedOkHttpClient,
+                    referer = resolvedReferer,
+                  )
+                else ->
+                  CardinalVideoCache.createDataSourceFactory(
+                    context,
+                    app.sharedOkHttpClient,
+                    referer = resolvedReferer,
+                  )
+              }
+            val mediaSource =
+              DefaultMediaSourceFactory(dataSourceFactory)
+                .setLoadErrorHandlingPolicy(CardinalVideoCache.SlowServerLoadErrorHandlingPolicy())
+                .createMediaSource(MediaItem.fromUri(playbackUri))
+            setMediaSource(mediaSource)
+            if (resumePositionMs > 0L) {
+              seekTo(resumePositionMs)
+            }
+            setPlaybackSpeed(speeds[speedIndex])
+            volume = if (isMuted) 0f else 1f
+            playWhenReady = true
+            prepare()
           }
-        val mediaSource =
-          ProgressiveMediaSource.Factory(dataSourceFactory)
-            .createMediaSource(MediaItem.fromUri(playbackUri))
-        setMediaSource(mediaSource)
-        setPlaybackSpeed(speeds[speedIndex])
-        volume = if (isMuted) 0f else 1f
-        playWhenReady = true
-        prepare()
       }
     }
 
   DisposableEffect(exoPlayer) {
+    val playerInstance = exoPlayer ?: return@DisposableEffect onDispose {}
     val listener =
       object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
           isBuffering = playbackState == Player.STATE_BUFFERING
-          if (playbackState == Player.STATE_READY) errorText = null
+          if (playbackState == Player.STATE_READY) {
+            errorText = null
+            showSlowServerHint = false
+            pendingDelayedRetry = false
+          }
         }
 
         override fun onPlayerError(error: PlaybackException) {
+          if (!useLocal && autoRetryCount < 2) {
+            resumePositionMs = playerInstance.currentPosition.coerceAtLeast(0L)
+            isBuffering = true
+            errorText = null
+            if (!useDirectFallback) {
+              autoRetryCount = 1
+              useDirectFallback = true
+            } else {
+              autoRetryCount = 2
+              pendingDelayedRetry = true
+            }
+            return
+          }
           isBuffering = false
+          showSlowServerHint = false
+          pendingDelayedRetry = false
           errorText = "پخش ویدیو با خطا مواجه شد. اتصال اینترنت یا پخش‌کننده گوشی را بررسی کنید."
         }
       }
-    exoPlayer.addListener(listener)
+    playerInstance.addListener(listener)
     onDispose {
-      exoPlayer.removeListener(listener)
-      runCatching { exoPlayer.release() }
+      playerInstance.removeListener(listener)
+      runCatching { playerInstance.release() }
+    }
+  }
+
+  LaunchedEffect(pendingDelayedRetry) {
+    if (pendingDelayedRetry) {
+      delay(1_500L)
+      pendingDelayedRetry = false
+      retryNonce++
+    }
+  }
+
+  LaunchedEffect(isResolvingLink, isBuffering, errorText, retryNonce, useDirectFallback, pendingDelayedRetry) {
+    showSlowServerHint = false
+    if ((isResolvingLink || isBuffering) && errorText == null) {
+      delay(4_000L)
+      showSlowServerHint = true
     }
   }
 
   LaunchedEffect(speedIndex, exoPlayer) {
-    exoPlayer.setPlaybackSpeed(speeds[speedIndex])
+    exoPlayer?.setPlaybackSpeed(speeds[speedIndex])
   }
 
   LaunchedEffect(isMuted, exoPlayer) {
-    exoPlayer.volume = if (isMuted) 0f else 1f
+    exoPlayer?.volume = if (isMuted) 0f else 1f
   }
 
   Dialog(
@@ -3005,32 +3134,54 @@ fun CardinalVideoPlayerDialog(
           .systemBarsPadding()
           .testTag("cardinal_video_player_dialog"),
     ) {
-      AndroidView(
-        modifier = Modifier.fillMaxSize().align(Alignment.Center),
-        factory = { ctx ->
-          PlayerView(ctx).apply {
-            useController = true
-            keepScreenOn = true
-            controllerShowTimeoutMs = 3000
-            player = exoPlayer
-          }
-        },
-        update = { view ->
-          if (view.player !== exoPlayer) {
-            view.player = exoPlayer
-          }
-        },
-        onRelease = { view ->
-          view.player = null
-        },
-      )
-
-      if (isBuffering && errorText == null) {
-        CircularProgressIndicator(
-          color = Color.White,
-          strokeWidth = 3.dp,
-          modifier = Modifier.align(Alignment.Center).size(42.dp),
+      if (exoPlayer != null) {
+        AndroidView(
+          modifier = Modifier.fillMaxSize().align(Alignment.Center),
+          factory = { ctx ->
+            PlayerView(ctx).apply {
+              useController = true
+              keepScreenOn = true
+              controllerShowTimeoutMs = 3000
+              player = exoPlayer
+            }
+          },
+          update = { view ->
+            if (view.player !== exoPlayer) {
+              view.player = exoPlayer
+            }
+          },
+          onRelease = { view ->
+            view.player = null
+          },
         )
+      }
+
+      if ((isResolvingLink || isBuffering) && errorText == null) {
+        Column(
+          modifier = Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+          CircularProgressIndicator(
+            color = Color.White,
+            strokeWidth = 3.dp,
+            modifier = Modifier.size(42.dp),
+          )
+          if (showSlowServerHint) {
+            Surface(
+              color = Color.Black.copy(alpha = 0.62f),
+              shape = RoundedCornerShape(12.dp),
+            ) {
+              Text(
+                text = "در حال دریافت ویدیو از سرور... لطفاً چند لحظه صبر کنید",
+                color = Color.White.copy(alpha = 0.92f),
+                style = MaterialTheme.typography.bodySmall,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+              )
+            }
+          }
+        }
       }
 
       errorText?.let { msg ->
@@ -3059,6 +3210,10 @@ fun CardinalVideoPlayerDialog(
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
               Button(
                 onClick = {
+                  resumePositionMs = 0L
+                  useDirectFallback = false
+                  autoRetryCount = 0
+                  pendingDelayedRetry = false
                   errorText = null
                   isBuffering = true
                   retryNonce++

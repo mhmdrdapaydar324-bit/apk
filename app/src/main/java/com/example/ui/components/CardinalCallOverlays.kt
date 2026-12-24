@@ -1,5 +1,10 @@
 package com.example.ui.components
 
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.os.Handler
+import android.os.Looper
+import android.view.TextureView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +33,8 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
@@ -73,8 +80,11 @@ import com.example.call.CallPhase
 import com.example.data.model.CallParticipantDto
 import com.example.data.model.CallSummaryDto
 import org.webrtc.EglBase
+import org.webrtc.EglRenderer
+import org.webrtc.GlRectDrawer
 import org.webrtc.RendererCommon
-import org.webrtc.SurfaceViewRenderer
+import org.webrtc.VideoFrame
+import org.webrtc.VideoSink
 import org.webrtc.VideoTrack
 
 private val CallGreen = Color(0xFF10B981)
@@ -327,6 +337,7 @@ fun ActiveCallScreen(
 ) {
   var showParticipantsSheet by remember { mutableStateOf(false) }
   var kickConfirmTarget by remember { mutableStateOf<CallParticipantDto?>(null) }
+  var remoteVideoFill by remember { mutableStateOf(false) }
 
   Box(
     modifier =
@@ -339,12 +350,31 @@ fun ActiveCallScreen(
   ) {
     // Video surface or participant stage
     if (!callState.isGroupOrChannel && firstRemoteVideoTrack != null && eglBaseContext != null) {
+      val scalingType =
+        if (remoteVideoFill) RendererCommon.ScalingType.SCALE_ASPECT_FILL
+        else RendererCommon.ScalingType.SCALE_ASPECT_FIT
       WebRtcVideoView(
         videoTrack = firstRemoteVideoTrack,
         eglContext = eglBaseContext,
         mirror = false,
+        scalingType = scalingType,
         modifier = Modifier.fillMaxSize(),
       )
+      IconButton(
+        onClick = { remoteVideoFill = !remoteVideoFill },
+        modifier =
+          Modifier.align(Alignment.BottomStart)
+            .padding(start = 16.dp, bottom = 148.dp)
+            .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+            .testTag("call_video_scale_toggle"),
+      ) {
+        Icon(
+          imageVector =
+            if (remoteVideoFill) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+          contentDescription = if (remoteVideoFill) "نمایش کامل تصویر" else "پر کردن صفحه",
+          tint = Color.White,
+        )
+      }
     } else if (callState.isGroupOrChannel) {
       Column(
         modifier = Modifier.fillMaxSize().padding(top = 72.dp, bottom = 128.dp, start = 12.dp, end = 12.dp),
@@ -364,15 +394,13 @@ fun ActiveCallScreen(
             ) {
               Box(contentAlignment = Alignment.Center) {
                 if (remoteTrack != null && p.isVideoOn && eglBaseContext != null) {
-                  key(p.userId, remoteTrack.id()) {
-                    WebRtcVideoView(
-                      videoTrack = remoteTrack,
-                      eglContext = eglBaseContext,
-                      mirror = false,
-                      isOverlay = false,
-                      modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(16.dp)),
-                    )
-                  }
+                  WebRtcVideoView(
+                    videoTrack = remoteTrack,
+                    eglContext = eglBaseContext,
+                    mirror = false,
+                    isOverlay = false,
+                    modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(16.dp)),
+                  )
                 } else {
                   CardinalAvatar(
                     title = p.fullName.ifBlank { p.username.orEmpty() },
@@ -459,7 +487,7 @@ fun ActiveCallScreen(
     if (callState.isVideoOn && localVideoTrack != null && eglBaseContext != null) {
       Surface(
         shape = RoundedCornerShape(14.dp),
-        shadowElevation = 6.dp,
+        shadowElevation = 0.dp,
         modifier =
           Modifier
             .align(Alignment.TopEnd)
@@ -777,48 +805,170 @@ private fun CallRoundActionButton(
   }
 }
 
+private class CardinalVideoTextureView(
+  context: android.content.Context,
+  private val eglContext: EglBase.Context,
+  initialMirror: Boolean,
+  initialScalingType: RendererCommon.ScalingType,
+) : TextureView(context), TextureView.SurfaceTextureListener, VideoSink {
+  private val eglRenderer = EglRenderer("CardinalTexVideo")
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private var initialized = false
+  private var mirror = initialMirror
+  private var scalingType = initialScalingType
+  @Volatile private var frameWidth = 0
+  @Volatile private var frameHeight = 0
+
+  init {
+    isOpaque = true
+    surfaceTextureListener = this
+    runCatching {
+      eglRenderer.init(eglContext, EglBase.CONFIG_PLAIN, GlRectDrawer())
+      eglRenderer.setMirror(mirror)
+      eglRenderer.setLayoutAspectRatio(0f)
+      initialized = true
+    }
+    if (isAvailable) {
+      surfaceTexture?.let { st ->
+        runCatching { eglRenderer.createEglSurface(st) }
+      }
+    }
+  }
+
+  fun updateMirror(nextMirror: Boolean) {
+    if (mirror == nextMirror) return
+    mirror = nextMirror
+    if (initialized) {
+      runCatching { eglRenderer.setMirror(mirror) }
+    }
+  }
+
+  fun updateScalingType(nextScalingType: RendererCommon.ScalingType) {
+    if (scalingType == nextScalingType) return
+    scalingType = nextScalingType
+    applyTransform()
+  }
+
+  override fun onFrame(frame: VideoFrame) {
+    if (!initialized) return
+    val w = frame.rotatedWidth
+    val h = frame.rotatedHeight
+    if (w > 0 && h > 0 && (w != frameWidth || h != frameHeight)) {
+      frameWidth = w
+      frameHeight = h
+      mainHandler.post { applyTransform() }
+    }
+    eglRenderer.onFrame(frame)
+  }
+
+  override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+    super.onSizeChanged(w, h, oldw, oldh)
+    applyTransform()
+  }
+
+  private fun applyTransform() {
+    val vw = width.toFloat()
+    val vh = height.toFloat()
+    val fw = frameWidth.toFloat()
+    val fh = frameHeight.toFloat()
+    if (vw <= 0f || vh <= 0f || fw <= 0f || fh <= 0f) return
+    val viewAspect = vw / vh
+    val frameAspect = fw / fh
+    val scaleX: Float
+    val scaleY: Float
+    if (scalingType == RendererCommon.ScalingType.SCALE_ASPECT_FILL) {
+      if (frameAspect > viewAspect) {
+        scaleX = frameAspect / viewAspect
+        scaleY = 1f
+      } else {
+        scaleX = 1f
+        scaleY = viewAspect / frameAspect
+      }
+    } else {
+      if (frameAspect > viewAspect) {
+        scaleX = 1f
+        scaleY = viewAspect / frameAspect
+      } else {
+        scaleX = frameAspect / viewAspect
+        scaleY = 1f
+      }
+    }
+    val matrix = Matrix()
+    matrix.setScale(scaleX, scaleY, vw / 2f, vh / 2f)
+    setTransform(matrix)
+  }
+
+  override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+    if (initialized) {
+      runCatching { eglRenderer.createEglSurface(surface) }
+    }
+    applyTransform()
+  }
+
+  override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+    applyTransform()
+  }
+
+  override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+    if (initialized) {
+      runCatching { eglRenderer.releaseEglSurface {} }
+    }
+    return true
+  }
+
+  override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
+
+  fun releaseRenderer() {
+    if (!initialized) return
+    initialized = false
+    mainHandler.removeCallbacksAndMessages(null)
+    runCatching { eglRenderer.releaseEglSurface {} }
+    runCatching { eglRenderer.release() }
+  }
+}
+
 @Composable
 private fun WebRtcVideoView(
   videoTrack: VideoTrack,
   eglContext: EglBase.Context,
   mirror: Boolean,
   isOverlay: Boolean = false,
+  scalingType: RendererCommon.ScalingType = RendererCommon.ScalingType.SCALE_ASPECT_FILL,
   modifier: Modifier = Modifier,
 ) {
   key(eglContext) {
     val attachedTrackHolder = remember { arrayOfNulls<VideoTrack>(1) }
     AndroidView(
       factory = { ctx ->
-        SurfaceViewRenderer(ctx).apply {
-          init(eglContext, null)
-          setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-          setEnableHardwareScaler(true)
-          if (isOverlay) {
-            setZOrderMediaOverlay(true)
-          }
-          setMirror(mirror)
+        CardinalVideoTextureView(
+          context = ctx,
+          eglContext = eglContext,
+          initialMirror = mirror,
+          initialScalingType = scalingType,
+        ).apply {
           attachedTrackHolder[0] = videoTrack
           runCatching { videoTrack.addSink(this) }
         }
       },
-      update = { renderer ->
-        renderer.setMirror(mirror)
+      update = { view ->
+        view.updateMirror(mirror)
+        view.updateScalingType(scalingType)
         val prev = attachedTrackHolder[0]
         if (prev !== videoTrack) {
           if (prev != null) {
-            runCatching { prev.removeSink(renderer) }
+            runCatching { prev.removeSink(view) }
           }
           attachedTrackHolder[0] = videoTrack
-          runCatching { videoTrack.addSink(renderer) }
+          runCatching { videoTrack.addSink(view) }
         }
       },
-      onRelease = { renderer ->
+      onRelease = { view ->
         val prev = attachedTrackHolder[0]
         if (prev != null) {
-          runCatching { prev.removeSink(renderer) }
+          runCatching { prev.removeSink(view) }
         }
         attachedTrackHolder[0] = null
-        runCatching { renderer.release() }
+        view.releaseRenderer()
       },
       modifier = modifier,
     )

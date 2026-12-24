@@ -45,6 +45,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.BuildConfig
 import com.example.CardinalApplication
 import com.example.data.local.ThemeMode
 import com.example.data.media.AvatarUploadHelper
@@ -651,7 +652,7 @@ fun ProfileAndSettingsScreen(
                         color = extColors.textSecondary,
                       )
                       Text(
-                        text = "4.0.0",
+                        text = BuildConfig.VERSION_NAME,
                         style = MaterialTheme.typography.bodyMedium,
                         color = extColors.textPrimary,
                         fontWeight = FontWeight.SemiBold,

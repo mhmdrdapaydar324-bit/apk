@@ -106,7 +106,14 @@ class CardinalApplication : Application(), ImageLoaderFactory {
     super.onCreate()
     isLowRamProfile = runCatching {
       val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-      am != null && (am.isLowRamDevice || am.memoryClass <= 256)
+      if (am == null) {
+        false
+      } else {
+        val memInfo = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+        val totalGb = memInfo.totalMem.toDouble() / (1024.0 * 1024.0 * 1024.0)
+        am.isLowRamDevice || am.memoryClass <= 256 || totalGb in 0.1..4.3
+      }
     }.getOrDefault(false)
     Coil.setImageLoader(this)
     runCatching { CardinalNotificationHelper.ensureChannels(this) }

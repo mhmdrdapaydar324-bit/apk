@@ -277,20 +277,7 @@ fun ChatDetailScreen(
   var searchMatchIndex by remember(chatId) { mutableIntStateOf(0) }
   var showPreviewInfoSheet by remember(chatId) { mutableStateOf(false) }
 
-  val recentEmojis by mainViewModel.recentEmojis.collectAsStateWithLifecycle()
   val appForEmojiPrefs = remember(context) { context.applicationContext as CardinalApplication }
-  val downloadRecordsList by appForEmojiPrefs.downloadManager.recordsFlow.collectAsStateWithLifecycle()
-  val recordsByUrlMap =
-    remember(downloadRecordsList) {
-      val map = HashMap<String, DownloadedFileRecord>(downloadRecordsList.size * 2)
-      for (rec in downloadRecordsList) {
-        val norm = Formatters.resolveMediaUrl(rec.url) ?: rec.url
-        if (!map.containsKey(norm)) map[norm] = rec
-      }
-      map
-    }
-  val savedGifsList by appForEmojiPrefs.gifRepository.savedGifsFlow.collectAsStateWithLifecycle()
-  val savedGifUrlsSet = remember(savedGifsList) { savedGifsList.mapTo(HashSet()) { it.url } }
   val screenDownloadPrefs by
     appForEmojiPrefs.repository.prefs.downloadPreferencesFlow.collectAsStateWithLifecycle(
       initialValue = DownloadPreferences()
@@ -1991,7 +1978,7 @@ fun ChatDetailScreen(
             holdingHeightForImeOpen = holdingHeightForImeOpen,
             savedImeHeightPx = savedImeHeightPx,
             imeOnlyState = imeOnlyState,
-            recentEmojis = recentEmojis,
+            recentEmojis = mainViewModel.recentEmojis.collectAsStateWithLifecycle().value,
             composerFocusRequester = composerFocusRequester,
             sendFabColor = activeThemeSpec.sendFab,
             onDraftSnapshot = { text ->
@@ -2417,8 +2404,10 @@ fun ChatDetailScreen(
         val edgeScrollZonePx = remember(density) { with(density) { 64.dp.toPx() } }
         val edgeScrollStepPx = remember(density) { with(density) { 10.dp.toPx() } }
 
-        val isChatListScrolling by remember { derivedStateOf { listState.isScrollInProgress } }
-        CompositionLocalProvider(LocalIsChatScrolling provides isChatListScrolling) {
+        val messageById = remember(displayedMessages) { displayedMessages.associateBy { it.id } }
+        val latestMessageById by rememberUpdatedState(messageById)
+        val scrollQuery = remember(listState) { { listState.isScrollInProgress } }
+        CompositionLocalProvider(LocalIsChatScrolling provides scrollQuery) {
         LazyColumn(
           state = listState,
           reverseLayout = isReversed,
@@ -2544,35 +2533,6 @@ fun ChatDetailScreen(
                 val touchSlop = viewConfiguration.touchSlop
                 awaitEachGesture {
                   val down = awaitFirstDown(requireUnconsumed = false)
-                  val layoutInfo = listState.layoutInfo
-                  val mainAxisPos = (size.height - down.position.y) + layoutInfo.viewportStartOffset
-                  val visible = layoutInfo.visibleItemsInfo
-                  var hitKey: Long = -1L
-                  for (i in visible.indices) {
-                    val info = visible[i]
-                    if (mainAxisPos >= info.offset && mainAxisPos <= info.offset + info.size) {
-                      hitKey = info.key as? Long ?: -1L
-                      break
-                    }
-                  }
-                  if (hitKey <= 0L) return@awaitEachGesture
-                  var targetMsg: MessageDto? = null
-                  val msgs = latestDisplayedMessages
-                  for (i in msgs.indices) {
-                    if (msgs[i].id == hitKey) {
-                      targetMsg = msgs[i]
-                      break
-                    }
-                  }
-                  if (
-                    targetMsg == null ||
-                      targetMsg.isDeleted ||
-                      targetMsg.messageType == "deleted" ||
-                      targetMsg.messageType == "system"
-                  ) {
-                    return@awaitEachGesture
-                  }
-
                   var dxAccum = 0f
                   var dyAccum = 0f
                   var locked = false
@@ -2592,6 +2552,27 @@ fun ChatDetailScreen(
                     }
                   }
                   if (locked) {
+                    val layoutInfo = listState.layoutInfo
+                    val mainAxisPos = (size.height - down.position.y) + layoutInfo.viewportStartOffset
+                    val visible = layoutInfo.visibleItemsInfo
+                    var hitKey: Long = -1L
+                    for (i in visible.indices) {
+                      val info = visible[i]
+                      if (mainAxisPos >= info.offset && mainAxisPos <= info.offset + info.size) {
+                        hitKey = info.key as? Long ?: -1L
+                        break
+                      }
+                    }
+                    if (hitKey <= 0L) return@awaitEachGesture
+                    val targetMsg = latestMessageById[hitKey]
+                    if (
+                      targetMsg == null ||
+                        targetMsg.isDeleted ||
+                        targetMsg.messageType == "deleted" ||
+                        targetMsg.messageType == "system"
+                    ) {
+                      return@awaitEachGesture
+                    }
                     val activeId = targetMsg.id
                     var hapticFired = false
                     var dragOffset = (dxAccum + touchSlop).coerceIn(-swipeMaxDragPx, 0f)
@@ -2683,20 +2664,24 @@ fun ChatDetailScreen(
             items = displayedMessages,
             key = { _, msg -> msg.id },
             contentType = { _, msg ->
-              when (msg.messageType) {
-                "system" -> 0
-                "text" -> 1
-                "image", "image_link" -> 2
-                "video", "video_link" -> 3
-                "audio", "voice", "voice_link" -> 4
-                "file", "document", "file_link" -> 5
-                "poll" -> 6
-                "contact" -> 7
-                "sticker" -> 8
-                "deleted" -> 9
-                "gif_link" -> 11
-                else -> 10
-              }
+              val base =
+                when (msg.messageType) {
+                  "system" -> 0
+                  "text" -> 1
+                  "image", "image_link" -> 2
+                  "video", "video_link" -> 3
+                  "audio", "voice", "voice_link" -> 4
+                  "file", "document", "file_link" -> 5
+                  "poll" -> 6
+                  "contact" -> 7
+                  "sticker" -> 8
+                  "deleted" -> 9
+                  "gif_link" -> 11
+                  else -> 10
+                }
+              val dirOffset = if (msg.isMine) 100 else 0
+              val replyOffset = if (msg.replyTo != null || msg.replyToId != null) 20 else 0
+              dirOffset + replyOffset + base
             },
           ) { index, msg ->
             val dayLabel = dayHeadersByIndex.getOrElse(index) { "" }
@@ -2823,9 +2808,9 @@ fun ChatDetailScreen(
                 swipeReplyState = swipeReplyState,
                 swipeTriggerPx = swipeTriggerPx,
                 pendingUpload = pendingUploads[msg.id],
-                downloadedRecordOverride = resolvedMediaUrl?.let { recordsByUrlMap[it] },
+                downloadedRecordOverride = null,
                 downloadTaskStateOverride = null,
-                isGifSavedOverride = resolvedMediaUrl != null && resolvedMediaUrl in savedGifUrlsSet,
+                isGifSavedOverride = null,
                 downloadPrefsOverride = screenDownloadPrefs,
                 actions = bubbleActions,
               )
@@ -3198,7 +3183,7 @@ fun ChatDetailScreen(
               shape = RoundedCornerShape(999.dp),
               color = extColors.topBarBackground,
               border = BorderStroke(0.5.dp, extColors.divider),
-              shadowElevation = 8.dp,
+              shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 8.dp,
               modifier = Modifier.testTag("message_menu_reactions"),
             ) {
               Row(
@@ -3234,7 +3219,7 @@ fun ChatDetailScreen(
             shape = RoundedCornerShape(14.dp),
             color = extColors.topBarBackground,
             border = BorderStroke(0.5.dp, extColors.divider),
-            shadowElevation = 6.dp,
+            shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 6.dp,
             modifier = Modifier.widthIn(min = 210.dp, max = 300.dp),
           ) {
             Row(
@@ -3283,7 +3268,7 @@ fun ChatDetailScreen(
             shape = RoundedCornerShape(14.dp),
             color = extColors.topBarBackground,
             border = BorderStroke(0.5.dp, extColors.divider),
-            shadowElevation = 10.dp,
+            shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 10.dp,
             modifier = Modifier.width(218.dp).testTag("message_context_menu"),
           ) {
             Column {
@@ -4132,7 +4117,7 @@ private fun ChatBottomFloatingBadges(
           shape = CircleShape,
           color = extColors.topBarBackground,
           border = BorderStroke(0.5.dp, extColors.divider),
-          shadowElevation = 3.dp,
+          shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 3.dp,
           modifier = Modifier.size(48.dp).testTag("jump_to_reaction_fab"),
         ) {
           Box(contentAlignment = Alignment.Center) {
@@ -4147,7 +4132,7 @@ private fun ChatBottomFloatingBadges(
         Surface(
           color = Color(0xFFE11D48),
           shape = RoundedCornerShape(999.dp),
-          shadowElevation = 2.dp,
+          shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 2.dp,
           modifier = Modifier.align(Alignment.TopCenter),
         ) {
           Text(
@@ -4179,7 +4164,7 @@ private fun ChatBottomFloatingBadges(
           shape = CircleShape,
           color = extColors.topBarBackground,
           border = BorderStroke(0.5.dp, extColors.divider),
-          shadowElevation = 3.dp,
+          shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 3.dp,
           modifier = Modifier.size(48.dp).testTag("jump_to_mention_fab"),
         ) {
           Box(contentAlignment = Alignment.Center) {
@@ -4194,7 +4179,7 @@ private fun ChatBottomFloatingBadges(
         Surface(
           color = extColors.accent,
           shape = RoundedCornerShape(999.dp),
-          shadowElevation = 2.dp,
+          shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 2.dp,
           modifier = Modifier.align(Alignment.TopCenter),
         ) {
           Text(
@@ -4220,7 +4205,7 @@ private fun ChatBottomFloatingBadges(
           shape = CircleShape,
           color = extColors.topBarBackground,
           border = BorderStroke(0.5.dp, extColors.divider),
-          shadowElevation = 3.dp,
+          shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 3.dp,
           modifier = Modifier.size(48.dp).testTag("scroll_to_bottom_button"),
         ) {
           Box(contentAlignment = Alignment.Center) {
@@ -4235,7 +4220,7 @@ private fun ChatBottomFloatingBadges(
           Surface(
             color = extColors.accent,
             shape = RoundedCornerShape(999.dp),
-            shadowElevation = 2.dp,
+            shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 2.dp,
             modifier = Modifier.align(Alignment.TopCenter),
           ) {
             Text(
@@ -4416,7 +4401,7 @@ private fun MessageBubbleItem(
   pendingUpload: PendingMediaUploadState? = null,
   downloadedRecordOverride: DownloadedFileRecord? = null,
   downloadTaskStateOverride: DownloadState? = null,
-  isGifSavedOverride: Boolean = false,
+  isGifSavedOverride: Boolean? = null,
   downloadPrefsOverride: DownloadPreferences? = null,
   actions: MessageBubbleActions,
 ) {
@@ -4716,9 +4701,17 @@ private fun MessageBubbleItem(
                   else mod.background(extColors.incomingBubble)
                 when {
                   isGroupBubbleWithDualBadge ->
-                    withBg.border(1.25.dp, DUAL_BADGE_BORDER_BRUSH, bubbleShape)
+                    if (com.example.CardinalApplication.isLowRamProfile) {
+                      withBg.border(1.25.dp, Color(0xFFF59E0B), bubbleShape)
+                    } else {
+                      withBg.border(1.25.dp, DUAL_BADGE_BORDER_BRUSH, bubbleShape)
+                    }
                     isGroupBubbleWithGoldBadge ->
-                      withBg.border(1.25.dp, GOLD_BADGE_BORDER_BRUSH, bubbleShape)
+                      if (com.example.CardinalApplication.isLowRamProfile) {
+                        withBg.border(1.25.dp, PremiumGoldStart, bubbleShape)
+                      } else {
+                        withBg.border(1.25.dp, GOLD_BADGE_BORDER_BRUSH, bubbleShape)
+                      }
                     isGroupBubbleWithBlueBadge ->
                       withBg.border(1.25.dp, BLUE_BADGE_BORDER_SOLID, bubbleShape)
                     else -> withBg
@@ -4750,14 +4743,18 @@ private fun MessageBubbleItem(
                 allowGlassMessages,
                 message.body,
               ) {
+                val rawBody = message.body.orEmpty()
                 pendingUpload != null ||
                   message.media != null ||
                   message.poll != null ||
                   (message.messageType == "contact" && message.contact != null) ||
-                  (allowGlassMessages && GlassButtonParser.parse(message.body.orEmpty()).buttons.isNotEmpty()) ||
-                  extractInviteCodesFromBody(message.body.orEmpty()).isNotEmpty()
+                  (allowGlassMessages && rawBody.isNotEmpty() && GlassButtonParser.parse(rawBody).buttons.isNotEmpty()) ||
+                  ((rawBody.contains('/') || rawBody.contains(':')) && extractInviteCodesFromBody(rawBody).isNotEmpty())
               }
-            val useIntrinsicReplyWidth = message.replyTo != null && !hasFullWidthChild
+            val useIntrinsicReplyWidth =
+              !com.example.CardinalApplication.isLowRamProfile &&
+                message.replyTo != null &&
+                !hasFullWidthChild
             Column(
               modifier =
                 Modifier.widthIn(min = 48.dp, max = effectiveMaxWidth)
@@ -5048,7 +5045,14 @@ private fun MessageBubbleItem(
                 )
               }
 
-              val inviteCodes = remember(message.body) { extractInviteCodesFromBody(message.body) }
+              val inviteCodes =
+                remember(message.body) {
+                  if (message.body.contains('/') || message.body.contains(':')) {
+                    extractInviteCodesFromBody(message.body)
+                  } else {
+                    emptyList()
+                  }
+                }
               inviteCodes.forEach { code ->
                 Spacer(modifier = Modifier.height(6.dp))
                 Surface(

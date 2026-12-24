@@ -22,7 +22,9 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListPrefetchStrategy
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -56,6 +58,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.BuildConfig
+import com.example.CardinalApplication
 import com.example.R
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -101,7 +105,7 @@ import com.example.util.isSavedChat
 import com.example.util.isSupportBotChat
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
   viewModel: MainViewModel,
@@ -500,7 +504,7 @@ fun HomeScreen(
             modifier = Modifier.size(22.dp).clip(RoundedCornerShape(6.dp)),
           )
           Text(
-            text = "کاردینال — نسخه 3.5.5",
+            text = "کاردینال — نسخه ${BuildConfig.VERSION_NAME}",
             style = MaterialTheme.typography.labelSmall,
             color = extColors.textDim,
           )
@@ -951,7 +955,7 @@ fun HomeScreen(
           }
           HorizontalPager(
             state = pagerState,
-            beyondViewportPageCount = 1,
+            beyondViewportPageCount = if (CardinalApplication.isLowRamProfile) 0 else 1,
             key = { idx -> safeTabItems.getOrNull(idx)?.stableId ?: "page_$idx" },
             modifier = Modifier.weight(1f).fillMaxWidth().testTag("home_tabs_pager"),
           ) { pageIndex ->
@@ -1042,7 +1046,15 @@ fun HomeScreen(
                   }
                 }
               } else {
+                val chatListState = rememberLazyListState(
+                  prefetchStrategy = remember {
+                    LazyListPrefetchStrategy(
+                      nestedPrefetchItemCount = if (CardinalApplication.isLowRamProfile) 1 else 2
+                    )
+                  }
+                )
                 LazyColumn(
+                  state = chatListState,
                   modifier =
                     Modifier.fillMaxSize()
                       .testTag(

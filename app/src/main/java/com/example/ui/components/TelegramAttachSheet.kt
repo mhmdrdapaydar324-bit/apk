@@ -2,13 +2,12 @@ package com.example.ui.components
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -67,6 +66,7 @@ import com.example.ui.theme.LocalCardinalColors
 import com.example.util.Formatters
 import java.io.File
 import java.util.Locale
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 enum class AttachTab(val label: String, val icon: ImageVector, val accentColor: Color) {
   GALLERY("گالری", Icons.Rounded.PhotoLibrary, Color(0xFF2AABEE)),
@@ -144,45 +144,63 @@ fun TelegramStyleAttachSheet(
   LaunchedEffect(hasVisualPerm, activeTab) {
     if (activeTab == AttachTab.GALLERY && hasVisualPerm) {
       isLoadingGallery = true
-      val page = DeviceMediaLoader.loadVisualMediaPage(context, pageSize = 90, imageOffset = 0, videoOffset = 0)
-      galleryItems = page.items
-      nextImageOffset = page.nextImageOffset
-      nextVideoOffset = page.nextVideoOffset
-      hasMoreGallery = page.hasMore
-      isLoadingGallery = false
+      isLoadingMoreGallery = false
+      try {
+        val page = DeviceMediaLoader.loadVisualMediaPage(context, pageSize = 90, imageOffset = 0, videoOffset = 0)
+        galleryItems = page.items
+        nextImageOffset = page.nextImageOffset
+        nextVideoOffset = page.nextVideoOffset
+        hasMoreGallery = page.hasMore
+      } finally {
+        isLoadingGallery = false
+      }
     }
   }
 
-  val shouldLoadMoreGallery by
-    remember(hasMoreGallery, isLoadingGallery, isLoadingMoreGallery, galleryItems.size) {
-      derivedStateOf {
-        val lastVisible = galleryGridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-        hasMoreGallery &&
-          !isLoadingGallery &&
-          !isLoadingMoreGallery &&
-          galleryItems.isNotEmpty() &&
-          lastVisible >= galleryItems.size - 12
+  LaunchedEffect(activeTab, hasVisualPerm) {
+    if (activeTab != AttachTab.GALLERY || !hasVisualPerm) return@LaunchedEffect
+    snapshotFlow {
+      val info = galleryGridState.layoutInfo
+      val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+      Triple(lastVisible, info.totalItemsCount, galleryItems.size)
+    }
+      .distinctUntilChanged()
+      .collect { (lastVisible, _, loadedCount) ->
+        if (
+          loadedCount > 0 &&
+            hasMoreGallery &&
+            !isLoadingGallery &&
+            !isLoadingMoreGallery &&
+            lastVisible >= loadedCount - 12
+        ) {
+          isLoadingMoreGallery = true
+          try {
+            val prevImgOff = nextImageOffset
+            val prevVidOff = nextVideoOffset
+            val page =
+              DeviceMediaLoader.loadVisualMediaPage(
+                context = context,
+                pageSize = 90,
+                imageOffset = prevImgOff,
+                videoOffset = prevVidOff,
+              )
+            val existingIds = galleryItems.mapTo(HashSet(galleryItems.size + page.items.size)) { it.id }
+            val fresh = page.items.filter { it.id !in existingIds }
+            if (fresh.isNotEmpty()) {
+              galleryItems = galleryItems + fresh
+            }
+            nextImageOffset = page.nextImageOffset
+            nextVideoOffset = page.nextVideoOffset
+            hasMoreGallery =
+              page.hasMore &&
+                (fresh.isNotEmpty() ||
+                  page.nextImageOffset > prevImgOff ||
+                  page.nextVideoOffset > prevVidOff)
+          } finally {
+            isLoadingMoreGallery = false
+          }
+        }
       }
-    }
-
-  LaunchedEffect(shouldLoadMoreGallery, nextImageOffset, nextVideoOffset) {
-    if (shouldLoadMoreGallery) {
-      isLoadingMoreGallery = true
-      val page =
-        DeviceMediaLoader.loadVisualMediaPage(
-          context = context,
-          pageSize = 90,
-          imageOffset = nextImageOffset,
-          videoOffset = nextVideoOffset,
-        )
-      val existingIds = galleryItems.mapTo(HashSet(galleryItems.size + page.items.size)) { it.id }
-      val fresh = page.items.filter { it.id !in existingIds }
-      galleryItems = galleryItems + fresh
-      nextImageOffset = page.nextImageOffset
-      nextVideoOffset = page.nextVideoOffset
-      hasMoreGallery = page.hasMore && fresh.isNotEmpty()
-      isLoadingMoreGallery = false
-    }
   }
 
   LaunchedEffect(hasAudioPerm, activeTab) {
@@ -457,15 +475,14 @@ fun TelegramStyleAttachSheet(
                       }
                     }
 
-                    items(galleryItems, key = { it.id }) { item ->
+                    items(
+                      items = galleryItems,
+                      key = { it.id },
+                      contentType = { if (it.isVideo) "vid" else "img" },
+                    ) { item ->
                       val selIdx = selectedGalleryUris.indexOf(item.uri)
                       val isSelected = selIdx >= 0
-                      val scale by
-                        animateFloatAsState(
-                          targetValue = if (isSelected) 0.94f else 1f,
-                          animationSpec = tween(110),
-                          label = "galleryTileScale",
-                        )
+                      val tileScale = if (isSelected) 0.94f else 1f
                       Box(
                         modifier =
                           Modifier.aspectRatio(1f)
@@ -493,6 +510,10 @@ fun TelegramStyleAttachSheet(
                               .data(item.uri)
                               .size(thumbPx, thumbPx)
                               .precision(Precision.INEXACT)
+                              .bitmapConfig(
+                                if (CardinalApplication.isLowRamProfile) Bitmap.Config.RGB_565
+                                else Bitmap.Config.ARGB_8888
+                              )
                               .crossfade(false)
                               .build()
                           }
@@ -502,8 +523,8 @@ fun TelegramStyleAttachSheet(
                           contentScale = ContentScale.Crop,
                           modifier =
                             Modifier.fillMaxSize().graphicsLayer {
-                              scaleX = scale
-                              scaleY = scale
+                              scaleX = tileScale
+                              scaleY = tileScale
                             },
                         )
 
@@ -572,7 +593,7 @@ fun TelegramStyleAttachSheet(
                     }
 
                     if (isLoadingMoreGallery) {
-                      item(key = "gallery_loading_more", span = { GridItemSpan(3) }) {
+                      item(key = "gallery_loading_more", span = { GridItemSpan(maxLineSpan) }) {
                         Box(
                           modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
                           contentAlignment = Alignment.Center,

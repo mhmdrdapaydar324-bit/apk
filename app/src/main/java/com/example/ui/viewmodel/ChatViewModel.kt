@@ -531,7 +531,7 @@ class ChatViewModel(
 
         // Step 3: Let the NavHost slide transition finish cleanly when messages are already on screen.
         if (_uiState.value.messages.isNotEmpty()) {
-          delay(160L)
+          delay(if (com.example.CardinalApplication.isLowRamProfile) 60L else 160L)
         }
 
         // Step 4: Parallelize lean chat detail (membersLimit = 1) + message sync, applying in one update.

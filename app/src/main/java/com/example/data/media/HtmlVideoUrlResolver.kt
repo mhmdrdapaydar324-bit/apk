@@ -1,0 +1,214 @@
+package com.example.data.media
+
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+
+data class ResolvedVideoUrl(
+  val directUrl: String,
+  val referer: String? = null,
+  val wasHtmlWrapper: Boolean = false,
+)
+
+/**
+ * Detects HTML wrapper pages around a direct video file (e.g.
+ * `<html><body><video><source src="https://...mp4" type="video/mp4"></video></body></html>`)
+ * and extracts the underlying streamable/downloadable media URL with an appropriate Referer header.
+ */
+object HtmlVideoUrlResolver {
+  private const val CACHE_TTL_MS = 10L * 60L * 1000L
+  private const val MAX_HTML_BYTES = 256 * 1024
+  private const val BROWSER_UA =
+    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+  private val resolvedCache = ConcurrentHashMap<String, Pair<Long, ResolvedVideoUrl>>()
+
+  private val SOURCE_TAG_REGEX =
+    Regex("<source\\b[^>]*?\\bsrc\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)'|([^\\s>]+))", RegexOption.IGNORE_CASE)
+  private val VIDEO_TAG_REGEX =
+    Regex("<video\\b[^>]*?\\bsrc\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)'|([^\\s>]+))", RegexOption.IGNORE_CASE)
+  private val OG_VIDEO_REGEX =
+    Regex(
+      "<meta\\b[^>]*?(?:property|name)\\s*=\\s*[\"'](?:og:video:secure_url|og:video:url|og:video|twitter:player:stream)[\"'][^>]*?\\bcontent\\s*=\\s*[\"']([^\"']+)[\"']",
+      RegexOption.IGNORE_CASE,
+    )
+  private val OG_VIDEO_REV_REGEX =
+    Regex(
+      "<meta\\b[^>]*?\\bcontent\\s*=\\s*[\"']([^\"']+)[\"'][^>]*?(?:property|name)\\s*=\\s*[\"'](?:og:video:secure_url|og:video:url|og:video|twitter:player:stream)[\"']",
+      RegexOption.IGNORE_CASE,
+    )
+  private val DIRECT_MEDIA_REGEX =
+    Regex("https?://[^\\s\"'<>]+?\\.(?:mp4|webm|mkv|mov|m4v|m3u8)(?:\\?[^\\s\"'<>]*)?", RegexOption.IGNORE_CASE)
+
+  fun looksLikeHtml(bytes: ByteArray, length: Int = bytes.size): Boolean {
+    if (length <= 0) return false
+    val cap = minOf(length, 512)
+    val head = String(bytes, 0, cap, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n').lowercase()
+    return head.startsWith("<!doctype") ||
+      head.startsWith("<html") ||
+      head.startsWith("<head") ||
+      head.startsWith("<body") ||
+      head.startsWith("<video")
+  }
+
+  fun isHtmlContentType(contentType: String?): Boolean {
+    val ct = contentType?.lowercase() ?: return false
+    return ct.contains("text/html") || ct.contains("application/xhtml")
+  }
+
+  fun extractDirectVideoUrl(html: String, baseUrl: String): String? {
+    if (html.isBlank()) return null
+    val base = baseUrl.toHttpUrlOrNull()
+
+    fun normalize(raw: String?): String? {
+      val trimmed =
+        raw?.trim()
+          ?.replace("&amp;", "&")
+          ?.replace("&#x2F;", "/")
+          ?.replace("&#47;", "/")
+          ?.takeIf { it.isNotBlank() }
+          ?: return null
+      val resolved =
+        if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+          trimmed
+        } else if (trimmed.startsWith("//")) {
+          "${base?.scheme ?: "https"}:$trimmed"
+        } else {
+          base?.resolve(trimmed)?.toString() ?: return null
+        }
+      return resolved.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+    }
+
+    SOURCE_TAG_REGEX.find(html)?.let { m ->
+      val cand = m.groupValues[1].ifBlank { m.groupValues[2] }.ifBlank { m.groupValues[3] }
+      normalize(cand)?.let { return it }
+    }
+    VIDEO_TAG_REGEX.find(html)?.let { m ->
+      val cand = m.groupValues[1].ifBlank { m.groupValues[2] }.ifBlank { m.groupValues[3] }
+      normalize(cand)?.let { return it }
+    }
+    OG_VIDEO_REGEX.find(html)?.let { m ->
+      normalize(m.groupValues[1])?.let { return it }
+    }
+    OG_VIDEO_REV_REGEX.find(html)?.let { m ->
+      normalize(m.groupValues[1])?.let { return it }
+    }
+    DIRECT_MEDIA_REGEX.find(html)?.let { m ->
+      normalize(m.value)?.let { return it }
+    }
+    return null
+  }
+
+  fun originForUrl(url: String?): String? {
+    val http = url?.toHttpUrlOrNull() ?: return null
+    val portPart =
+      if ((http.scheme == "https" && http.port == 443) || (http.scheme == "http" && http.port == 80)) {
+        ""
+      } else {
+        ":${http.port}"
+      }
+    return "${http.scheme}://${http.host}$portPart"
+  }
+
+  suspend fun resolveIfNeeded(
+    url: String,
+    baseClient: OkHttpClient,
+    maxHops: Int = 2,
+  ): ResolvedVideoUrl = withContext(Dispatchers.IO) {
+    if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) {
+      return@withContext ResolvedVideoUrl(url)
+    }
+
+    val now = System.currentTimeMillis()
+    resolvedCache[url]?.let { (ts, cached) ->
+      if (now - ts < CACHE_TTL_MS) return@withContext cached
+    }
+
+    val probeClient =
+      baseClient
+        .newBuilder()
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    var currentUrl = url
+    var referer: String? = null
+    var wasWrapper = false
+
+    for (hop in 0 until maxHops) {
+      val req =
+        Request.Builder()
+          .url(currentUrl)
+          .header("User-Agent", BROWSER_UA)
+          .header("Accept", "*/*")
+          .header("Accept-Encoding", "identity")
+          .header("Range", "bytes=0-32767")
+          .apply {
+            if (!referer.isNullOrBlank()) header("Referer", referer)
+          }
+          .build()
+
+      val next =
+        runCatching {
+          probeClient.newCall(req).execute().use { res ->
+            val finalUrl = res.request.url.toString()
+            val ct = res.header("Content-Type")
+            val isHtmlHeader = isHtmlContentType(ct)
+            val isVideoHeader = ct?.lowercase()?.let {
+              it.startsWith("video/") || it.contains("octet-stream") || it.contains("mpegurl")
+            } == true
+
+            if (isVideoHeader && !isHtmlHeader) {
+              return@use ResolvedVideoUrl(finalUrl, referer, wasWrapper)
+            }
+
+            val body = res.body ?: return@use null
+            val bytes = ByteArray(minOf(MAX_HTML_BYTES, 64 * 1024))
+            var read = 0
+            body.byteStream().use { ins ->
+              while (read < bytes.size) {
+                val n = ins.read(bytes, read, bytes.size - read)
+                if (n <= 0) break
+                read += n
+              }
+            }
+            if (!isHtmlHeader && !looksLikeHtml(bytes, read)) {
+              return@use ResolvedVideoUrl(finalUrl, referer, wasWrapper)
+            }
+
+            val html = String(bytes, 0, read, Charsets.UTF_8)
+            val extracted = extractDirectVideoUrl(html, finalUrl)
+            if (extracted != null && extracted != finalUrl) {
+              wasWrapper = true
+              ResolvedVideoUrl(extracted, finalUrl, true)
+            } else {
+              ResolvedVideoUrl(finalUrl, referer, wasWrapper)
+            }
+          }
+        }.getOrNull()
+
+      if (next == null) break
+      if (next.wasHtmlWrapper && next.directUrl != currentUrl) {
+        referer = next.referer ?: currentUrl
+        currentUrl = next.directUrl
+        wasWrapper = true
+        // If extracted URL already ends with a video extension, no need for another probe hop
+        if (DIRECT_MEDIA_REGEX.matches(currentUrl)) break
+      } else {
+        currentUrl = next.directUrl
+        break
+      }
+    }
+
+    val result = ResolvedVideoUrl(currentUrl, referer ?: if (wasWrapper) url else null, wasWrapper)
+    resolvedCache[url] = now to result
+    result
+  }
+}

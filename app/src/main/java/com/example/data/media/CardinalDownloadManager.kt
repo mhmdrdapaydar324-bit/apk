@@ -26,9 +26,12 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -228,6 +231,15 @@ class CardinalDownloadManager(
     return recordsByUrl[resolved] ?: recordsByUrl[url]
   }
 
+  /** Observes only the downloaded record for a specific URL so unrelated media cards don't recompose. */
+  fun observeRecord(url: String?): kotlinx.coroutines.flow.Flow<DownloadedFileRecord?> {
+    if (url.isNullOrBlank()) return kotlinx.coroutines.flow.flowOf(null)
+    val resolved = Formatters.resolveMediaUrl(url) ?: url
+    return recordsFlow
+      .map { recordsByUrl[resolved] ?: recordsByUrl[url] }
+      .distinctUntilChanged()
+  }
+
   fun registerPreDownloadedFile(
     url: String,
     sourceFile: File,
@@ -285,7 +297,17 @@ class CardinalDownloadManager(
     }
 
     recordsByUrl[resolvedUrl]?.let { existing ->
-      if (File(existing.localPath).exists() && File(existing.localPath).length() > 0L) {
+      val existingFile = File(existing.localPath)
+      val isBadHtmlVideo =
+        category == DownloadCategory.VIDEO &&
+          existingFile.exists() &&
+          existingFile.length() in 1L..8191L &&
+          runCatching {
+            val head = ByteArray(minOf(512, existingFile.length().toInt()))
+            val n = existingFile.inputStream().use { it.read(head) }
+            HtmlVideoUrlResolver.looksLikeHtml(head, n)
+          }.getOrDefault(false)
+      if (!isBadHtmlVideo && existingFile.exists() && existingFile.length() > 0L) {
         val completed = DownloadState.Completed(existing)
         _activeTasksFlow.update { it + (resolvedUrl to completed) }
         return@withContext completed
@@ -307,132 +329,292 @@ class CardinalDownloadManager(
 
     _activeTasksFlow.update { it + (resolvedUrl to DownloadState.Downloading(0f, 0L, -1L)) }
 
-    val request =
-      Request.Builder()
-        .url(resolvedUrl)
-        .header(
-          "User-Agent",
-          "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
-        )
+    val downloadClient =
+      client
+        .newBuilder()
+        .connectTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .followRedirects(true)
+        .followSslRedirects(true)
         .build()
 
-    val call = client.newCall(request)
-    activeCalls[resolvedUrl] = call
+    val maxAttempts = 4
+    val retryDelaysMs = longArrayOf(1200L, 2500L, 4000L)
+    var lastErrorMsg = "دانلود ناموفق بود؛ اتصال اینترنت را بررسی کنید."
+    var lastHeaderMime: String? = null
+    var userCanceled = false
+    var currentUrl = resolvedUrl
+    var currentReferer: String? = null
+    var htmlHops = 0
+    var attempt = 0
 
     try {
-      val response =
-        suspendCancellableCoroutine { cont ->
-          cont.invokeOnCancellation { runCatching { call.cancel() } }
-          try {
-            val res = call.execute()
-            cont.resume(res)
-          } catch (e: Throwable) {
-            if (cont.isActive) cont.resume(null)
+      while (attempt < maxAttempts) {
+        attempt++
+        if (!_activeTasksFlow.value.containsKey(resolvedUrl)) {
+          userCanceled = true
+          break
+        }
+        val existingLen = if (partFile.exists()) partFile.length().coerceAtLeast(0L) else 0L
+        val reqBuilder =
+          Request.Builder()
+            .url(currentUrl)
+            .header(
+              "User-Agent",
+              "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+            )
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity")
+            .header("Connection", "keep-alive")
+        if (!currentReferer.isNullOrBlank()) {
+          reqBuilder.header("Referer", currentReferer!!)
+          HtmlVideoUrlResolver.originForUrl(currentReferer)?.let { origin ->
+            reqBuilder.header("Origin", origin)
           }
         }
-
-      if (response == null) {
-        runCatching { partFile.delete() }
-        val state =
-          if (call.isCanceled()) DownloadState.Idle
-          else DownloadState.Failed("دانلود ناموفق بود؛ اتصال اینترنت را بررسی کنید.")
-        _activeTasksFlow.update {
-          if (state is DownloadState.Idle) it - resolvedUrl else it + (resolvedUrl to state)
+        if (existingLen > 0L) {
+          reqBuilder.header("Range", "bytes=$existingLen-")
         }
-        return@withContext state
-      }
 
-      response.use { res ->
-        if (!res.isSuccessful) {
-          runCatching { partFile.delete() }
-          val fail = DownloadState.Failed("خطای سرور (${Formatters.formatInt(res.code)}) هنگام دانلود.")
-          _activeTasksFlow.update { it + (resolvedUrl to fail) }
-          return@withContext fail
-        }
-        val body = res.body
-        if (body == null) {
-          val fail = DownloadState.Failed("پاسخ سرور خالی بود.")
-          _activeTasksFlow.update { it + (resolvedUrl to fail) }
-          return@withContext fail
-        }
-        val total = body.contentLength()
-        val buf = ByteArray(32 * 1024)
-        var readTotal = 0L
-        var lastEmitMs = 0L
-        var lastPct = -1
+        val call = downloadClient.newCall(reqBuilder.build())
+        activeCalls[resolvedUrl] = call
 
-        body.byteStream().use { src ->
-          FileOutputStream(partFile).use { dst ->
-            while (true) {
-              if (call.isCanceled()) {
-                partFile.delete()
-                _activeTasksFlow.update { it - resolvedUrl }
-                return@withContext DownloadState.Idle
+        val response =
+          suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            try {
+              val res = call.execute()
+              cont.resume(res)
+            } catch (_: Throwable) {
+              if (cont.isActive) cont.resume(null)
+            }
+          }
+
+        if (call.isCanceled()) {
+          userCanceled = true
+          break
+        }
+
+        if (response == null) {
+          lastErrorMsg = "سرور دیر پاسخ داد؛ اتصال اینترنت را بررسی کنید."
+          if (attempt < maxAttempts) {
+            delay(retryDelaysMs.getOrElse(attempt - 1) { 4000L })
+            continue
+          }
+          break
+        }
+
+        var attemptSucceeded = false
+        var shouldRetry = false
+        var followedHtmlHop = false
+        response.use { res ->
+          val code = res.code
+          if (!res.isSuccessful && code != 206) {
+            if (code in setOf(408, 429, 500, 502, 503, 504) && attempt < maxAttempts) {
+              lastErrorMsg = "خطای موقت سرور (${Formatters.formatInt(code)}) هنگام دانلود."
+              shouldRetry = true
+              return@use
+            }
+            if (code == 416 && existingLen > 0L && attempt < maxAttempts) {
+              // Range mismatch: clear partial file and retry from 0
+              runCatching { partFile.delete() }
+              shouldRetry = true
+              return@use
+            }
+            lastErrorMsg = "خطای سرور (${Formatters.formatInt(code)}) هنگام دانلود."
+            return@use
+          }
+
+          val body = res.body
+          if (body == null) {
+            lastErrorMsg = "پاسخ سرور خالی بود."
+            shouldRetry = attempt < maxAttempts
+            return@use
+          }
+
+          val isPartial = code == 206 && existingLen > 0L
+          val baseOffset = if (isPartial) existingLen else 0L
+          val total =
+            if (isPartial) {
+              val rangeTotal =
+                res.header("Content-Range")
+                  ?.substringAfter('/', "")
+                  ?.trim()
+                  ?.toLongOrNull()
+              rangeTotal ?: if (body.contentLength() > 0L) baseOffset + body.contentLength() else -1L
+            } else {
+              body.contentLength()
+            }
+
+          val rawContentType = res.header("Content-Type")
+          lastHeaderMime = rawContentType?.substringBefore(';')?.trim()?.takeIf { it.isNotBlank() }
+
+          fun tryFollowHtmlWrapper(initialBytes: ByteArray, initialLen: Int, src: java.io.InputStream): Boolean {
+            if (category != DownloadCategory.VIDEO || htmlHops >= 2) return false
+            val maxHtmlBytes = 256 * 1024
+            val baos = java.io.ByteArrayOutputStream(maxOf(initialLen, 4096))
+            if (initialLen > 0) baos.write(initialBytes, 0, initialLen)
+            val tmp = ByteArray(16 * 1024)
+            while (baos.size() < maxHtmlBytes) {
+              val n = src.read(tmp)
+              if (n <= 0) break
+              val remain = maxHtmlBytes - baos.size()
+              baos.write(tmp, 0, minOf(n, remain))
+            }
+            val html = baos.toString(Charsets.UTF_8.name())
+            val finalReqUrl = res.request.url.toString()
+            val extracted = HtmlVideoUrlResolver.extractDirectVideoUrl(html, finalReqUrl)
+            if (extracted != null && extracted != finalReqUrl) {
+              currentReferer = finalReqUrl
+              currentUrl = extracted
+              htmlHops++
+              runCatching { partFile.delete() }
+              followedHtmlHop = true
+              return true
+            }
+            lastErrorMsg = "لینک ویدیو یک صفحه وب است و آدرس مستقیم ویدیو پیدا نشد."
+            return false
+          }
+
+          val buf = ByteArray(32 * 1024)
+          var readTotal = baseOffset
+          var lastEmitMs = 0L
+          var lastPct = -1
+
+          try {
+            body.byteStream().use { src ->
+              if (category == DownloadCategory.VIDEO && !isPartial && htmlHops < 2 && HtmlVideoUrlResolver.isHtmlContentType(rawContentType)) {
+                tryFollowHtmlWrapper(ByteArray(0), 0, src)
+                return@use
               }
-              val read = src.read(buf)
-              if (read <= 0) break
-              dst.write(buf, 0, read)
-              readTotal += read
-              val now = SystemClock.elapsedRealtime()
-              val frac = if (total > 0L) (readTotal.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
-              val pct = (frac * 100f).toInt()
-              if (now - lastEmitMs >= 80L || pct != lastPct && pct == 100) {
-                lastEmitMs = now
-                lastPct = pct
-                _activeTasksFlow.update {
-                  it + (resolvedUrl to DownloadState.Downloading(frac, readTotal, total))
+
+              FileOutputStream(partFile, isPartial).use { dst ->
+                while (true) {
+                  if (call.isCanceled()) {
+                    userCanceled = true
+                    return@use
+                  }
+                  val read = src.read(buf)
+                  if (read <= 0) break
+                  if (
+                    category == DownloadCategory.VIDEO &&
+                      !isPartial &&
+                      readTotal == 0L &&
+                      htmlHops < 2 &&
+                      HtmlVideoUrlResolver.looksLikeHtml(buf, read)
+                  ) {
+                    dst.close()
+                    runCatching { partFile.delete() }
+                    tryFollowHtmlWrapper(buf, read, src)
+                    return@use
+                  }
+                  dst.write(buf, 0, read)
+                  readTotal += read
+                  val now = SystemClock.elapsedRealtime()
+                  val frac = if (total > 0L) (readTotal.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                  val pct = (frac * 100f).toInt()
+                  if (now - lastEmitMs >= 80L || (pct != lastPct && pct == 100)) {
+                    lastEmitMs = now
+                    lastPct = pct
+                    _activeTasksFlow.update {
+                      it + (resolvedUrl to DownloadState.Downloading(frac, readTotal, total))
+                    }
+                  }
                 }
+                dst.flush()
               }
             }
-            dst.flush()
+          } catch (ioErr: Throwable) {
+            if (call.isCanceled()) {
+              userCanceled = true
+              return@use
+            }
+            lastErrorMsg = "ارتباط با سرور قطع شد؛ دوباره تلاش کنید."
+            shouldRetry = attempt < maxAttempts
+            return@use
           }
+
+          if (userCanceled || followedHtmlHop) return@use
+          if (category == DownloadCategory.VIDEO && HtmlVideoUrlResolver.isHtmlContentType(rawContentType)) {
+            runCatching { partFile.delete() }
+            return@use
+          }
+
+          if (partFile.length() <= 0L || (total > 0L && readTotal != total)) {
+            if (partFile.length() <= 0L && readTotal <= 0L) {
+              lastErrorMsg = "فایل دانلودشده خالی بود."
+            } else {
+              lastErrorMsg = "دانلود ناقص بود. لطفاً دوباره تلاش کنید."
+            }
+            shouldRetry = attempt < maxAttempts
+            return@use
+          }
+
+          attemptSucceeded = true
         }
 
-        if (partFile.length() <= 0L || (total > 0L && readTotal != total)) {
-          partFile.delete()
-          val failMsg =
-            if (partFile.length() <= 0L && readTotal <= 0L) "فایل دانلودشده خالی بود."
-            else "دانلود ناقص بود. لطفاً دوباره تلاش کنید."
-          val fail = DownloadState.Failed(failMsg)
-          _activeTasksFlow.update { it + (resolvedUrl to fail) }
-          return@withContext fail
+        if (userCanceled) break
+        if (followedHtmlHop) {
+          attempt = (attempt - 1).coerceAtLeast(0)
+          continue
         }
+        if (attemptSucceeded) {
+          if (finalFile.exists()) finalFile.delete()
+          if (!partFile.renameTo(finalFile)) {
+            partFile.copyTo(finalFile, overwrite = true)
+            partFile.delete()
+          }
 
-        if (finalFile.exists()) finalFile.delete()
-        if (!partFile.renameTo(finalFile)) {
-          partFile.copyTo(finalFile, overwrite = true)
-          partFile.delete()
+          val ext = cleanName.substringAfterLast('.', "").lowercase(Locale.US)
+          val safeHeaderMime =
+            lastHeaderMime?.takeIf {
+              it != "application/octet-stream" && !HtmlVideoUrlResolver.isHtmlContentType(it)
+            }
+          val resolvedMime =
+            mimeType?.takeIf { it.isNotBlank() }
+              ?: safeHeaderMime
+              ?: PomfUploadService.guessMimeType(ext)
+              ?: defaultMime(category)
+
+          val record =
+            DownloadedFileRecord(
+              id = id,
+              url = resolvedUrl,
+              localPath = finalFile.absolutePath,
+              fileName = cleanName,
+              mimeType = resolvedMime,
+              category = category,
+              sizeBytes = finalFile.length(),
+              downloadedAtMs = System.currentTimeMillis(),
+              chatTitle = chatTitle,
+            )
+          upsertRecord(record)
+          val completed = DownloadState.Completed(record)
+          _activeTasksFlow.update { it + (resolvedUrl to completed) }
+          return@withContext completed
         }
-
-        val headerMime = res.header("Content-Type")?.substringBefore(';')?.trim()?.takeIf { it.isNotBlank() }
-        val ext = cleanName.substringAfterLast('.', "").lowercase(Locale.US)
-        val resolvedMime =
-          mimeType?.takeIf { it.isNotBlank() }
-            ?: headerMime?.takeIf { it != "application/octet-stream" }
-            ?: PomfUploadService.guessMimeType(ext)
-            ?: defaultMime(category)
-
-        val record =
-          DownloadedFileRecord(
-            id = id,
-            url = resolvedUrl,
-            localPath = finalFile.absolutePath,
-            fileName = cleanName,
-            mimeType = resolvedMime,
-            category = category,
-            sizeBytes = finalFile.length(),
-            downloadedAtMs = System.currentTimeMillis(),
-            chatTitle = chatTitle,
-          )
-        upsertRecord(record)
-        val completed = DownloadState.Completed(record)
-        _activeTasksFlow.update { it + (resolvedUrl to completed) }
-        return@withContext completed
+        if (shouldRetry && attempt < maxAttempts) {
+          delay(retryDelaysMs.getOrElse(attempt - 1) { 4000L })
+          continue
+        }
+        break
       }
+
+      runCatching { partFile.delete() }
+      if (userCanceled) {
+        _activeTasksFlow.update { it - resolvedUrl }
+        return@withContext DownloadState.Idle
+      }
+      val fail = DownloadState.Failed(lastErrorMsg)
+      _activeTasksFlow.update { it + (resolvedUrl to fail) }
+      return@withContext fail
     } catch (e: Throwable) {
       runCatching { partFile.delete() }
       val state =
-        if (call.isCanceled()) DownloadState.Idle
+        if (userCanceled) DownloadState.Idle
         else DownloadState.Failed("خطا در دانلود فایل: ${e.localizedMessage ?: "نامشخص"}")
       _activeTasksFlow.update {
         if (state is DownloadState.Idle) it - resolvedUrl else it + (resolvedUrl to state)
@@ -445,8 +627,8 @@ class CardinalDownloadManager(
 
   fun cancelDownload(url: String) {
     val resolvedUrl = Formatters.resolveMediaUrl(url) ?: url
-    activeCalls.remove(resolvedUrl)?.let { runCatching { it.cancel() } }
     _activeTasksFlow.update { it - resolvedUrl }
+    activeCalls.remove(resolvedUrl)?.let { runCatching { it.cancel() } }
   }
 
   fun openDownloadedFile(context: Context, record: DownloadedFileRecord) {

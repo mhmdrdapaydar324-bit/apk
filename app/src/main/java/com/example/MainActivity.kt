@@ -640,47 +640,43 @@ private fun CardinalMainNav(
     startDestination = "home",
     enterTransition = {
       if (CardinalApplication.isLowRamProfile) {
-        fadeIn(animationSpec = tween(160))
+        EnterTransition.None
       } else {
         slideIntoContainer(
           towards = AnimatedContentTransitionScope.SlideDirection.Start,
-          animationSpec = tween(145, easing = FastOutSlowInEasing),
+          animationSpec = tween(130, easing = FastOutSlowInEasing),
         )
       }
     },
     exitTransition = {
       if (CardinalApplication.isLowRamProfile) {
-        fadeOut(animationSpec = tween(120))
+        ExitTransition.None
       } else {
         slideOutOfContainer(
           towards = AnimatedContentTransitionScope.SlideDirection.Start,
-          animationSpec = tween(145, easing = FastOutSlowInEasing),
+          animationSpec = tween(130, easing = FastOutSlowInEasing),
           targetOffset = { it / 4 },
         )
       }
     },
     popEnterTransition = {
-      if (skipNextPopTransition) {
+      if (skipNextPopTransition || CardinalApplication.isLowRamProfile) {
         EnterTransition.None
-      } else if (CardinalApplication.isLowRamProfile) {
-        fadeIn(animationSpec = tween(160))
       } else {
         slideIntoContainer(
           towards = AnimatedContentTransitionScope.SlideDirection.End,
-          animationSpec = tween(135, easing = FastOutSlowInEasing),
+          animationSpec = tween(125, easing = FastOutSlowInEasing),
           initialOffset = { it / 4 },
         )
       }
     },
     popExitTransition = {
-      if (skipNextPopTransition) {
+      if (skipNextPopTransition || CardinalApplication.isLowRamProfile) {
         ExitTransition.None
-      } else if (CardinalApplication.isLowRamProfile) {
-        fadeOut(animationSpec = tween(120))
       } else {
         slideOutOfContainer(
           towards = AnimatedContentTransitionScope.SlideDirection.End,
-          animationSpec = tween(135, easing = FastOutSlowInEasing),
+          animationSpec = tween(125, easing = FastOutSlowInEasing),
         )
       }
     },
