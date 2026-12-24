@@ -4,7 +4,7 @@ import com.example.data.model.AdDto
 
 sealed interface ParsedTarget {
   data class Mention(val handle: String, val postId: Long? = null) : ParsedTarget
-  data class Invite(val code: String) : ParsedTarget
+  data class Invite(val code: String, val postId: Long = 0L) : ParsedTarget
   data class External(val url: String) : ParsedTarget
 }
 
@@ -18,11 +18,11 @@ object AdTargetParser {
   private val BARE_MENTION_POST_REGEX =
     Regex("""^@([A-Za-z][A-Za-z0-9_]{1,31})(?:/(\d+))?$""", RegexOption.IGNORE_CASE)
   private val INVITE_PARAM_REGEX =
-    Regex("""(?:[#?&]join=|/chats/invite/)([A-Za-z0-9_-]{4,128})""", RegexOption.IGNORE_CASE)
+    Regex("""(?:[#?&]join=|(?:/chats)?/invite/)([A-Za-z0-9_-]{4,128})(?:/(\d+))?""", RegexOption.IGNORE_CASE)
   private val INVITE_TME_PLUS_REGEX =
-    Regex("""(?:https?://)?t\.me/\+([A-Za-z0-9_-]{4,128})""", RegexOption.IGNORE_CASE)
+    Regex("""(?:https?://)?t\.me/\+([A-Za-z0-9_-]{4,128})(?:/(\d+))?""", RegexOption.IGNORE_CASE)
   private val BARE_JOIN_REGEX =
-    Regex("""^join=([A-Za-z0-9_-]{4,128})""", RegexOption.IGNORE_CASE)
+    Regex("""^join=([A-Za-z0-9_-]{4,128})(?:/(\d+))?""", RegexOption.IGNORE_CASE)
 
   fun trimTrailingPunctuation(raw: String): String =
     raw.trim().trimEnd(*TRAILING_PUNCT_CHARS)
@@ -36,6 +36,8 @@ object AdTargetParser {
     return trimmed
       .substringAfter("#join=", missingDelimiterValue = trimmed)
       .substringAfter("?join=", missingDelimiterValue = trimmed)
+      .substringAfter("&join=", missingDelimiterValue = trimmed)
+      .substringBefore('/')
       .substringBefore('&')
       .substringBefore('#')
       .trimEnd(*TRAILING_PUNCT_CHARS)
@@ -49,13 +51,13 @@ object AdTargetParser {
     val inviteRaw = ad.targetInviteCode?.trim()?.takeIf { it.isNotBlank() }
     val invite = inviteRaw?.let { extractInviteCode(it) }?.takeIf { it.isNotBlank() }
     if (kind == "invite" && invite != null) {
-      return ParsedTarget.Invite(invite)
+      return ParsedTarget.Invite(invite, ad.targetPostId?.takeIf { it > 0L } ?: 0L)
     }
     if ((kind == "mention" || kind == "channel_post" || kind == "username") && handle != null) {
       return ParsedTarget.Mention(handle, ad.targetPostId?.takeIf { it > 0L })
     }
     if (invite != null) {
-      return ParsedTarget.Invite(invite)
+      return ParsedTarget.Invite(invite, ad.targetPostId?.takeIf { it > 0L } ?: 0L)
     }
     if (handle != null) {
       return ParsedTarget.Mention(handle, ad.targetPostId?.takeIf { it > 0L })
@@ -69,15 +71,18 @@ object AdTargetParser {
 
     INVITE_PARAM_REGEX.find(trimmed)?.let { m ->
       val code = trimTrailingPunctuation(m.groupValues[1])
-      if (code.isNotEmpty()) return ParsedTarget.Invite(code)
+      val postId = m.groupValues.getOrNull(2)?.toLongOrNull()?.takeIf { it > 0L } ?: 0L
+      if (code.isNotEmpty()) return ParsedTarget.Invite(code, postId)
     }
     INVITE_TME_PLUS_REGEX.find(trimmed)?.let { m ->
       val code = trimTrailingPunctuation(m.groupValues[1])
-      if (code.isNotEmpty()) return ParsedTarget.Invite(code)
+      val postId = m.groupValues.getOrNull(2)?.toLongOrNull()?.takeIf { it > 0L } ?: 0L
+      if (code.isNotEmpty()) return ParsedTarget.Invite(code, postId)
     }
     BARE_JOIN_REGEX.find(trimmed)?.let { m ->
       val code = trimTrailingPunctuation(m.groupValues[1])
-      if (code.isNotEmpty()) return ParsedTarget.Invite(code)
+      val postId = m.groupValues.getOrNull(2)?.toLongOrNull()?.takeIf { it > 0L } ?: 0L
+      if (code.isNotEmpty()) return ParsedTarget.Invite(code, postId)
     }
     POST_PERMALINK_REGEX.find(trimmed)?.let { m ->
       return ParsedTarget.Mention(

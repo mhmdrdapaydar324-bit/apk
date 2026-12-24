@@ -126,6 +126,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import com.example.CardinalApplication
+import com.example.data.local.DownloadPreferences
+import com.example.data.media.DownloadState
+import com.example.data.media.DownloadedFileRecord
 import com.example.data.media.GifItem
 import com.example.data.media.RecordedVoiceFile
 import com.example.data.media.VoiceRecorderManager
@@ -266,6 +269,37 @@ fun ChatDetailScreen(
 
   val recentEmojis by mainViewModel.recentEmojis.collectAsStateWithLifecycle()
   val appForEmojiPrefs = remember(context) { context.applicationContext as CardinalApplication }
+  val downloadRecordsList by appForEmojiPrefs.downloadManager.recordsFlow.collectAsStateWithLifecycle()
+  val recordsByUrlMap =
+    remember(downloadRecordsList) {
+      val map = HashMap<String, DownloadedFileRecord>(downloadRecordsList.size * 2)
+      for (rec in downloadRecordsList) {
+        val norm = Formatters.resolveMediaUrl(rec.url) ?: rec.url
+        if (!map.containsKey(norm)) map[norm] = rec
+      }
+      map
+    }
+  val activeDownloadTasks by appForEmojiPrefs.downloadManager.activeTasksFlow.collectAsStateWithLifecycle()
+  val savedGifsList by appForEmojiPrefs.gifRepository.savedGifsFlow.collectAsStateWithLifecycle()
+  val savedGifUrlsSet = remember(savedGifsList) { savedGifsList.mapTo(HashSet()) { it.url } }
+  val screenDownloadPrefs by
+    appForEmojiPrefs.repository.prefs.downloadPreferencesFlow.collectAsStateWithLifecycle(
+      initialValue = DownloadPreferences()
+    )
+  val callManager = appForEmojiPrefs.callManager
+  val callUiState by callManager.state.collectAsStateWithLifecycle()
+  var pendingCallAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+  val callPermLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+      val hasAudio = results[Manifest.permission.RECORD_AUDIO] == true ||
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+      if (hasAudio) {
+        pendingCallAction?.invoke()
+      } else {
+        Toast.makeText(context, "برای برقراری تماس دسترسی به میکروفون لازم است.", Toast.LENGTH_SHORT).show()
+      }
+      pendingCallAction = null
+    }
   val savedEmojiTrayModeStr by
     appForEmojiPrefs.repository.prefs.emojiTrayModeFlow.collectAsStateWithLifecycle(
       initialValue = "emoji"
@@ -1278,6 +1312,107 @@ fun ChatDetailScreen(
                   }
 
                   if (!state.isPreview) {
+                    val activeCallHere = callUiState.activeChatCalls[effectiveChatId]
+                    val chatObj = chat
+                    if (chatObj != null && !isSaved && !isSupportBot && effectiveChatId > 0L) {
+                      val launchCallWithPerms: (Boolean, () -> Unit) -> Unit = { needVideo, action ->
+                        val hasAudio =
+                          ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                            PackageManager.PERMISSION_GRANTED
+                        val hasCam =
+                          !needVideo ||
+                            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                              PackageManager.PERMISSION_GRANTED
+                        if (hasAudio && hasCam) {
+                          action()
+                        } else {
+                          pendingCallAction = action
+                          val perms =
+                            if (needVideo) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+                            else arrayOf(Manifest.permission.RECORD_AUDIO)
+                          callPermLauncher.launch(perms)
+                        }
+                      }
+                      if (chatObj.type == "private") {
+                        IconButton(
+                          onClick = {
+                            launchCallWithPerms(false) {
+                              callManager.startCall(
+                                chatId = effectiveChatId,
+                                chatTitle = Formatters.chatDisplayTitle(chatObj),
+                                chatType = chatObj.type,
+                                chatAvatarUrl = chatObj.peer?.avatarUrl,
+                                callType = "voice",
+                              )
+                            }
+                          },
+                          modifier = Modifier.testTag("chat_voice_call_btn"),
+                        ) {
+                          Icon(
+                            Icons.Default.Call,
+                            contentDescription = "تماس صوتی",
+                            tint = extColors.textSecondary,
+                          )
+                        }
+                        IconButton(
+                          onClick = {
+                            launchCallWithPerms(true) {
+                              callManager.startCall(
+                                chatId = effectiveChatId,
+                                chatTitle = Formatters.chatDisplayTitle(chatObj),
+                                chatType = chatObj.type,
+                                chatAvatarUrl = chatObj.peer?.avatarUrl,
+                                callType = "video",
+                              )
+                            }
+                          },
+                          modifier = Modifier.testTag("chat_video_call_btn"),
+                        ) {
+                          Icon(
+                            Icons.Default.Videocam,
+                            contentDescription = "تماس تصویری",
+                            tint = extColors.textSecondary,
+                          )
+                        }
+                      } else if (
+                        chatObj.type == "group" ||
+                          (chatObj.type == "channel" &&
+                            (chatObj.myRole == "owner" || chatObj.myRole == "admin" || activeCallHere != null))
+                      ) {
+                        IconButton(
+                          onClick = {
+                            launchCallWithPerms(false) {
+                              if (activeCallHere != null) {
+                                callManager.joinCall(
+                                  callId = activeCallHere.id,
+                                  chatId = effectiveChatId,
+                                  chatTitle = Formatters.chatDisplayTitle(chatObj),
+                                  chatType = chatObj.type,
+                                  chatAvatarUrl = chatObj.avatarUrl,
+                                  callType = activeCallHere.callType,
+                                  startVideo = false,
+                                )
+                              } else {
+                                callManager.startCall(
+                                  chatId = effectiveChatId,
+                                  chatTitle = Formatters.chatDisplayTitle(chatObj),
+                                  chatType = chatObj.type,
+                                  chatAvatarUrl = chatObj.avatarUrl,
+                                  callType = "voice",
+                                )
+                              }
+                            }
+                          },
+                          modifier = Modifier.testTag("chat_group_call_btn"),
+                        ) {
+                          Icon(
+                            Icons.Default.RecordVoiceOver,
+                            contentDescription = if (chatObj.type == "channel") "پخش زنده کانال" else "چت صوتی گروه",
+                            tint = if (activeCallHere != null) Color(0xFF10B981) else extColors.textSecondary,
+                          )
+                        }
+                      }
+                    }
                     IconButton(
                       onClick = {
                         showSearchBar = true
@@ -1458,6 +1593,38 @@ fun ChatDetailScreen(
           }
 
           HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
+
+          val liveCallForChat = callUiState.activeChatCalls[effectiveChatId]
+          if (
+            liveCallForChat != null &&
+              (!callUiState.isInCall || callUiState.callId != liveCallForChat.id)
+          ) {
+            LiveChatCallBanner(
+              call = liveCallForChat,
+              onJoinClick = {
+                val hasAudio =
+                  ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                val doJoin = {
+                  callManager.joinCall(
+                    callId = liveCallForChat.id,
+                    chatId = effectiveChatId,
+                    chatTitle = chat?.let { Formatters.chatDisplayTitle(it) } ?: liveCallForChat.chatTitle,
+                    chatType = chat?.type ?: liveCallForChat.chatType,
+                    chatAvatarUrl = chat?.avatarUrl ?: liveCallForChat.chatAvatarUrl,
+                    callType = liveCallForChat.callType,
+                    startVideo = false,
+                  )
+                }
+                if (hasAudio) {
+                  doJoin()
+                } else {
+                  pendingCallAction = doJoin
+                  callPermLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                }
+              },
+            )
+          }
 
           val pinned =
             if (mainState.activeChatHasPinnedSnapshot) mainState.activeChatPinnedMessage
@@ -2233,6 +2400,8 @@ fun ChatDetailScreen(
         val edgeScrollZonePx = remember(density) { with(density) { 64.dp.toPx() } }
         val edgeScrollStepPx = remember(density) { with(density) { 10.dp.toPx() } }
 
+        val isChatListScrolling by remember { derivedStateOf { listState.isScrollInProgress } }
+        CompositionLocalProvider(LocalIsChatScrolling provides isChatListScrolling) {
         LazyColumn(
           state = listState,
           reverseLayout = isReversed,
@@ -2500,14 +2669,15 @@ fun ChatDetailScreen(
               when (msg.messageType) {
                 "system" -> 0
                 "text" -> 1
-                "image" -> 2
-                "video" -> 3
-                "audio", "voice" -> 4
-                "file", "document" -> 5
+                "image", "image_link" -> 2
+                "video", "video_link" -> 3
+                "audio", "voice", "voice_link" -> 4
+                "file", "document", "file_link" -> 5
                 "poll" -> 6
                 "contact" -> 7
                 "sticker" -> 8
                 "deleted" -> 9
+                "gif_link" -> 11
                 else -> 10
               }
             },
@@ -2627,6 +2797,19 @@ fun ChatDetailScreen(
                 swipeReplyState = swipeReplyState,
                 swipeTriggerPx = swipeTriggerPx,
                 pendingUpload = pendingUploads[msg.id],
+                downloadedRecordOverride =
+                  msg.media?.url?.let { raw ->
+                    recordsByUrlMap[Formatters.resolveMediaUrl(raw) ?: raw]
+                  },
+                downloadTaskStateOverride =
+                  msg.media?.url?.let { raw ->
+                    activeDownloadTasks[Formatters.resolveMediaUrl(raw) ?: raw]
+                  },
+                isGifSavedOverride =
+                  msg.media?.url?.let { raw ->
+                    (Formatters.resolveMediaUrl(raw) ?: raw) in savedGifUrlsSet
+                  } == true,
+                downloadPrefsOverride = screenDownloadPrefs,
                 actions = bubbleActions,
               )
             }
@@ -2656,6 +2839,7 @@ fun ChatDetailScreen(
               }
             }
           }
+        }
         }
       }
 
@@ -4209,6 +4393,10 @@ private fun MessageBubbleItem(
   swipeReplyState: SwipeReplyState,
   swipeTriggerPx: Float,
   pendingUpload: PendingMediaUploadState? = null,
+  downloadedRecordOverride: DownloadedFileRecord? = null,
+  downloadTaskStateOverride: DownloadState? = null,
+  isGifSavedOverride: Boolean = false,
+  downloadPrefsOverride: DownloadPreferences? = null,
   actions: MessageBubbleActions,
 ) {
   val extColors = LocalCardinalColors.current
@@ -4531,12 +4719,22 @@ private fun MessageBubbleItem(
                 )
           ) {
             val hasFullWidthChild =
-              pendingUpload != null ||
-                message.media != null ||
-                message.poll != null ||
-                (message.messageType == "contact" && message.contact != null) ||
-                (allowGlassMessages && GlassButtonParser.parse(message.body.orEmpty()).buttons.isNotEmpty()) ||
-                extractInviteCodesFromBody(message.body.orEmpty()).isNotEmpty()
+              remember(
+                pendingUpload != null,
+                message.media != null,
+                message.poll != null,
+                message.messageType,
+                message.contact != null,
+                allowGlassMessages,
+                message.body,
+              ) {
+                pendingUpload != null ||
+                  message.media != null ||
+                  message.poll != null ||
+                  (message.messageType == "contact" && message.contact != null) ||
+                  (allowGlassMessages && GlassButtonParser.parse(message.body.orEmpty()).buttons.isNotEmpty()) ||
+                  extractInviteCodesFromBody(message.body.orEmpty()).isNotEmpty()
+              }
             val useIntrinsicReplyWidth = message.replyTo != null && !hasFullWidthChild
             Column(
               modifier =
@@ -4750,6 +4948,11 @@ private fun MessageBubbleItem(
                 metaColor = metaColor,
                 isInOutgoingBubble = isMine,
                 messageId = message.id,
+                downloadedRecordOverride = downloadedRecordOverride,
+                downloadTaskStateOverride = downloadTaskStateOverride,
+                isGifSavedOverride = isGifSavedOverride,
+                downloadPrefsOverride = downloadPrefsOverride,
+                useHoistedState = true,
                 modifier =
                   Modifier.padding(bottom = if (!message.body.isNullOrBlank()) 6.dp else 2.dp),
               )

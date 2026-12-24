@@ -555,6 +555,7 @@ fun TelegramStyleAttachSheet(
                     val badgeColor =
                       when (rec.category) {
                         DownloadCategory.IMAGE -> Color(0xFF2AABEE)
+                        DownloadCategory.GIF -> Color(0xFFEC4899)
                         DownloadCategory.VIDEO -> Color(0xFF8B5CF6)
                         DownloadCategory.VOICE -> Color(0xFFF97316)
                         DownloadCategory.FILE -> Color(0xFF38BDF8)
@@ -562,6 +563,7 @@ fun TelegramStyleAttachSheet(
                     val badgeIcon =
                       when (rec.category) {
                         DownloadCategory.IMAGE -> Icons.Rounded.Image
+                        DownloadCategory.GIF -> Icons.Rounded.Image
                         DownloadCategory.VIDEO -> Icons.Rounded.Videocam
                         DownloadCategory.VOICE -> Icons.Rounded.MusicNote
                         DownloadCategory.FILE -> Icons.Rounded.InsertDriveFile

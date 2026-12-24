@@ -184,12 +184,14 @@ interface CardinalApiService {
 
   @GET("chats/invite/{code}")
   suspend fun previewByInvite(
-    @Path("code") code: String
+    @Path("code") code: String,
+    @Query("around_id") aroundId: Long? = null,
   ): Response<ApiEnvelope<PublicChatPreviewResponseDto>>
 
   @GET("chats/invite")
   suspend fun previewByInviteQuery(
-    @Query("code") code: String
+    @Query("code") code: String,
+    @Query("around_id") aroundId: Long? = null,
   ): Response<ApiEnvelope<PublicChatPreviewResponseDto>>
 
   @POST("chats/invite/{code}")
@@ -459,5 +461,55 @@ interface CardinalApiService {
   suspend fun deleteSavedGif(
     @Body body: DeleteGifRequest
   ): Response<ApiEnvelope<GenericActionResponseDto>>
+
+  // Pure P2P WebRTC Calls (Signaling Only)
+  @POST("chats/{id}/calls")
+  suspend fun startCall(
+    @Path("id") chatId: Long,
+    @Body body: StartCallRequest,
+  ): Response<ApiEnvelope<CallActionResponseDto>>
+
+  @GET("calls/active")
+  suspend fun getActiveCalls(): Response<ApiEnvelope<ActiveCallsResponseDto>>
+
+  @GET("chats/{id}/calls/active")
+  suspend fun getChatActiveCall(
+    @Path("id") chatId: Long
+  ): Response<ApiEnvelope<ActiveCallsResponseDto>>
+
+  @POST("calls/{id}/join")
+  suspend fun joinCall(
+    @Path("id") callId: Long,
+    @Body body: JoinCallRequest = JoinCallRequest(),
+  ): Response<ApiEnvelope<CallActionResponseDto>>
+
+  @POST("calls/{id}/decline")
+  suspend fun declineCall(
+    @Path("id") callId: Long
+  ): Response<ApiEnvelope<GenericActionResponseDto>>
+
+  @POST("calls/{id}/leave")
+  suspend fun leaveCall(
+    @Path("id") callId: Long,
+    @Body body: LeaveCallRequest = LeaveCallRequest(),
+  ): Response<ApiEnvelope<GenericActionResponseDto>>
+
+  @POST("calls/{id}/signal")
+  suspend fun sendCallSignal(
+    @Path("id") callId: Long,
+    @Body body: SendCallSignalRequest,
+  ): Response<ApiEnvelope<GenericActionResponseDto>>
+
+  @GET("calls/{id}/poll")
+  suspend fun pollCall(
+    @Path("id") callId: Long,
+    @Query("since_signal_id") sinceSignalId: Long = 0L,
+  ): Response<ApiEnvelope<CallPollResponseDto>>
+
+  @POST("calls/{id}/state")
+  suspend fun updateCallState(
+    @Path("id") callId: Long,
+    @Body body: UpdateCallStateRequest,
+  ): Response<ApiEnvelope<CallActionResponseDto>>
 }
 

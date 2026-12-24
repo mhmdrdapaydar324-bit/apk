@@ -19,6 +19,7 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.request.ErrorResult
 import coil.request.ImageRequest
+import com.example.call.CardinalCallManager
 import com.example.data.media.CardinalDownloadManager
 import com.example.data.media.CardinalGifRepository
 import com.example.data.media.PomfUploadService
@@ -58,6 +59,9 @@ class CardinalApplication : Application(), ImageLoaderFactory {
   lateinit var gifRepository: CardinalGifRepository
     private set
 
+  lateinit var callManager: CardinalCallManager
+    private set
+
   private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
   @Volatile private var isLowRamProfile: Boolean = false
@@ -76,6 +80,10 @@ class CardinalApplication : Application(), ImageLoaderFactory {
     downloadManager = CardinalDownloadManager(this)
     voicePlayerManager = VoicePlayerManager(this, downloadManager)
     gifRepository = CardinalGifRepository(this)
+    callManager = CardinalCallManager(this, repository)
+    syncEngine.setCallSyncListener { incoming, activeMap ->
+      callManager.onSyncSnapshot(incoming, activeMap)
+    }
     registerNetworkCallbackSafely()
     appScope.launch {
       runCatching {

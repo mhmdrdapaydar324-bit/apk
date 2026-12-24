@@ -1531,7 +1531,7 @@ fun HomeScreen(
       onDismiss = { showInviteDialog = false },
       onConfirm = { code ->
         showInviteDialog = false
-        viewModel.joinByInvite(code, onOpenChat)
+        viewModel.openInvitePreview(code, onAlreadyMember = onOpenChat)
       },
     )
   }

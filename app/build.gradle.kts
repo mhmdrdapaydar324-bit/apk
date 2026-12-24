@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.cardinal.mrxvkp"
     minSdk = 24
     targetSdk = 35
-    versionCode = 375
-    versionName = "3.7.5"
+    versionCode = 380
+    versionName = "3.8.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -141,6 +141,7 @@ dependencies {
   implementation(libs.okhttp)
   // implementation(libs.play.services.location)
   implementation(libs.retrofit)
+  implementation("io.getstream:stream-webrtc-android:1.3.8")
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)

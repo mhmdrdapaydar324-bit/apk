@@ -103,6 +103,7 @@ fun ProfileAndSettingsScreen(
   var showDeleteAccountDialog by remember { mutableStateOf(false) }
   var showEmojiStatusSheet by remember { mutableStateOf(false) }
   var showDownloadsManagerSheet by remember { mutableStateOf(false) }
+  var showDownloadedFilesBrowserSheet by remember { mutableStateOf(false) }
 
   fun refreshExtra() {
     scope.launch {
@@ -571,6 +572,7 @@ fun ProfileAndSettingsScreen(
               DownloadsStorageSummaryCard(
                 summary = storageSummary,
                 onOpenManager = { showDownloadsManagerSheet = true },
+                onOpenDownloadedFiles = { showDownloadedFilesBrowserSheet = true },
               )
 
               HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.45f))
@@ -1435,6 +1437,13 @@ fun ProfileAndSettingsScreen(
       onClearHeavyAvatars = { mainViewModel.clearHeavyAvatarsRecord() },
       onSummaryChanged = { storageSummary = it },
       onDismiss = { showDownloadsManagerSheet = false },
+    )
+  }
+
+  if (showDownloadedFilesBrowserSheet) {
+    DownloadedFilesBrowserSheet(
+      onSummaryChanged = { storageSummary = it },
+      onDismiss = { showDownloadedFilesBrowserSheet = false },
     )
   }
 }

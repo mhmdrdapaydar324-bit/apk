@@ -113,6 +113,7 @@ import com.example.data.local.DownloadPreferences
 import com.example.data.media.CardinalDownloadManager
 import com.example.data.media.DownloadCategory
 import com.example.data.media.DownloadState
+import com.example.data.media.DownloadedFileRecord
 import com.example.data.media.GifItem
 import com.example.data.media.GifStreamCache
 import com.example.data.model.MediaDto
@@ -227,6 +228,73 @@ fun PremiumYellowBadge(size: Dp = 16.dp) {
     contentDescription = null,
     modifier = Modifier.size(size),
   )
+}
+
+val LocalIsChatScrolling = compositionLocalOf { false }
+
+private object GifVideoPlayerCoordinator {
+  private const val MAX_ACTIVE = 3
+  private val activePlayers = LinkedHashMap<Any, () -> Unit>(8, 0.75f, true)
+
+  @Synchronized
+  fun register(key: Any, stopAction: () -> Unit) {
+    activePlayers[key] = stopAction
+    while (activePlayers.size > MAX_ACTIVE) {
+      val it = activePlayers.entries.iterator()
+      if (it.hasNext()) {
+        val oldest = it.next()
+        it.remove()
+        runCatching { oldest.value() }
+      } else {
+        break
+      }
+    }
+  }
+
+  @Synchronized
+  fun unregister(key: Any) {
+    activePlayers.remove(key)
+  }
+}
+
+private val avatarRingBitmapCache = LruCache<Long, ImageBitmap>(24)
+
+private fun renderAvatarRingBitmap(
+  sizePx: Int,
+  strokePx: Float,
+  style: AvatarRingStyle,
+): ImageBitmap {
+  val key = (style.ordinal.toLong() shl 40) or (sizePx.toLong() shl 16) or strokePx.toInt().toLong()
+  avatarRingBitmapCache.get(key)?.let { return it }
+  val safePx = sizePx.coerceAtLeast(4)
+  val bitmap = ImageBitmap(safePx, safePx)
+  val canvas = Canvas(bitmap)
+  val drawScope = CanvasDrawScope()
+  val drawSize = Size(safePx.toFloat(), safePx.toFloat())
+  val brush =
+    when (style) {
+      AvatarRingStyle.GOLD -> RING_GOLD_BRUSH
+      AvatarRingStyle.BLUE -> RING_BLUE_BRUSH
+      AvatarRingStyle.DUAL -> RING_DUAL_BRUSH
+      AvatarRingStyle.NONE -> SolidColor(Color.Transparent)
+    }
+  val inset = strokePx / 2f
+  drawScope.draw(
+    density = androidx.compose.ui.unit.Density(1f),
+    layoutDirection = LayoutDirection.Ltr,
+    canvas = canvas,
+    size = drawSize,
+  ) {
+    drawCircle(
+      brush = brush,
+      radius = (drawSize.minDimension - strokePx) / 2f,
+      center = Offset(drawSize.width / 2f, drawSize.height / 2f),
+      style = Stroke(width = strokePx),
+    )
+    if (inset < 0f) return@draw
+  }
+  avatarRingBitmapCache.put(key, bitmap)
+  return bitmap
 }
 
 private val avatarDataUriBitmapCache =
@@ -485,46 +553,58 @@ fun CardinalAvatar(
     }
 
   val innerRingPad = if (ringBrush != null) (if (size >= 48.dp) 2.5.dp else 2.dp) else 0.dp
+  val ringStrokeDp = if (size >= 48.dp) 2.2.dp else 1.8.dp
+  val density = LocalDensity.current
+  val ringBitmap =
+    if (effectiveRing != AvatarRingStyle.NONE) {
+      val sizePx = with(density) { size.roundToPx().coerceAtLeast(4) }
+      val strokePx = with(density) { ringStrokeDp.toPx().coerceAtLeast(1f) }
+      remember(effectiveRing, sizePx, strokePx) {
+        renderAvatarRingBitmap(sizePx, strokePx, effectiveRing)
+      }
+    } else null
 
   Box(modifier = outerModifier, contentAlignment = Alignment.Center) {
     Box(modifier = clickLayerModifier, contentAlignment = Alignment.Center) {
-      if (ringBrush != null) {
+      if (ringBitmap != null) {
+        Image(
+          bitmap = ringBitmap,
+          contentDescription = null,
+          modifier = Modifier.fillMaxSize(),
+        )
         Box(
-          modifier = Modifier
-            .fillMaxSize()
-          .border(width = if (size >= 48.dp) 2.2.dp else 1.8.dp, brush = ringBrush, shape = CircleShape)
-          .padding(innerRingPad),
-        contentAlignment = Alignment.Center,
-      ) {
-        if (isSavedMessages) {
-          Box(
-            modifier = Modifier.fillMaxSize().clip(CircleShape).background(savedBrush),
-            contentAlignment = Alignment.Center,
-          ) {
-            Icon(
-              imageVector = Icons.Default.Bookmark,
-              contentDescription = "پیام‌های ذخیره‌شده رسمی کاردینال",
-              tint = Color.White,
-              modifier = Modifier.size(size * 0.44f),
+          modifier = Modifier.fillMaxSize().padding(innerRingPad),
+          contentAlignment = Alignment.Center,
+        ) {
+          if (isSavedMessages) {
+            Box(
+              modifier = Modifier.fillMaxSize().clip(CircleShape).background(savedBrush),
+              contentAlignment = Alignment.Center,
+            ) {
+              Icon(
+                imageVector = Icons.Default.Bookmark,
+                contentDescription = "پیام‌های ذخیره‌شده رسمی کاردینال",
+                tint = Color.White,
+                modifier = Modifier.size(size * 0.44f),
+              )
+            }
+          } else {
+            CardinalAvatarInner(
+              title = title,
+              resolvedUrl = resolvedUrl,
+              dataBitmap = dataBitmap,
+              avatarBrush = if (isSupportBot) supportBotBrush else avatarBrush,
+              isSupportBot = isSupportBot,
+              shouldLoadImage = shouldLoadImage,
+              canRequestHeavy = canRequestHeavy,
+              size = size - innerRingPad * 2,
+              onRequestHeavy = {
+                sessionRequestedHeavyLoad = true
+                if (!resolvedUrl.isNullOrBlank()) onMarkHeavyDownloaded(resolvedUrl)
+              },
             )
           }
-        } else {
-          CardinalAvatarInner(
-            title = title,
-            resolvedUrl = resolvedUrl,
-            dataBitmap = dataBitmap,
-            avatarBrush = if (isSupportBot) supportBotBrush else avatarBrush,
-            isSupportBot = isSupportBot,
-            shouldLoadImage = shouldLoadImage,
-            canRequestHeavy = canRequestHeavy,
-            size = size - innerRingPad * 2,
-            onRequestHeavy = {
-              sessionRequestedHeavyLoad = true
-              if (!resolvedUrl.isNullOrBlank()) onMarkHeavyDownloaded(resolvedUrl)
-            },
-          )
         }
-      }
     } else if (isSavedMessages) {
       Box(
         modifier = Modifier.fillMaxSize().clip(CircleShape).background(savedBrush),
@@ -1476,6 +1556,11 @@ fun LinkMediaCard(
   messageId: Long? = null,
   chatTitle: String? = null,
   modifier: Modifier = Modifier,
+  downloadedRecordOverride: DownloadedFileRecord? = null,
+  downloadTaskStateOverride: DownloadState? = null,
+  isGifSavedOverride: Boolean? = null,
+  downloadPrefsOverride: DownloadPreferences? = null,
+  useHoistedState: Boolean = false,
 ) {
   if (media.isAudioOrVoice) {
     VoiceMessageCard(
@@ -1497,16 +1582,32 @@ fun LinkMediaCard(
   @Suppress("DEPRECATION")
   val clipboard = LocalClipboardManager.current
   val safeMediaUrl = remember(media.url) { Formatters.resolveMediaUrl(media.url) ?: media.url }
-  val activeTasks by downloadManager.activeTasksFlow.collectAsStateWithLifecycle()
-  val records by downloadManager.recordsFlow.collectAsStateWithLifecycle()
-  val downloadPrefs by
-    app.repository.prefs.downloadPreferencesFlow.collectAsStateWithLifecycle(
-      initialValue = DownloadPreferences()
-    )
 
-  val downloadedRecord =
-    remember(safeMediaUrl, records) { downloadManager.getDownloadedRecord(safeMediaUrl) }
-  val taskState = activeTasks[safeMediaUrl]
+  val downloadedRecord: DownloadedFileRecord?
+  val taskState: DownloadState?
+  val downloadPrefs: DownloadPreferences
+  val isGifSavedState: Boolean
+
+  if (useHoistedState) {
+    downloadedRecord = downloadedRecordOverride
+    taskState = downloadTaskStateOverride
+    downloadPrefs = downloadPrefsOverride ?: DownloadPreferences()
+    isGifSavedState = isGifSavedOverride == true
+  } else {
+    val activeTasks by downloadManager.activeTasksFlow.collectAsStateWithLifecycle()
+    val records by downloadManager.recordsFlow.collectAsStateWithLifecycle()
+    val prefs by
+      app.repository.prefs.downloadPreferencesFlow.collectAsStateWithLifecycle(
+        initialValue = DownloadPreferences()
+      )
+    val savedGifs by app.gifRepository.savedGifsFlow.collectAsStateWithLifecycle()
+    downloadedRecord =
+      remember(safeMediaUrl, records) { downloadManager.getDownloadedRecord(safeMediaUrl) }
+    taskState = activeTasks[safeMediaUrl]
+    downloadPrefs = prefs
+    isGifSavedState = remember(savedGifs, safeMediaUrl) { savedGifs.any { it.url == safeMediaUrl } }
+  }
+
   val isDownloading = taskState is DownloadState.Downloading
   val downloadingInfo = taskState as? DownloadState.Downloading
   val failedInfo = taskState as? DownloadState.Failed
@@ -1520,21 +1621,19 @@ fun LinkMediaCard(
   val isImage = !isFileMode && !isGif && !isVideoFile && media.type.equals("image", ignoreCase = true)
   val isVideo = !isFileMode && !isGif && isVideoFile
   val category = remember(media) { CardinalDownloadManager.resolveCategory(media) }
+  // NEVER auto-open un-downloaded GIFs over the network; images still respect auto-download prefs
   var isRevealed by remember(media.url) {
     mutableStateOf(
       downloadedRecord != null ||
-        (isGif && downloadPrefs.autoPlayGifs) ||
         (isImage && (downloadPrefs.autoDownloadImagesWifi || downloadPrefs.autoDownloadMobileData))
     )
   }
   LaunchedEffect(
     downloadedRecord?.id,
-    downloadPrefs.autoPlayGifs,
     downloadPrefs.autoDownloadImagesWifi,
     downloadPrefs.autoDownloadMobileData,
   ) {
     if (downloadedRecord != null && (isImage || isGif)) isRevealed = true
-    else if (isGif && downloadPrefs.autoPlayGifs) isRevealed = true
     else if (isImage && (downloadPrefs.autoDownloadImagesWifi || downloadPrefs.autoDownloadMobileData)) {
       isRevealed = true
     }
@@ -1569,16 +1668,16 @@ fun LinkMediaCard(
       media.type.equals("video", ignoreCase = true) ||
         media.mime?.lowercase()?.startsWith("video/") == true
     val sizeText = Formatters.formatBytes(media.sizeBytes).ifBlank { null }
-    val cachedGifFile =
-      remember(safeMediaUrl, localFile, context) {
-        localFile ?: GifStreamCache.peekCachedGifFile(context, safeMediaUrl)
-      }
-    val gifSource: Any = cachedGifFile ?: safeMediaUrl
-    val savedGifs by app.gifRepository.savedGifsFlow.collectAsStateWithLifecycle()
-    val isGifSaved = remember(savedGifs, safeMediaUrl) { savedGifs.any { it.url == safeMediaUrl } }
+    val isChatScrolling = LocalIsChatScrolling.current
+    val isGifSaved = isGifSavedState
+    var userTappedToPlayGif by remember(safeMediaUrl, downloadPrefs.autoPlayGifs) { mutableStateOf(false) }
     var gifError by remember(safeMediaUrl) { mutableStateOf(false) }
     var gifLoading by remember(safeMediaUrl, isVideoGif) { mutableStateOf(!isVideoGif) }
     var retryKey by remember(safeMediaUrl) { mutableIntStateOf(0) }
+
+    val downloadedGifFile = localFile
+    val isDownloaded = downloadedGifFile != null
+    val shouldPlayInline = downloadedGifFile != null && (downloadPrefs.autoPlayGifs || userTappedToPlayGif)
 
     Box(
       modifier =
@@ -1587,120 +1686,194 @@ fun LinkMediaCard(
           .heightIn(min = 120.dp, max = 380.dp)
           .fillMaxWidth()
           .clip(RoundedCornerShape(14.dp))
-          .background(Color.Black.copy(alpha = 0.85f))
+          .background(Color(0xFF141B26))
           .clickable {
             when {
-              !isRevealed -> isRevealed = true
+              isDownloading -> downloadManager.cancelDownload(safeMediaUrl)
+              !isDownloaded -> startDownloadAndMaybeOpen(false)
+              !shouldPlayInline -> userTappedToPlayGif = true
               else -> showLightbox = true
             }
-          },
+          }
+          .testTag("gif_media_card"),
       contentAlignment = Alignment.Center,
     ) {
-      if (isRevealed) {
-        if (isVideoGif) {
-          LoopingGifVideoBox(
-            sourceUrl = safeMediaUrl,
-            localFile = cachedGifFile,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp, max = 380.dp),
-            onError = { gifError = true },
-          )
-        } else {
-          val gifReq =
-            remember(gifSource, retryKey, context) {
-              ImageRequest.Builder(context)
-                .data(gifSource)
-                .allowHardware(false)
-                .repeatCount(-1)
-                .precision(Precision.INEXACT)
-                .crossfade(false)
-                .setParameter("retry_key", retryKey)
-                .build()
-            }
-          AsyncImage(
-            model = gifReq,
-            contentDescription = media.filename ?: "گیف",
-            contentScale = ContentScale.Fit,
-            onState = { st ->
-              gifLoading = st is AsyncImagePainter.State.Loading
-              gifError = st is AsyncImagePainter.State.Error
-            },
-            modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp, max = 380.dp),
-          )
-        }
-
-        if (gifLoading && !isVideoGif) {
-          CircularProgressIndicator(
-            color = Color.White,
-            strokeWidth = 2.5.dp,
-            modifier = Modifier.size(28.dp),
-          )
-        } else if (gifError) {
+      when {
+        // STATE 1: Not downloaded — NEVER auto-play or fetch over network!
+        downloadedGifFile == null -> {
           Column(
+            modifier = Modifier.fillMaxWidth().height(172.dp).padding(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.Center,
           ) {
-            Icon(
-              imageVector = Icons.Default.BrokenImage,
-              contentDescription = null,
-              tint = Color.White.copy(alpha = 0.78f),
-              modifier = Modifier.size(28.dp),
-            )
-            FilledTonalButton(
-              onClick = {
-                gifError = false
-                retryKey++
-              },
-              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+            Box(
+              modifier =
+                Modifier.size(54.dp)
+                  .clip(CircleShape)
+                  .background(Color(0xFFEC4899).copy(alpha = 0.22f)),
+              contentAlignment = Alignment.Center,
             ) {
-              Text("تلاش مجدد", style = MaterialTheme.typography.labelSmall)
+              if (isDownloading) {
+                val pct = downloadingInfo?.progress
+                if (pct != null && pct > 0f) {
+                  CircularProgressIndicator(
+                    progress = { pct.coerceIn(0f, 1f) },
+                    color = Color.White,
+                    trackColor = Color.White.copy(alpha = 0.24f),
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.size(34.dp),
+                  )
+                } else {
+                  CircularProgressIndicator(
+                    color = Color.White,
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.size(34.dp),
+                  )
+                }
+                Icon(
+                  imageVector = Icons.Rounded.Close,
+                  contentDescription = "لغو دانلود",
+                  tint = Color.White,
+                  modifier = Modifier.size(16.dp),
+                )
+              } else {
+                Icon(
+                  imageVector = Icons.Rounded.Download,
+                  contentDescription = "دانلود گیف",
+                  tint = Color.White,
+                  modifier = Modifier.size(26.dp),
+                )
+              }
             }
+            Spacer(Modifier.height(10.dp))
+            Text(
+              text =
+                when {
+                  isDownloading -> {
+                    val pct = downloadingInfo?.progress?.let { "${(it * 100).toInt()}%" }
+                    if (pct != null) "در حال دانلود گیف... $pct" else "در حال دانلود گیف..."
+                  }
+                  failedInfo != null -> "خطا در دانلود • تلاش مجدد"
+                  else -> "دانلود گیف${sizeText?.let { " ($it)" } ?: ""}"
+                },
+              color = Color.White,
+              style = MaterialTheme.typography.labelLarge,
+              fontWeight = FontWeight.SemiBold,
+            )
           }
         }
-      } else {
-        // Static thumbnail frame (for video-GIF) or placeholder when autoPlayGifs is disabled
-        Box(
-          modifier = Modifier.fillMaxWidth().height(190.dp).background(Color(0xFF1A2230)),
-          contentAlignment = Alignment.Center,
-        ) {
-          if (isVideoGif) {
+        // STATE 2: Downloaded, autoPlayGifs is OFF and user has not tapped to play yet
+        !shouldPlayInline -> {
+          Box(
+            modifier = Modifier.fillMaxWidth().height(190.dp).background(Color(0xFF1A2230)),
+            contentAlignment = Alignment.Center,
+          ) {
             val frameReq =
-              remember(gifSource, context) {
+              remember(downloadedGifFile.absolutePath, isVideoGif, context) {
                 ImageRequest.Builder(context)
-                  .data(gifSource)
-                  .videoFrameMillis(500L)
+                  .data(downloadedGifFile)
+                  .apply {
+                    if (isVideoGif) videoFrameMillis(0L) else repeatCount(0)
+                  }
+                  .size(coil.size.Size(420, 420))
                   .precision(Precision.INEXACT)
+                  .allowHardware(false)
                   .crossfade(false)
                   .build()
               }
             AsyncImage(
               model = frameReq,
               contentDescription = media.filename ?: "پیش‌نمایش گیف",
-              contentScale = ContentScale.Crop,
+              contentScale = ContentScale.Fit,
               modifier = Modifier.fillMaxSize(),
             )
-          }
-          Surface(
-            color = Color.Black.copy(alpha = 0.68f),
-            shape = RoundedCornerShape(999.dp),
-          ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(5.dp),
+            Surface(
+              color = Color.Black.copy(alpha = 0.68f),
+              shape = RoundedCornerShape(999.dp),
             ) {
-              Text(
-                text = "GIF",
-                color = Color.White,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-              )
+              Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+              ) {
+                Text(
+                  text = "GIF",
+                  color = Color.White,
+                  style = MaterialTheme.typography.labelMedium,
+                  fontWeight = FontWeight.Bold,
+                )
+                Icon(
+                  imageVector = Icons.Rounded.PlayArrow,
+                  contentDescription = "پخش گیف",
+                  tint = Color.White,
+                  modifier = Modifier.size(18.dp),
+                )
+              }
+            }
+          }
+        }
+        // STATE 3: Downloaded AND (autoPlayGifs || userTappedToPlayGif) — Play inline respecting scroll
+        else -> {
+          if (isVideoGif) {
+            LoopingGifVideoBox(
+              sourceUrl = safeMediaUrl,
+              localFile = downloadedGifFile,
+              allowRemoteFetch = false,
+              modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp, max = 380.dp),
+              onError = { gifError = true },
+            )
+          } else {
+            val gifReq =
+              remember(downloadedGifFile.absolutePath, retryKey, isChatScrolling, context) {
+                ImageRequest.Builder(context)
+                  .data(downloadedGifFile)
+                  .allowHardware(false)
+                  .repeatCount(if (isChatScrolling) 0 else -1)
+                  .size(coil.size.Size(480, 480))
+                  .precision(Precision.INEXACT)
+                  .crossfade(false)
+                  .setParameter("retry_key", retryKey)
+                  .build()
+              }
+            AsyncImage(
+              model = gifReq,
+              contentDescription = media.filename ?: "گیف",
+              contentScale = ContentScale.Fit,
+              onState = { st ->
+                gifLoading = st is AsyncImagePainter.State.Loading
+                gifError = st is AsyncImagePainter.State.Error
+              },
+              modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp, max = 380.dp),
+            )
+          }
+
+          if (gifLoading && !isVideoGif) {
+            CircularProgressIndicator(
+              color = Color.White,
+              strokeWidth = 2.5.dp,
+              modifier = Modifier.size(28.dp),
+            )
+          } else if (gifError) {
+            Column(
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+              modifier = Modifier.padding(12.dp),
+            ) {
               Icon(
-                imageVector = Icons.Rounded.PlayArrow,
-                contentDescription = "پخش گیف",
-                tint = Color.White,
-                modifier = Modifier.size(18.dp),
+                imageVector = Icons.Default.BrokenImage,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.78f),
+                modifier = Modifier.size(28.dp),
               )
+              FilledTonalButton(
+                onClick = {
+                  gifError = false
+                  retryKey++
+                },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+              ) {
+                Text("تلاش مجدد", style = MaterialTheme.typography.labelSmall)
+              }
             }
           }
         }
@@ -1714,8 +1887,7 @@ fun LinkMediaCard(
       ) {
         val durLabel = media.durationSec?.takeIf { it > 0 }?.let { "${it}s" }
         Text(
-          text =
-            listOfNotNull("GIF", durLabel, sizeText).joinToString(" • "),
+          text = listOfNotNull("GIF", durLabel, sizeText).joinToString(" • "),
           color = Color.White,
           style = MaterialTheme.typography.labelSmall,
           fontWeight = FontWeight.Bold,
@@ -2505,24 +2677,39 @@ fun LoopingGifVideoBox(
   sourceUrl: String,
   localFile: File? = null,
   modifier: Modifier = Modifier,
+  allowRemoteFetch: Boolean = true,
   onError: () -> Unit = {},
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
+  val isChatScrolling = LocalIsChatScrolling.current
   var resolvedFile by remember(sourceUrl, localFile) {
-    mutableStateOf(localFile ?: GifStreamCache.peekCachedGifFile(context, sourceUrl))
+    mutableStateOf(
+      localFile ?: if (allowRemoteFetch) GifStreamCache.peekCachedGifFile(context, sourceUrl) else null
+    )
   }
   var loadFailed by remember(sourceUrl) { mutableStateOf(false) }
   var videoAspect by remember(sourceUrl) { mutableFloatStateOf(4f / 3f) }
   var playerRef by remember { mutableStateOf<MediaPlayer?>(null) }
   var isPrepared by remember(sourceUrl, resolvedFile?.absolutePath) { mutableStateOf(false) }
+  var mountPlayer by remember(sourceUrl) { mutableStateOf(!isChatScrolling) }
 
-  LaunchedEffect(sourceUrl, localFile) {
+  LaunchedEffect(isChatScrolling) {
+    if (isChatScrolling) {
+      mountPlayer = false
+    } else {
+      delay(180L)
+      mountPlayer = true
+    }
+  }
+
+  LaunchedEffect(sourceUrl, localFile, allowRemoteFetch) {
     if (localFile != null && localFile.exists()) {
       resolvedFile = localFile
       return@LaunchedEffect
     }
     if (resolvedFile != null && resolvedFile!!.exists()) return@LaunchedEffect
+    if (!allowRemoteFetch) return@LaunchedEffect
     val fetched = GifStreamCache.resolveCachedGifFile(context, sourceUrl)
     if (fetched != null && fetched.exists()) {
       resolvedFile = fetched
@@ -2531,6 +2718,8 @@ fun LoopingGifVideoBox(
       onError()
     }
   }
+
+  val playerKey = remember(sourceUrl, localFile?.absolutePath) { Any() }
 
   DisposableEffect(lifecycleOwner, playerRef) {
     val obs = LifecycleEventObserver { _, event ->
@@ -2544,7 +2733,10 @@ fun LoopingGifVideoBox(
       }
     }
     lifecycleOwner.lifecycle.addObserver(obs)
-    onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    onDispose {
+      GifVideoPlayerCoordinator.unregister(playerKey)
+      lifecycleOwner.lifecycle.removeObserver(obs)
+    }
   }
 
   val targetFile = resolvedFile
@@ -2553,77 +2745,108 @@ fun LoopingGifVideoBox(
     contentAlignment = Alignment.Center,
   ) {
     if (targetFile != null && targetFile.exists() && !loadFailed) {
-      val uri = remember(targetFile.absolutePath) { Uri.fromFile(targetFile) }
-      key(targetFile.absolutePath) {
-        AndroidView(
+      if (!mountPlayer) {
+        val thumbReq =
+          remember(targetFile.absolutePath, context) {
+            ImageRequest.Builder(context)
+              .data(targetFile)
+              .videoFrameMillis(0L)
+              .size(coil.size.Size(420, 420))
+              .precision(Precision.INEXACT)
+              .crossfade(false)
+              .build()
+          }
+        AsyncImage(
+          model = thumbReq,
+          contentDescription = null,
+          contentScale = ContentScale.Fit,
           modifier = Modifier.fillMaxSize(),
-          factory = { ctx ->
-            TextureView(ctx).apply {
-              surfaceTextureListener =
-                object : TextureView.SurfaceTextureListener {
-                  override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
-                    runCatching {
-                      val mp =
-                        MediaPlayer().apply {
-                          setSurface(Surface(surface))
-                          setDataSource(ctx, uri)
-                          isLooping = true
-                          setVolume(0f, 0f)
-                          setOnVideoSizeChangedListener { _, vw, vh ->
-                            if (vw > 0 && vh > 0) {
-                              videoAspect = (vw.toFloat() / vh.toFloat()).coerceIn(0.55f, 2.2f)
-                            }
-                          }
-                          setOnPreparedListener {
-                            if (it.videoWidth > 0 && it.videoHeight > 0) {
-                              videoAspect = (it.videoWidth.toFloat() / it.videoHeight.toFloat()).coerceIn(0.55f, 2.2f)
-                            }
-                            isPrepared = true
-                            it.start()
-                          }
-                          setOnErrorListener { _, _, _ ->
-                            loadFailed = true
-                            onError()
-                            true
-                          }
-                          prepareAsync()
-                        }
-                      playerRef = mp
-                    }.onFailure {
-                      loadFailed = true
-                      onError()
-                    }
-                  }
-
-                  override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) = Unit
-
-                  override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                    runCatching {
-                      playerRef?.stop()
-                      playerRef?.release()
-                    }
-                    playerRef = null
-                    isPrepared = false
-                    return true
-                  }
-
-                  override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
-                }
-            }
-          },
-          onRelease = {
-            runCatching {
-              playerRef?.stop()
-              playerRef?.release()
-            }
-            playerRef = null
-            isPrepared = false
-          },
         )
+      } else {
+        val uri = remember(targetFile.absolutePath) { Uri.fromFile(targetFile) }
+        key(targetFile.absolutePath) {
+          AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+              TextureView(ctx).apply {
+                surfaceTextureListener =
+                  object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
+                      runCatching {
+                        val mp =
+                          MediaPlayer().apply {
+                            setSurface(Surface(surface))
+                            setDataSource(ctx, uri)
+                            isLooping = true
+                            setVolume(0f, 0f)
+                            setOnVideoSizeChangedListener { _, vw, vh ->
+                              if (vw > 0 && vh > 0) {
+                                videoAspect = (vw.toFloat() / vh.toFloat()).coerceIn(0.55f, 2.2f)
+                              }
+                            }
+                            setOnPreparedListener {
+                              if (it.videoWidth > 0 && it.videoHeight > 0) {
+                                videoAspect = (it.videoWidth.toFloat() / it.videoHeight.toFloat()).coerceIn(0.55f, 2.2f)
+                              }
+                              isPrepared = true
+                              it.start()
+                            }
+                            setOnErrorListener { _, _, _ ->
+                              loadFailed = true
+                              onError()
+                              true
+                            }
+                            prepareAsync()
+                          }
+                        playerRef = mp
+                        GifVideoPlayerCoordinator.register(playerKey) {
+                          runCatching {
+                            mp.stop()
+                            mp.release()
+                          }
+                          if (playerRef === mp) {
+                            playerRef = null
+                            isPrepared = false
+                          }
+                        }
+                      }.onFailure {
+                        loadFailed = true
+                        onError()
+                      }
+                    }
+
+                    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) = Unit
+
+                    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                      GifVideoPlayerCoordinator.unregister(playerKey)
+                      runCatching {
+                        playerRef?.stop()
+                        playerRef?.release()
+                      }
+                      playerRef = null
+                      isPrepared = false
+                      return true
+                    }
+
+                    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                  }
+              }
+            },
+            onRelease = {
+              GifVideoPlayerCoordinator.unregister(playerKey)
+              runCatching {
+                playerRef?.stop()
+                playerRef?.release()
+              }
+              playerRef = null
+              isPrepared = false
+            },
+          )
+        }
       }
     }
 
-    if (!loadFailed && !isPrepared) {
+    if (mountPlayer && !loadFailed && !isPrepared) {
       CircularProgressIndicator(
         color = Color.White,
         strokeWidth = 2.2.dp,
@@ -2945,12 +3168,14 @@ fun MediaLightboxDialog(
 
 private val INVITE_CODE_REGEX =
   Regex(
-    """(?:https?://[^\s<>"']+(?:[#?&]join=)|(?<![A-Za-z0-9_])[#?]join=)([A-Za-z0-9_-]{4,64})""",
+    """(?:https?://[^\s<>"']+(?:[#?&]join=|(?:/chats)?/invite/)|(?<![A-Za-z0-9_])[#?&]join=)([A-Za-z0-9_-]{4,128})(?:/\d+)?""",
     RegexOption.IGNORE_CASE,
   )
 
 fun extractInviteCodesFromBody(body: String): List<String> {
-  if (!body.contains("join=", ignoreCase = true)) return emptyList()
+  if (!body.contains("join=", ignoreCase = true) && !body.contains("/invite/", ignoreCase = true)) {
+    return emptyList()
+  }
   return INVITE_CODE_REGEX.findAll(body)
     .map { AdTargetParser.trimTrailingPunctuation(it.groupValues[1]) }
     .filter { it.isNotBlank() }

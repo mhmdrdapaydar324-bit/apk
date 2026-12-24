@@ -1,0 +1,1047 @@
+package com.example.call
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.os.Build
+import android.util.Log
+import androidx.compose.runtime.Immutable
+import androidx.core.content.ContextCompat
+import com.example.data.model.CallDetailDto
+import com.example.data.model.CallParticipantDto
+import com.example.data.model.CallSignalDto
+import com.example.data.model.CallSummaryDto
+import com.example.data.model.IceServerDto
+import com.example.data.model.UpdateCallStateRequest
+import com.example.data.remote.ApiResult
+import com.example.data.repository.CardinalRepository
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import org.webrtc.AudioSource
+import org.webrtc.AudioTrack
+import org.webrtc.Camera2Enumerator
+import org.webrtc.CameraVideoCapturer
+import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoDecoderFactory
+import org.webrtc.DefaultVideoEncoderFactory
+import org.webrtc.EglBase
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpReceiver
+import org.webrtc.RtpTransceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoSource
+import org.webrtc.VideoTrack
+
+enum class CallPhase {
+  IDLE,
+  RINGING_OUTGOING,
+  RINGING_INCOMING,
+  CONNECTING,
+  ACTIVE,
+  ENDED,
+}
+
+@Immutable
+data class ActiveCallUiState(
+  val phase: CallPhase = CallPhase.IDLE,
+  val callId: Long = 0L,
+  val chatId: Long = 0L,
+  val chatTitle: String = "",
+  val chatType: String = "private",
+  val chatAvatarUrl: String? = null,
+  val callType: String = "voice",
+  val isAdmin: Boolean = false,
+  val canSpeak: Boolean = true,
+  val isMuted: Boolean = false,
+  val isVideoOn: Boolean = false,
+  val isSpeakerOn: Boolean = false,
+  val handRaised: Boolean = false,
+  val isMinimized: Boolean = false,
+  val isFrontCamera: Boolean = true,
+  val initiatorId: Long = 0L,
+  val initiatorName: String = "",
+  val participants: List<CallParticipantDto> = emptyList(),
+  val durationSec: Long = 0L,
+  val errorMessage: String? = null,
+  val connectedPeerCount: Int = 0,
+  val localVideoTrackVersion: Int = 0,
+  val remoteVideoTracksVersion: Int = 0,
+  val activeChatCalls: Map<Long, CallSummaryDto> = emptyMap(),
+) {
+  val isInCall: Boolean
+    get() =
+      phase == CallPhase.RINGING_OUTGOING ||
+        phase == CallPhase.CONNECTING ||
+        phase == CallPhase.ACTIVE
+
+  val hasIncoming: Boolean
+    get() = phase == CallPhase.RINGING_INCOMING && callId > 0L
+
+  val isGroupOrChannel: Boolean
+    get() = chatType == "group" || chatType == "channel"
+}
+
+class CardinalCallManager(
+  private val appContext: Context,
+  private val repo: CardinalRepository,
+) {
+  private val tag = "CardinalCallManager"
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+  private val _state = MutableStateFlow(ActiveCallUiState())
+  val state: StateFlow<ActiveCallUiState> = _state.asStateFlow()
+
+  private var eglBaseInstance: EglBase? = null
+  private var factory: PeerConnectionFactory? = null
+  private var surfaceTextureHelper: SurfaceTextureHelper? = null
+  private var audioSource: AudioSource? = null
+  private var localAudioTrack: AudioTrack? = null
+  private var videoSource: VideoSource? = null
+  private var localVideoTrack: VideoTrack? = null
+  private var cameraCapturer: CameraVideoCapturer? = null
+
+  private val peerConnections = ConcurrentHashMap<Long, PeerConnection>()
+  private val pendingIceCandidates = ConcurrentHashMap<Long, MutableList<IceCandidate>>()
+  private val remoteVideoTracks = ConcurrentHashMap<Long, VideoTrack>()
+  private val iceServersCache = mutableListOf<PeerConnection.IceServer>()
+
+  private var pollJob: Job? = null
+  private var timerJob: Job? = null
+  private var latestSignalId: Long = 0L
+  private var myUserId: Long = 0L
+  private var dismissedIncomingCallId: Long = 0L
+  private var ringtone: Ringtone? = null
+  private var audioFocusRequest: AudioFocusRequest? = null
+  private val audioManager by lazy {
+    appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+  }
+
+  private var webrtcInitialized = false
+
+  fun getEglBaseContext(): EglBase.Context? = eglBaseInstance?.eglBaseContext
+
+  fun getLocalVideoTrack(): VideoTrack? = localVideoTrack
+
+  fun getRemoteVideoTrack(userId: Long): VideoTrack? = remoteVideoTracks[userId]
+
+  fun getFirstRemoteVideoTrack(): VideoTrack? = remoteVideoTracks.values.firstOrNull()
+
+  fun onSyncSnapshot(incomingCall: CallSummaryDto?, activeChatCalls: Map<Long, CallSummaryDto>) {
+    _state.update { current ->
+      var next = current.copy(activeChatCalls = activeChatCalls)
+      if (current.phase == CallPhase.IDLE) {
+        if (incomingCall != null && incomingCall.id != dismissedIncomingCallId) {
+          startRingtone()
+          next =
+            next.copy(
+              phase = CallPhase.RINGING_INCOMING,
+              callId = incomingCall.id,
+              chatId = incomingCall.chatId,
+              chatTitle = incomingCall.chatTitle.ifBlank { incomingCall.initiatorName },
+              chatType = incomingCall.chatType,
+              chatAvatarUrl = incomingCall.chatAvatarUrl ?: incomingCall.initiatorAvatarUrl,
+              callType = incomingCall.callType,
+              initiatorId = incomingCall.initiatorId,
+              initiatorName = incomingCall.initiatorName,
+              errorMessage = null,
+            )
+        }
+      } else if (current.phase == CallPhase.RINGING_INCOMING) {
+        if (incomingCall == null || incomingCall.id != current.callId) {
+          stopRingtone()
+          next =
+            next.copy(
+              phase = CallPhase.IDLE,
+              callId = 0L,
+              chatId = 0L,
+              errorMessage = null,
+            )
+        }
+      }
+      next
+    }
+  }
+
+  fun startCall(
+    chatId: Long,
+    chatTitle: String,
+    chatType: String,
+    chatAvatarUrl: String?,
+    callType: String,
+  ) {
+    if (_state.value.isInCall) {
+      if (_state.value.chatId == chatId) {
+        setMinimized(false)
+        return
+      }
+      leaveCall(endForAll = false)
+    }
+    scope.launch {
+      stopRingtone()
+      myUserId = repo.prefs.getUserId() ?: 0L
+      val wantVideo = callType == "video"
+      _state.update {
+        ActiveCallUiState(
+          phase = CallPhase.CONNECTING,
+          chatId = chatId,
+          chatTitle = chatTitle,
+          chatType = chatType,
+          chatAvatarUrl = chatAvatarUrl,
+          callType = callType,
+          isVideoOn = wantVideo,
+          isSpeakerOn = wantVideo || chatType != "private",
+          activeChatCalls = it.activeChatCalls,
+        )
+      }
+      when (val res = repo.startCall(chatId, callType)) {
+        is ApiResult.Success -> {
+          val detail = res.data.call
+          if (detail != null) {
+            enterCallWithDetail(detail, wantVideo = wantVideo, startMuted = false)
+          } else {
+            val summary = res.data.callSummary
+            if (summary != null) {
+              joinCall(
+                callId = summary.id,
+                chatId = summary.chatId,
+                chatTitle = summary.chatTitle.ifBlank { chatTitle },
+                chatType = summary.chatType,
+                chatAvatarUrl = summary.chatAvatarUrl ?: chatAvatarUrl,
+                callType = summary.callType,
+                startVideo = wantVideo,
+              )
+            } else {
+              failCall("امکان شروع تماس وجود ندارد.")
+            }
+          }
+        }
+        is ApiResult.Error -> {
+          failCall(res.message.ifBlank { "خطا در شروع تماس." })
+        }
+      }
+    }
+  }
+
+  fun joinCall(
+    callId: Long,
+    chatId: Long,
+    chatTitle: String,
+    chatType: String,
+    chatAvatarUrl: String?,
+    callType: String,
+    startVideo: Boolean = callType == "video",
+  ) {
+    stopRingtone()
+    dismissedIncomingCallId = 0L
+    scope.launch {
+      myUserId = repo.prefs.getUserId() ?: 0L
+      val startMuted = chatType == "channel"
+      _state.update {
+        ActiveCallUiState(
+          phase = CallPhase.CONNECTING,
+          callId = callId,
+          chatId = chatId,
+          chatTitle = chatTitle,
+          chatType = chatType,
+          chatAvatarUrl = chatAvatarUrl,
+          callType = callType,
+          isMuted = startMuted,
+          isVideoOn = startVideo && !startMuted,
+          isSpeakerOn = startVideo || chatType != "private",
+          activeChatCalls = it.activeChatCalls,
+        )
+      }
+      when (val res = repo.joinCall(callId, isVideoOn = startVideo && !startMuted, isMuted = startMuted)) {
+        is ApiResult.Success -> {
+          val detail = res.data.call
+          if (detail != null) {
+            enterCallWithDetail(detail, wantVideo = startVideo && !startMuted, startMuted = startMuted)
+          } else {
+            failCall("تماس در دسترس نیست.")
+          }
+        }
+        is ApiResult.Error -> {
+          failCall(res.message.ifBlank { "امکان پیوستن به تماس وجود ندارد." })
+        }
+      }
+    }
+  }
+
+  fun answerIncomingCall(withVideo: Boolean? = null) {
+    val cur = _state.value
+    if (!cur.hasIncoming) return
+    val useVideo = withVideo ?: (cur.callType == "video")
+    joinCall(
+      callId = cur.callId,
+      chatId = cur.chatId,
+      chatTitle = cur.chatTitle,
+      chatType = cur.chatType,
+      chatAvatarUrl = cur.chatAvatarUrl,
+      callType = cur.callType,
+      startVideo = useVideo,
+    )
+  }
+
+  fun declineIncomingCall() {
+    val callId = _state.value.callId
+    stopRingtone()
+    if (callId > 0L) {
+      dismissedIncomingCallId = callId
+      scope.launch { repo.declineCall(callId) }
+    }
+    _state.update {
+      it.copy(phase = CallPhase.IDLE, callId = 0L, chatId = 0L, errorMessage = null)
+    }
+  }
+
+  fun leaveCall(endForAll: Boolean = false) {
+    val callId = _state.value.callId
+    stopRingtone()
+    pollJob?.cancel()
+    pollJob = null
+    timerJob?.cancel()
+    timerJob = null
+    if (callId > 0L) {
+      scope.launch { repo.leaveCall(callId, endForAll = endForAll) }
+    }
+    cleanupWebRtcAndAudio()
+    CardinalCallService.stop(appContext)
+    _state.update {
+      ActiveCallUiState(
+        phase = CallPhase.IDLE,
+        activeChatCalls =
+          if (endForAll) it.activeChatCalls.filterValues { c -> c.id != callId }
+          else it.activeChatCalls,
+      )
+    }
+  }
+
+  fun clearError() {
+    _state.update { it.copy(errorMessage = null, phase = if (it.phase == CallPhase.ENDED) CallPhase.IDLE else it.phase) }
+  }
+
+  fun setMinimized(minimized: Boolean) {
+    _state.update { it.copy(isMinimized = minimized) }
+  }
+
+  fun toggleMute() {
+    val cur = _state.value
+    if (!cur.canSpeak && cur.isMuted) return
+    val nextMuted = !cur.isMuted
+    localAudioTrack?.setEnabled(!nextMuted && cur.canSpeak)
+    _state.update { it.copy(isMuted = nextMuted) }
+    if (cur.callId > 0L) {
+      scope.launch {
+        repo.updateCallState(cur.callId, UpdateCallStateRequest(isMuted = nextMuted))
+      }
+    }
+  }
+
+  fun toggleVideo() {
+    val cur = _state.value
+    if (!cur.canSpeak) return
+    val hasCamPerm =
+      ContextCompat.checkSelfPermission(appContext, Manifest.permission.CAMERA) ==
+        PackageManager.PERMISSION_GRANTED
+    if (!cur.isVideoOn && !hasCamPerm) {
+      _state.update { it.copy(errorMessage = "دسترسی به دوربین داده نشده است.") }
+      return
+    }
+    val nextVideo = !cur.isVideoOn
+    _state.update { it.copy(isVideoOn = nextVideo) }
+    scope.launch(Dispatchers.Main) {
+      if (nextVideo) {
+        startLocalVideoCapture()
+        updateCallServiceNotification()
+        renegotiateAllPeers()
+      } else {
+        stopLocalVideoCapture()
+        updateCallServiceNotification()
+        renegotiateAllPeers()
+      }
+      if (cur.callId > 0L) {
+        scope.launch(Dispatchers.IO) {
+          repo.updateCallState(cur.callId, UpdateCallStateRequest(isVideoOn = nextVideo))
+        }
+      }
+    }
+  }
+
+  fun switchCamera() {
+    val capturer = cameraCapturer ?: return
+    runCatching {
+      capturer.switchCamera(
+        object : CameraVideoCapturer.CameraSwitchHandler {
+          override fun onCameraSwitchDone(isFront: Boolean) {
+            _state.update { it.copy(isFrontCamera = isFront) }
+          }
+          override fun onCameraSwitchError(errorDescription: String?) {
+            Log.w(tag, "switchCamera error: $errorDescription")
+          }
+        }
+      )
+    }
+  }
+
+  fun toggleSpeaker() {
+    val nextSpeaker = !_state.value.isSpeakerOn
+    applySpeakerState(nextSpeaker)
+    _state.update { it.copy(isSpeakerOn = nextSpeaker) }
+  }
+
+  fun toggleHandRaise() {
+    val cur = _state.value
+    if (cur.callId <= 0L) return
+    val nextRaised = !cur.handRaised
+    _state.update { it.copy(handRaised = nextRaised) }
+    scope.launch {
+      repo.updateCallState(cur.callId, UpdateCallStateRequest(handRaised = nextRaised))
+    }
+  }
+
+  fun setParticipantCanSpeak(targetUserId: Long, allow: Boolean) {
+    val cur = _state.value
+    if (cur.callId <= 0L || !cur.isAdmin) return
+    scope.launch {
+      repo.updateCallState(
+        cur.callId,
+        UpdateCallStateRequest(targetUserId = targetUserId, canSpeak = allow),
+      )
+    }
+  }
+
+  private fun failCall(message: String) {
+    stopRingtone()
+    cleanupWebRtcAndAudio()
+    CardinalCallService.stop(appContext)
+    _state.update {
+      ActiveCallUiState(
+        phase = CallPhase.IDLE,
+        errorMessage = message,
+        activeChatCalls = it.activeChatCalls,
+      )
+    }
+  }
+
+  private fun enterCallWithDetail(detail: CallDetailDto, wantVideo: Boolean, startMuted: Boolean) {
+    latestSignalId = 0L
+    val serverIce = mapIceServers(detail.iceServers)
+    synchronized(iceServersCache) {
+      iceServersCache.clear()
+      iceServersCache.addAll(serverIce)
+    }
+    val canSpeak = detail.canSpeak || detail.isAdmin || detail.chatType != "channel"
+    val effectiveMuted = if (!canSpeak) true else startMuted
+    val effectiveVideo = if (!canSpeak) false else wantVideo
+    val initialPhase =
+      if (detail.chatType == "private" && detail.participants.size <= 1 && detail.status == "ringing") {
+        CallPhase.RINGING_OUTGOING
+      } else {
+        CallPhase.ACTIVE
+      }
+
+    _state.update {
+      it.copy(
+        phase = initialPhase,
+        callId = detail.id,
+        chatId = detail.chatId,
+        chatTitle = detail.chatTitle.ifBlank { it.chatTitle },
+        chatType = detail.chatType,
+        chatAvatarUrl = detail.chatAvatarUrl ?: it.chatAvatarUrl,
+        callType = detail.callType,
+        initiatorId = detail.initiatorId,
+        isAdmin = detail.isAdmin,
+        canSpeak = canSpeak,
+        isMuted = effectiveMuted,
+        isVideoOn = effectiveVideo,
+        participants = detail.participants,
+        errorMessage = null,
+      )
+    }
+
+    ensureWebRtcInitialized()
+    configureAudioMode(speakerOn = effectiveVideo || detail.chatType != "private")
+    createLocalAudioTrack(enabled = canSpeak && !effectiveMuted)
+    if (effectiveVideo) {
+      scope.launch(Dispatchers.Main) { startLocalVideoCapture() }
+    }
+    updateCallServiceNotification()
+    syncPeerConnections(detail.participants, detail.chatType, canSpeak)
+    startDurationTimer()
+    startPollingLoop(detail.id)
+  }
+
+  private fun ensureWebRtcInitialized() {
+    if (webrtcInitialized && factory != null && eglBaseInstance != null) return
+    val initOptions =
+      PeerConnectionFactory.InitializationOptions.builder(appContext)
+        .setEnableInternalTracer(false)
+        .createInitializationOptions()
+    PeerConnectionFactory.initialize(initOptions)
+    val egl = EglBase.create()
+    eglBaseInstance = egl
+    val encoderFactory = DefaultVideoEncoderFactory(egl.eglBaseContext, true, true)
+    val decoderFactory = DefaultVideoDecoderFactory(egl.eglBaseContext)
+    factory =
+      PeerConnectionFactory.builder()
+        .setVideoEncoderFactory(encoderFactory)
+        .setVideoDecoderFactory(decoderFactory)
+        .createPeerConnectionFactory()
+    webrtcInitialized = true
+  }
+
+  private fun mapIceServers(dtos: List<IceServerDto>): List<PeerConnection.IceServer> {
+    val mapped =
+      dtos.mapNotNull { dto ->
+        val urls = dto.urls.filter { it.isNotBlank() }
+        if (urls.isEmpty()) null
+        else {
+          val builder = PeerConnection.IceServer.builder(urls)
+          if (!dto.username.isNullOrBlank()) builder.setUsername(dto.username)
+          if (!dto.credential.isNullOrBlank()) builder.setPassword(dto.credential)
+          builder.createIceServer()
+        }
+      }
+    if (mapped.isNotEmpty()) return mapped
+    return listOf(
+      PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
+      PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
+    )
+  }
+
+  private fun createLocalAudioTrack(enabled: Boolean) {
+    val f = factory ?: return
+    val hasMic =
+      ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
+        PackageManager.PERMISSION_GRANTED
+    if (!hasMic) return
+    if (audioSource == null) {
+      val constraints = MediaConstraints().apply {
+        mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+        mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+        mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+      }
+      audioSource = f.createAudioSource(constraints)
+    }
+    if (localAudioTrack == null) {
+      localAudioTrack = f.createAudioTrack("ARDAMSa0", audioSource)
+    }
+    localAudioTrack?.setEnabled(enabled)
+  }
+
+  private fun startLocalVideoCapture() {
+    val f = factory ?: return
+    val egl = eglBaseInstance ?: return
+    val hasCam =
+      ContextCompat.checkSelfPermission(appContext, Manifest.permission.CAMERA) ==
+        PackageManager.PERMISSION_GRANTED
+    if (!hasCam) return
+    runCatching {
+      if (cameraCapturer == null) {
+        val enumerator = Camera2Enumerator(appContext)
+        val deviceName =
+          enumerator.deviceNames.firstOrNull { enumerator.isFrontFacing(it) }
+            ?: enumerator.deviceNames.firstOrNull()
+            ?: return
+        cameraCapturer = enumerator.createCapturer(deviceName, null)
+        surfaceTextureHelper = SurfaceTextureHelper.create("CardinalCallCap", egl.eglBaseContext)
+        videoSource = f.createVideoSource(false)
+        cameraCapturer?.initialize(surfaceTextureHelper, appContext, videoSource?.capturerObserver)
+        localVideoTrack = f.createVideoTrack("ARDAMSv0", videoSource)
+        _state.update { it.copy(localVideoTrackVersion = it.localVideoTrackVersion + 1) }
+      }
+      cameraCapturer?.startCapture(640, 480, 24)
+      localVideoTrack?.setEnabled(true)
+      // Attach to existing peer connections
+      val vTrack = localVideoTrack
+      if (vTrack != null) {
+        peerConnections.values.forEach { pc ->
+          val alreadyHasVideo =
+            pc.senders.any { it.track()?.kind() == "video" }
+          if (!alreadyHasVideo) {
+            pc.addTrack(vTrack, listOf("ARDAMS"))
+          }
+        }
+      }
+    }.onFailure { t ->
+      Log.w(tag, "startLocalVideoCapture failed: ${t.message}")
+    }
+  }
+
+  private fun stopLocalVideoCapture() {
+    runCatching {
+      localVideoTrack?.setEnabled(false)
+      cameraCapturer?.stopCapture()
+    }
+  }
+
+  private fun startPollingLoop(callId: Long) {
+    pollJob?.cancel()
+    pollJob =
+      scope.launch {
+        while (isActive && _state.value.callId == callId && _state.value.isInCall) {
+          when (val res = repo.pollCall(callId, sinceSignalId = latestSignalId)) {
+            is ApiResult.Success -> {
+              val data = res.data
+              if (data.status.equals("ended", ignoreCase = true) ||
+                data.status.equals("declined", ignoreCase = true) ||
+                data.status.equals("missed", ignoreCase = true)
+              ) {
+                leaveCall(endForAll = false)
+                break
+              }
+              if (data.iceServers.isNotEmpty()) {
+                val mapped = mapIceServers(data.iceServers)
+                synchronized(iceServersCache) {
+                  iceServersCache.clear()
+                  iceServersCache.addAll(mapped)
+                }
+              }
+              if (data.latestSignalId > latestSignalId) {
+                latestSignalId = data.latestSignalId
+              }
+              val detail = data.call
+              val meParticipant = data.participants.firstOrNull { it.userId == myUserId }
+              val prevCanSpeak = _state.value.canSpeak
+              val nextCanSpeak =
+                meParticipant?.canSpeak ?: detail?.canSpeak ?: _state.value.canSpeak
+              val nextIsAdmin = detail?.isAdmin ?: _state.value.isAdmin
+              val nextPhase =
+                if (data.participants.size >= 2 || _state.value.chatType != "private") {
+                  CallPhase.ACTIVE
+                } else {
+                  _state.value.phase
+                }
+              _state.update {
+                it.copy(
+                  phase = nextPhase,
+                  isAdmin = nextIsAdmin,
+                  canSpeak = nextCanSpeak,
+                  isMuted = if (!nextCanSpeak) true else it.isMuted,
+                  participants = data.participants,
+                )
+              }
+              if (prevCanSpeak != nextCanSpeak) {
+                localAudioTrack?.setEnabled(nextCanSpeak && !_state.value.isMuted)
+                if (!nextCanSpeak && _state.value.isVideoOn) {
+                  scope.launch(Dispatchers.Main) { stopLocalVideoCapture() }
+                  _state.update { it.copy(isVideoOn = false) }
+                }
+                renegotiateAllPeers()
+              }
+              syncPeerConnections(data.participants, _state.value.chatType, nextCanSpeak)
+              data.signals.forEach { sig ->
+                if (sig.id > latestSignalId) latestSignalId = sig.id
+                handleIncomingSignal(callId, sig)
+              }
+            }
+            is ApiResult.Error -> {
+              if (res.httpCode == 404 || res.httpCode == 410) {
+                leaveCall(endForAll = false)
+                break
+              }
+            }
+          }
+          delay(1200L)
+        }
+      }
+  }
+
+  private fun syncPeerConnections(
+    participants: List<CallParticipantDto>,
+    chatType: String,
+    myCanSpeak: Boolean,
+  ) {
+    val activePeerIds = participants.map { it.userId }.filter { it != myUserId && it > 0L }.toSet()
+    // Remove departed peers
+    peerConnections.keys.toList().forEach { peerId ->
+      if (peerId !in activePeerIds) {
+        closePeer(peerId)
+      }
+    }
+    // Create missing peer connections
+    participants.forEach { peer ->
+      if (peer.userId <= 0L || peer.userId == myUserId) return@forEach
+      // Channel optimization: two listen-only peers do not connect to each other
+      if (chatType == "channel" && !myCanSpeak && !peer.canSpeak) return@forEach
+      if (!peerConnections.containsKey(peer.userId)) {
+        val pc = createPeerConnection(peer.userId, chatType == "channel" && !myCanSpeak)
+        if (pc != null && myUserId > 0L && myUserId < peer.userId) {
+          createAndSendOffer(peer.userId, pc)
+        }
+      }
+    }
+    updateConnectedPeerCount()
+  }
+
+  private fun createPeerConnection(peerId: Long, receiveOnly: Boolean): PeerConnection? {
+    val f = factory ?: return null
+    val servers = synchronized(iceServersCache) { iceServersCache.toList() }
+    val rtcConfig =
+      PeerConnection.RTCConfiguration(servers).apply {
+        sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+        continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+      }
+    val observer =
+      object : PeerConnection.Observer {
+        override fun onSignalingChange(newState: PeerConnection.SignalingState?) {}
+        override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
+          updateConnectedPeerCount()
+        }
+        override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+        override fun onIceGatheringChange(newState: PeerConnection.IceGatheringState?) {}
+        override fun onIceCandidate(candidate: IceCandidate?) {
+          val cand = candidate ?: return
+          val callId = _state.value.callId
+          if (callId <= 0L) return
+          val json =
+            JSONObject()
+              .put("sdpMid", cand.sdpMid ?: "")
+              .put("sdpMLineIndex", cand.sdpMLineIndex)
+              .put("candidate", cand.sdp)
+              .toString()
+          scope.launch {
+            repo.sendCallSignal(callId, peerId, "ice", json)
+          }
+        }
+        override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+        override fun onAddStream(stream: MediaStream?) {
+          val vt = stream?.videoTracks?.firstOrNull()
+          if (vt != null) {
+            remoteVideoTracks[peerId] = vt
+            _state.update { it.copy(remoteVideoTracksVersion = it.remoteVideoTracksVersion + 1) }
+          }
+        }
+        override fun onRemoveStream(stream: MediaStream?) {
+          remoteVideoTracks.remove(peerId)
+          _state.update { it.copy(remoteVideoTracksVersion = it.remoteVideoTracksVersion + 1) }
+        }
+        override fun onDataChannel(dc: DataChannel?) {}
+        override fun onRenegotiationNeeded() {}
+        override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
+          val track = receiver?.track()
+          if (track is VideoTrack) {
+            remoteVideoTracks[peerId] = track
+            _state.update { it.copy(remoteVideoTracksVersion = it.remoteVideoTracksVersion + 1) }
+          }
+        }
+      }
+    val pc = f.createPeerConnection(rtcConfig, observer) ?: return null
+    if (receiveOnly) {
+      pc.addTransceiver(
+        org.webrtc.MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO,
+        RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY),
+      )
+      pc.addTransceiver(
+        org.webrtc.MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
+        RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY),
+      )
+    } else {
+      localAudioTrack?.let { pc.addTrack(it, listOf("ARDAMS")) }
+      if (_state.value.isVideoOn) {
+        localVideoTrack?.let { pc.addTrack(it, listOf("ARDAMS")) }
+      }
+    }
+    peerConnections[peerId] = pc
+    return pc
+  }
+
+  private fun createAndSendOffer(peerId: Long, pc: PeerConnection) {
+    val callId = _state.value.callId
+    if (callId <= 0L) return
+    val constraints =
+      MediaConstraints().apply {
+        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
+      }
+    pc.createOffer(
+      object : SimpleSdpObserver() {
+        override fun onCreateSuccess(desc: SessionDescription?) {
+          val offer = desc ?: return
+          pc.setLocalDescription(
+            object : SimpleSdpObserver() {
+              override fun onSetSuccess() {
+                val payload =
+                  JSONObject()
+                    .put("type", "offer")
+                    .put("sdp", offer.description)
+                    .toString()
+                scope.launch { repo.sendCallSignal(callId, peerId, "offer", payload) }
+              }
+            },
+            offer,
+          )
+        }
+      },
+      constraints,
+    )
+  }
+
+  private fun renegotiateAllPeers() {
+    peerConnections.forEach { (peerId, pc) ->
+      createAndSendOffer(peerId, pc)
+    }
+  }
+
+  private fun handleIncomingSignal(callId: Long, signal: CallSignalDto) {
+    val peerId = signal.fromUserId
+    if (peerId <= 0L || peerId == myUserId) return
+    val pc =
+      peerConnections[peerId]
+        ?: createPeerConnection(
+          peerId,
+          _state.value.chatType == "channel" && !_state.value.canSpeak,
+        )
+        ?: return
+    when (signal.type.lowercase()) {
+      "offer" -> {
+        val sdp = extractSdp(signal.payload) ?: return
+        val remoteDesc = SessionDescription(SessionDescription.Type.OFFER, sdp)
+        pc.setRemoteDescription(
+          object : SimpleSdpObserver() {
+            override fun onSetSuccess() {
+              drainPendingIce(peerId, pc)
+              val constraints =
+                MediaConstraints().apply {
+                  mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+                  mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
+                }
+              pc.createAnswer(
+                object : SimpleSdpObserver() {
+                  override fun onCreateSuccess(desc: SessionDescription?) {
+                    val answer = desc ?: return
+                    pc.setLocalDescription(
+                      object : SimpleSdpObserver() {
+                        override fun onSetSuccess() {
+                          val payload =
+                            JSONObject()
+                              .put("type", "answer")
+                              .put("sdp", answer.description)
+                              .toString()
+                          scope.launch { repo.sendCallSignal(callId, peerId, "answer", payload) }
+                        }
+                      },
+                      answer,
+                    )
+                  }
+                },
+                constraints,
+              )
+            }
+          },
+          remoteDesc,
+        )
+      }
+      "answer" -> {
+        val sdp = extractSdp(signal.payload) ?: return
+        val remoteDesc = SessionDescription(SessionDescription.Type.ANSWER, sdp)
+        pc.setRemoteDescription(
+          object : SimpleSdpObserver() {
+            override fun onSetSuccess() {
+              drainPendingIce(peerId, pc)
+            }
+          },
+          remoteDesc,
+        )
+      }
+      "ice" -> {
+        val json = runCatching { JSONObject(signal.payload) }.getOrNull() ?: return
+        val candidate =
+          IceCandidate(
+            json.optString("sdpMid", ""),
+            json.optInt("sdpMLineIndex", 0),
+            json.optString("candidate", ""),
+          )
+        if (candidate.sdp.isBlank()) return
+        if (pc.remoteDescription != null) {
+          pc.addIceCandidate(candidate)
+        } else {
+          pendingIceCandidates.getOrPut(peerId) { mutableListOf() }.add(candidate)
+        }
+      }
+    }
+  }
+
+  private fun extractSdp(payload: String): String? {
+    val trimmed = payload.trim()
+    if (trimmed.startsWith("{")) {
+      return runCatching { JSONObject(trimmed).optString("sdp", "") }.getOrNull()?.ifBlank { null }
+    }
+    return trimmed.ifBlank { null }
+  }
+
+  private fun drainPendingIce(peerId: Long, pc: PeerConnection) {
+    val list = pendingIceCandidates.remove(peerId) ?: return
+    list.forEach { pc.addIceCandidate(it) }
+  }
+
+  private fun closePeer(peerId: Long) {
+    pendingIceCandidates.remove(peerId)
+    remoteVideoTracks.remove(peerId)
+    peerConnections.remove(peerId)?.let { pc ->
+      runCatching { pc.close() }
+      runCatching { pc.dispose() }
+    }
+    _state.update { it.copy(remoteVideoTracksVersion = it.remoteVideoTracksVersion + 1) }
+  }
+
+  private fun updateConnectedPeerCount() {
+    val count =
+      peerConnections.values.count { pc ->
+        val s = pc.iceConnectionState()
+        s == PeerConnection.IceConnectionState.CONNECTED ||
+          s == PeerConnection.IceConnectionState.COMPLETED
+      }
+    _state.update { it.copy(connectedPeerCount = count) }
+  }
+
+  private fun startDurationTimer() {
+    timerJob?.cancel()
+    timerJob =
+      scope.launch {
+        while (isActive && _state.value.isInCall) {
+          delay(1000L)
+          if (_state.value.phase == CallPhase.ACTIVE) {
+            _state.update { it.copy(durationSec = it.durationSec + 1L) }
+          }
+        }
+      }
+  }
+
+  private fun updateCallServiceNotification() {
+    val cur = _state.value
+    if (!cur.isInCall) return
+    val subtitle =
+      when {
+        cur.chatType == "channel" -> "لایو کانال • ${cur.participants.size} نفر"
+        cur.chatType == "group" -> "تماس گروهی • ${cur.participants.size} نفر"
+        cur.isVideoOn -> "تماس تصویری در حال انجام"
+        else -> "تماس صوتی در حال انجام"
+      }
+    CardinalCallService.startOrUpdate(
+      appContext,
+      title = cur.chatTitle.ifBlank { "تماس کاردینال" },
+      subtitle = subtitle,
+      isVideoOn = cur.isVideoOn,
+    )
+  }
+
+  private fun configureAudioMode(speakerOn: Boolean) {
+    val am = audioManager ?: return
+    runCatching {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val attrs =
+          AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        audioFocusRequest =
+          AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(attrs)
+            .build()
+        audioFocusRequest?.let { am.requestAudioFocus(it) }
+      }
+      am.mode = AudioManager.MODE_IN_COMMUNICATION
+      applySpeakerState(speakerOn)
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun applySpeakerState(speakerOn: Boolean) {
+    val am = audioManager ?: return
+    runCatching {
+      am.isSpeakerphoneOn = speakerOn
+    }
+  }
+
+  private fun releaseAudioMode() {
+    val am = audioManager ?: return
+    runCatching {
+      am.isSpeakerphoneOn = false
+      am.mode = AudioManager.MODE_NORMAL
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+        audioFocusRequest = null
+      }
+    }
+  }
+
+  private fun startRingtone() {
+    runCatching {
+      if (ringtone?.isPlaying == true) return
+      val uri =
+        RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+          ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+      ringtone = RingtoneManager.getRingtone(appContext, uri)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        ringtone?.isLooping = true
+      }
+      ringtone?.play()
+    }
+  }
+
+  private fun stopRingtone() {
+    runCatching {
+      ringtone?.stop()
+      ringtone = null
+    }
+  }
+
+  private fun cleanupWebRtcAndAudio() {
+    pendingIceCandidates.clear()
+    remoteVideoTracks.clear()
+    peerConnections.keys.toList().forEach { id ->
+      peerConnections.remove(id)?.let { pc ->
+        runCatching { pc.close() }
+        runCatching { pc.dispose() }
+      }
+    }
+    runCatching { cameraCapturer?.stopCapture() }
+    runCatching { cameraCapturer?.dispose() }
+    cameraCapturer = null
+    runCatching { localVideoTrack?.dispose() }
+    localVideoTrack = null
+    runCatching { videoSource?.dispose() }
+    videoSource = null
+    runCatching { surfaceTextureHelper?.dispose() }
+    surfaceTextureHelper = null
+    runCatching { localAudioTrack?.dispose() }
+    localAudioTrack = null
+    runCatching { audioSource?.dispose() }
+    audioSource = null
+    releaseAudioMode()
+  }
+
+  private open class SimpleSdpObserver : SdpObserver {
+    override fun onCreateSuccess(desc: SessionDescription?) {}
+    override fun onSetSuccess() {}
+    override fun onCreateFailure(error: String?) {
+      Log.w("CardinalCallManager", "SDP create error: $error")
+    }
+    override fun onSetFailure(error: String?) {
+      Log.w("CardinalCallManager", "SDP set error: $error")
+    }
+  }
+}

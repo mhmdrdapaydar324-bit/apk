@@ -43,6 +43,7 @@ import java.util.Locale
 import kotlinx.coroutines.launch
 
 private val ColorImages = Color(0xFF3B82F6)
+private val ColorGifs = Color(0xFFEC4899)
 private val ColorVoices = Color(0xFF10B981)
 private val ColorVideos = Color(0xFFF59E0B)
 private val ColorFiles = Color(0xFF8B5CF6)
@@ -51,6 +52,7 @@ private val ColorFiles = Color(0xFF8B5CF6)
 fun DownloadsStorageSummaryCard(
   summary: StorageSummary,
   onOpenManager: () -> Unit,
+  onOpenDownloadedFiles: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   val extColors = LocalCardinalColors.current
@@ -122,6 +124,14 @@ fun DownloadsStorageSummaryCard(
                 .background(ColorImages)
           )
         }
+        if (summary.gifBytes > 0L) {
+          Box(
+            modifier =
+              Modifier.fillMaxHeight()
+                .weight((summary.gifBytes / total).coerceAtLeast(0.02f))
+                .background(ColorGifs)
+          )
+        }
         if (summary.voiceBytes > 0L) {
           Box(
             modifier =
@@ -150,14 +160,27 @@ fun DownloadsStorageSummaryCard(
     }
 
     Row(
-      modifier = Modifier.fillMaxWidth(),
+      modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
       horizontalArrangement = Arrangement.spacedBy(10.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
       LegendDot(ColorImages, "تصاویر")
+      LegendDot(ColorGifs, "گیف‌ها")
       LegendDot(ColorVoices, "وویس")
       LegendDot(ColorVideos, "ویدیو")
       LegendDot(ColorFiles, "فایل")
+    }
+
+    if (onOpenDownloadedFiles != null) {
+      OutlinedButton(
+        onClick = onOpenDownloadedFiles,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("open_downloaded_files_browser_btn"),
+      ) {
+        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text("مشاهده فایل‌های دانلودشده")
+      }
     }
 
     FilledTonalButton(
@@ -183,10 +206,11 @@ private fun LegendDot(color: Color, label: String) {
 
 private enum class DownloadFilterTab(val label: String, val category: DownloadCategory?) {
   ALL("همه", null),
-  VOICE("وویس", DownloadCategory.VOICE),
   IMAGE("تصاویر", DownloadCategory.IMAGE),
+  GIF("گیف‌ها", DownloadCategory.GIF),
+  VOICE("پیام‌های صوتی", DownloadCategory.VOICE),
   VIDEO("ویدیوها", DownloadCategory.VIDEO),
-  FILE("فایل‌ها", DownloadCategory.FILE),
+  FILE("سایر فایل‌ها", DownloadCategory.FILE),
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -211,12 +235,8 @@ fun DownloadsManagerSheet(
   val extColors = LocalCardinalColors.current
 
   val records by downloadManager.recordsFlow.collectAsStateWithLifecycle()
-  val playback by voicePlayer.state.collectAsStateWithLifecycle()
   var summary by remember { mutableStateOf(StorageSummary()) }
-  var selectedTab by remember { mutableStateOf(DownloadFilterTab.ALL) }
-  var searchQuery by remember { mutableStateOf("") }
-  var previewImageRecord by remember { mutableStateOf<DownloadedFileRecord?>(null) }
-
+  var showFilesBrowser by remember { mutableStateOf(false) }
   var confirmClearAction by remember { mutableStateOf<Pair<String, suspend () -> Unit>?>(null) }
 
   fun refreshSummary() {
@@ -229,15 +249,6 @@ fun DownloadsManagerSheet(
 
   LaunchedEffect(records) { refreshSummary() }
 
-  val filtered =
-    remember(records, selectedTab, searchQuery) {
-      val q = searchQuery.trim().lowercase(Locale.US)
-      records.filter { rec ->
-        (selectedTab.category == null || rec.category == selectedTab.category) &&
-          (q.isEmpty() || rec.fileName.lowercase(Locale.US).contains(q))
-      }
-    }
-
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
   ModalBottomSheet(
     onDismissRequest = onDismiss,
@@ -245,7 +256,7 @@ fun DownloadsManagerSheet(
     containerColor = extColors.listBackground,
   ) {
     LazyColumn(
-      modifier = Modifier.fillMaxWidth().fillMaxHeight(0.92f).navigationBarsPadding(),
+      modifier = Modifier.fillMaxWidth().fillMaxHeight(0.9f).navigationBarsPadding(),
       contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
       verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -256,7 +267,7 @@ fun DownloadsManagerSheet(
           horizontalArrangement = Arrangement.SpaceBetween,
         ) {
           Text(
-            text = "مدیریت دانلودها و فایل‌ها",
+            text = "مدیریت دانلودها و حافظه",
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold,
             color = extColors.textPrimary,
@@ -267,7 +278,7 @@ fun DownloadsManagerSheet(
         }
       }
 
-      // Section A: Storage stats 2x2 grid + image cache
+      // Section A: Storage stats (including GIFs) + image cache
       item {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
           Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -279,14 +290,21 @@ fun DownloadsManagerSheet(
               modifier = Modifier.weight(1f),
             )
             CategoryStatCard(
+              title = "گیف‌ها",
+              count = summary.gifCount,
+              bytes = summary.gifBytes,
+              color = ColorGifs,
+              modifier = Modifier.weight(1f),
+            )
+          }
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            CategoryStatCard(
               title = "پیام‌های صوتی",
               count = summary.voiceCount,
               bytes = summary.voiceBytes,
               color = ColorVoices,
               modifier = Modifier.weight(1f),
             )
-          }
-          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             CategoryStatCard(
               title = "ویدیوها",
               count = summary.videoCount,
@@ -294,6 +312,8 @@ fun DownloadsManagerSheet(
               color = ColorVideos,
               modifier = Modifier.weight(1f),
             )
+          }
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             CategoryStatCard(
               title = "سایر فایل‌ها",
               count = summary.fileCount,
@@ -301,30 +321,14 @@ fun DownloadsManagerSheet(
               color = ColorFiles,
               modifier = Modifier.weight(1f),
             )
-          }
-          Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = extColors.groupedBackground,
-            border = BorderStroke(0.6.dp, extColors.cardBorder),
-            modifier = Modifier.fillMaxWidth(),
-          ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-              Text(
-                text = "کش تصاویر و آواتارها",
-                style = MaterialTheme.typography.bodyMedium,
-                color = extColors.textPrimary,
-              )
-              Text(
-                text = Formatters.formatFileSize(summary.imageCacheBytes),
-                style = MaterialTheme.typography.labelLarge,
-                color = extColors.accent,
-                fontWeight = FontWeight.SemiBold,
-              )
-            }
+            CategoryStatCard(
+              title = "کش تصاویر",
+              count = 0,
+              bytes = summary.imageCacheBytes,
+              color = extColors.accent,
+              showCount = false,
+              modifier = Modifier.weight(1f),
+            )
           }
 
           Row(
@@ -341,26 +345,9 @@ fun DownloadsManagerSheet(
                     Toast.makeText(context, "کش تصاویر پاک شد.", Toast.LENGTH_SHORT).show()
                   }
               },
-              modifier = Modifier.heightIn(min = 44.dp),
+              modifier = Modifier.heightIn(min = 48.dp),
             ) {
               Text("پاکسازی کش تصاویر")
-            }
-            if (selectedTab.category != null) {
-              val cat = selectedTab.category!!
-              OutlinedButton(
-                onClick = {
-                  confirmClearAction =
-                    "همه فایل‌های دسته «${cat.persianLabel}» حذف شوند؟" to {
-                      if (cat == DownloadCategory.VOICE) voicePlayer.stop()
-                      downloadManager.deleteByCategory(cat)
-                      refreshSummary()
-                      Toast.makeText(context, "فایل‌های ${cat.persianLabel} پاک شد.", Toast.LENGTH_SHORT).show()
-                    }
-                },
-                modifier = Modifier.heightIn(min = 44.dp),
-              ) {
-                Text("پاکسازی این دسته")
-              }
             }
             OutlinedButton(
               onClick = {
@@ -373,7 +360,7 @@ fun DownloadsManagerSheet(
                   }
               },
               colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-              modifier = Modifier.heightIn(min = 44.dp),
+              modifier = Modifier.heightIn(min = 48.dp),
             ) {
               Text("پاکسازی همه دانلودها")
             }
@@ -381,97 +368,60 @@ fun DownloadsManagerSheet(
         }
       }
 
-      // Section B: Filter chips + search
+      // Section B: Single clickable entry card opening dedicated DownloadedFilesBrowserSheet
       item {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          Text(
-            text = "فایل‌های دانلودشده",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = extColors.textPrimary,
-          )
+        Surface(
+          shape = RoundedCornerShape(14.dp),
+          color = extColors.accentSoft,
+          border = BorderStroke(0.8.dp, extColors.accent.copy(alpha = 0.35f)),
+          modifier =
+            Modifier.fillMaxWidth()
+              .clickable { showFilesBrowser = true }
+              .testTag("downloads_manager_open_browser_card"),
+        ) {
           Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
           ) {
-            DownloadFilterTab.entries.forEach { tab ->
-              FilterChip(
-                selected = selectedTab == tab,
-                onClick = { selectedTab = tab },
-                label = { Text(tab.label) },
-              )
-            }
-          }
-          CardinalTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            label = { Text("جستجو بر اساس نام فایل...") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-          )
-        }
-      }
-
-      if (filtered.isEmpty()) {
-        item {
-          Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = extColors.groupedBackground,
-            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-          ) {
-            Column(
-              modifier = Modifier.fillMaxWidth().padding(24.dp),
-              horizontalAlignment = Alignment.CenterHorizontally,
-              verticalArrangement = Arrangement.spacedBy(6.dp),
+            Box(
+              modifier =
+                Modifier.size(42.dp)
+                  .clip(RoundedCornerShape(12.dp))
+                  .background(extColors.accent.copy(alpha = 0.18f)),
+              contentAlignment = Alignment.Center,
             ) {
               Icon(
-                imageVector = Icons.Rounded.Folder,
+                imageVector = Icons.Rounded.FolderOpen,
                 contentDescription = null,
-                tint = extColors.textDim,
-                modifier = Modifier.size(36.dp),
+                tint = extColors.accent,
+                modifier = Modifier.size(22.dp),
+              )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "مشاهده فایل‌های دانلودشده",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = extColors.textPrimary,
               )
               Text(
-                text = "هنوز فایلی در این بخش دانلود نشده است.",
-                style = MaterialTheme.typography.bodyMedium,
+                text = "${Formatters.formatInt(summary.totalDownloadsCount)} فایل • ${Formatters.formatFileSize(summary.totalDownloadsBytes)}",
+                style = MaterialTheme.typography.bodySmall,
                 color = extColors.textSecondary,
               )
             }
+            Icon(
+              imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+              contentDescription = null,
+              tint = extColors.accent,
+              modifier = Modifier.size(22.dp),
+            )
           }
-        }
-      } else {
-        items(filtered, key = { it.id }) { rec ->
-          val isVoicePlaying = playback.activeUrl == rec.url && playback.isPlaying
-          DownloadedFileRow(
-            record = rec,
-            isPlaying = isVoicePlaying,
-            onOpen = {
-              when (rec.category) {
-                DownloadCategory.VOICE -> voicePlayer.playLocalRecord(rec)
-                DownloadCategory.IMAGE -> previewImageRecord = rec
-                else -> downloadManager.openDownloadedFile(context, rec)
-              }
-            },
-            onSave = {
-              scope.launch {
-                val res = downloadManager.exportToPublicDeviceStorage(context, rec)
-                val msg = res.getOrElse { it.message ?: "ذخیره فایل ناموفق بود." }
-                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-              }
-            },
-            onShare = { downloadManager.shareDownloadedFile(context, rec) },
-            onDelete = {
-              if (playback.activeUrl == rec.url) voicePlayer.stop()
-              scope.launch {
-                downloadManager.deleteRecord(rec.id)
-                refreshSummary()
-                Toast.makeText(context, "فایل حذف شد.", Toast.LENGTH_SHORT).show()
-              }
-            },
-          )
         }
       }
 
-      // Section C: Auto-download & retention settings
+      // Section C: Auto-download & GIF auto-play settings (always immediately accessible)
       item {
         HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.6f))
         Spacer(modifier = Modifier.height(6.dp))
@@ -498,7 +448,7 @@ fun DownloadsManagerSheet(
             onCheckedChange = onSetAutoMobileData,
           )
           TogglePrefRow(
-            title = "پخش خودکار گیف‌ها (تکرارشونده و بی‌صدا)",
+            title = "پخش خودکار گیف‌های دانلودشده (تکرارشونده و بی‌صدا)",
             checked = downloadPrefs.autoPlayGifs,
             onCheckedChange = onSetAutoPlayGifs,
           )
@@ -552,6 +502,16 @@ fun DownloadsManagerSheet(
     }
   }
 
+  if (showFilesBrowser) {
+    DownloadedFilesBrowserSheet(
+      onSummaryChanged = {
+        summary = it
+        onSummaryChanged(it)
+      },
+      onDismiss = { showFilesBrowser = false },
+    )
+  }
+
   val pendingConfirm = confirmClearAction
   if (pendingConfirm != null) {
     CardinalAlertDialog(
@@ -575,24 +535,222 @@ fun DownloadsManagerSheet(
       },
     )
   }
+}
 
-  val imgRec = previewImageRecord
-  if (imgRec != null) {
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DownloadedFilesBrowserSheet(
+  onSummaryChanged: (StorageSummary) -> Unit = {},
+  onDismiss: () -> Unit,
+) {
+  val context = LocalContext.current
+  val app = remember(context) { context.applicationContext as CardinalApplication }
+  val downloadManager = app.downloadManager
+  val voicePlayer = app.voicePlayerManager
+  val scope = rememberCoroutineScope()
+  val extColors = LocalCardinalColors.current
+
+  val records by downloadManager.recordsFlow.collectAsStateWithLifecycle()
+  val playback by voicePlayer.state.collectAsStateWithLifecycle()
+  var selectedTab by remember { mutableStateOf(DownloadFilterTab.ALL) }
+  var searchQuery by remember { mutableStateOf("") }
+  var previewMediaRecord by remember { mutableStateOf<DownloadedFileRecord?>(null) }
+  var confirmClearCat by remember { mutableStateOf<DownloadCategory?>(null) }
+
+  fun refreshSummary() {
+    scope.launch {
+      onSummaryChanged(downloadManager.computeStorageSummary(context))
+    }
+  }
+
+  val filtered =
+    remember(records, selectedTab, searchQuery) {
+      val q = searchQuery.trim().lowercase(Locale.US)
+      records.filter { rec ->
+        (selectedTab.category == null || rec.category == selectedTab.category) &&
+          (q.isEmpty() || rec.fileName.lowercase(Locale.US).contains(q))
+      }
+    }
+
+  val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+  ModalBottomSheet(
+    onDismissRequest = onDismiss,
+    sheetState = sheetState,
+    containerColor = extColors.listBackground,
+  ) {
+    Column(
+      modifier =
+        Modifier.fillMaxWidth()
+          .fillMaxHeight(0.94f)
+          .navigationBarsPadding()
+          .padding(horizontal = 16.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Text(
+          text = "فایل‌های دانلودشده (${Formatters.formatInt(filtered.size)})",
+          style = MaterialTheme.typography.titleLarge,
+          fontWeight = FontWeight.Bold,
+          color = extColors.textPrimary,
+        )
+        IconButton(onClick = onDismiss) {
+          Icon(Icons.Rounded.Close, contentDescription = "بستن")
+        }
+      }
+
+      Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        DownloadFilterTab.entries.forEach { tab ->
+          FilterChip(
+            selected = selectedTab == tab,
+            onClick = { selectedTab = tab },
+            label = { Text(tab.label) },
+          )
+        }
+      }
+
+      CardinalTextField(
+        value = searchQuery,
+        onValueChange = { searchQuery = it },
+        label = { Text("جستجو بر اساس نام فایل...") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+      )
+
+      val activeCat = selectedTab.category
+      if (activeCat != null && filtered.isNotEmpty()) {
+        OutlinedButton(
+          onClick = { confirmClearCat = activeCat },
+          colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+          modifier = Modifier.heightIn(min = 48.dp),
+        ) {
+          Text("پاکسازی دسته ${activeCat.persianLabel}")
+        }
+      }
+
+      if (filtered.isEmpty()) {
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = extColors.groupedBackground,
+          modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Folder,
+              contentDescription = null,
+              tint = extColors.textDim,
+              modifier = Modifier.size(40.dp),
+            )
+            Text(
+              text = "هنوز فایلی در این بخش دانلود نشده است.",
+              style = MaterialTheme.typography.bodyMedium,
+              color = extColors.textSecondary,
+            )
+          }
+        }
+      } else {
+        LazyColumn(
+          modifier = Modifier.fillMaxWidth().weight(1f),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+          contentPadding = PaddingValues(bottom = 16.dp),
+        ) {
+          items(filtered, key = { it.id }) { rec ->
+            val isVoicePlaying = playback.activeUrl == rec.url && playback.isPlaying
+            DownloadedFileRow(
+              record = rec,
+              isPlaying = isVoicePlaying,
+              onOpen = {
+                when (rec.category) {
+                  DownloadCategory.VOICE -> voicePlayer.playLocalRecord(rec)
+                  DownloadCategory.IMAGE, DownloadCategory.GIF -> previewMediaRecord = rec
+                  else -> downloadManager.openDownloadedFile(context, rec)
+                }
+              },
+              onSave = {
+                scope.launch {
+                  val res = downloadManager.exportToPublicDeviceStorage(context, rec)
+                  val msg = res.getOrElse { it.message ?: "ذخیره فایل ناموفق بود." }
+                  Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+              },
+              onShare = { downloadManager.shareDownloadedFile(context, rec) },
+              onDelete = {
+                if (playback.activeUrl == rec.url) voicePlayer.stop()
+                scope.launch {
+                  downloadManager.deleteRecord(rec.id)
+                  refreshSummary()
+                  Toast.makeText(context, "فایل حذف شد.", Toast.LENGTH_SHORT).show()
+                }
+              },
+            )
+          }
+        }
+      }
+    }
+  }
+
+  val pendingCat = confirmClearCat
+  if (pendingCat != null) {
+    CardinalAlertDialog(
+      onDismissRequest = { confirmClearCat = null },
+      title = { Text("تایید پاکسازی") },
+      text = { Text("همه فایل‌های دسته «${pendingCat.persianLabel}» حذف شوند؟") },
+      confirmButton = {
+        Button(
+          onClick = {
+            confirmClearCat = null
+            scope.launch {
+              if (pendingCat == DownloadCategory.VOICE) voicePlayer.stop()
+              downloadManager.deleteByCategory(pendingCat)
+              refreshSummary()
+              Toast.makeText(context, "فایل‌های ${pendingCat.persianLabel} پاک شد.", Toast.LENGTH_SHORT).show()
+            }
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+        ) {
+          Text("پاک کردن")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { confirmClearCat = null }) { Text("لغو") }
+      },
+    )
+  }
+
+  val previewRec = previewMediaRecord
+  if (previewRec != null) {
+    val isVideoGif =
+      previewRec.category == DownloadCategory.GIF &&
+        (previewRec.mimeType.startsWith("video/", ignoreCase = true) ||
+          previewRec.fileName.endsWith(".mp4", ignoreCase = true) ||
+          previewRec.fileName.endsWith(".webm", ignoreCase = true))
     MediaLightboxDialog(
-      url = imgRec.url,
-      localFilePath = imgRec.localPath,
-      title = imgRec.fileName,
-      onDismiss = { previewImageRecord = null },
+      url = previewRec.url,
+      localFilePath = previewRec.localPath,
+      title = previewRec.fileName,
+      isGif = previewRec.category == DownloadCategory.GIF,
+      isVideoGif = isVideoGif,
+      onDismiss = { previewMediaRecord = null },
       onCopyLink = {},
-      onOpenExternal = { downloadManager.openDownloadedFile(context, imgRec) },
+      onOpenExternal = { downloadManager.openDownloadedFile(context, previewRec) },
       onSaveToGallery = {
         scope.launch {
-          val res = downloadManager.exportToPublicDeviceStorage(context, imgRec)
-          val msg = res.getOrElse { it.message ?: "ذخیره تصویر ناموفق بود." }
+          val res = downloadManager.exportToPublicDeviceStorage(context, previewRec)
+          val msg = res.getOrElse { it.message ?: "ذخیره فایل ناموفق بود." }
           Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
         }
       },
-      onShare = { downloadManager.shareDownloadedFile(context, imgRec) },
+      onShare = { downloadManager.shareDownloadedFile(context, previewRec) },
     )
   }
 }
@@ -603,6 +761,7 @@ private fun CategoryStatCard(
   count: Int,
   bytes: Long,
   color: Color,
+  showCount: Boolean = true,
   modifier: Modifier = Modifier,
 ) {
   val extColors = LocalCardinalColors.current
@@ -629,11 +788,13 @@ private fun CategoryStatCard(
         fontWeight = FontWeight.Bold,
         color = color,
       )
-      Text(
-        text = "${Formatters.formatInt(count)} فایل",
-        style = MaterialTheme.typography.labelSmall,
-        color = extColors.textSecondary,
-      )
+      if (showCount) {
+        Text(
+          text = "${Formatters.formatInt(count)} فایل",
+          style = MaterialTheme.typography.labelSmall,
+          color = extColors.textSecondary,
+        )
+      }
     }
   }
 }
@@ -656,6 +817,7 @@ private fun DownloadedFileRow(
   val catColor =
     when (record.category) {
       DownloadCategory.IMAGE -> ColorImages
+      DownloadCategory.GIF -> ColorGifs
       DownloadCategory.VOICE -> ColorVoices
       DownloadCategory.VIDEO -> ColorVideos
       DownloadCategory.FILE -> ColorFiles
@@ -685,6 +847,13 @@ private fun DownloadedFileRow(
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
           )
+        } else if (record.category == DownloadCategory.GIF) {
+          Text(
+            text = "GIF",
+            color = catColor,
+            fontWeight = FontWeight.Bold,
+            fontSize = 11.sp,
+          )
         } else {
           Icon(
             imageVector =
@@ -692,6 +861,7 @@ private fun DownloadedFileRow(
                 DownloadCategory.VOICE -> if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.AudioFile
                 DownloadCategory.VIDEO -> Icons.Rounded.PlayArrow
                 DownloadCategory.IMAGE -> Icons.Rounded.Image
+                DownloadCategory.GIF -> Icons.Rounded.Gif
                 DownloadCategory.FILE -> Icons.Rounded.Folder
               },
             contentDescription = null,

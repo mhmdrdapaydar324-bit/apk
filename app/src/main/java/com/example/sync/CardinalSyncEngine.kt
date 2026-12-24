@@ -2,6 +2,7 @@ package com.example.sync
 
 import com.example.data.model.AdDto
 import com.example.data.model.BadgeStatusDto
+import com.example.data.model.CallSummaryDto
 import com.example.data.model.OnlineUserStatusDto
 import com.example.data.model.PinnedMessageDto
 import com.example.data.model.PollDto
@@ -55,6 +56,8 @@ data class SyncLiveSnapshot(
   val unreadMentionsByChat: Map<Long, UnreadMentionInfoDto> = emptyMap(),
   val unreadReactionsByChat: Map<Long, UnreadReactionInfoDto> = emptyMap(),
   val activeAds: List<AdDto> = emptyList(),
+  val incomingCall: CallSummaryDto? = null,
+  val activeChatCalls: Map<Long, CallSummaryDto> = emptyMap(),
 )
 
 class CardinalSyncEngine(private val repo: CardinalRepository) {
@@ -84,6 +87,11 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
   @Volatile private var consecutiveFailures = 0
   @Volatile private var lastRetryAfterMs = 0L
   @Volatile private var lastNetworkTriggerMs = 0L
+  @Volatile private var callSyncListener: ((CallSummaryDto?, Map<Long, CallSummaryDto>) -> Unit)? = null
+
+  fun setCallSyncListener(listener: ((CallSummaryDto?, Map<Long, CallSummaryDto>) -> Unit)?) {
+    callSyncListener = listener
+  }
 
   private fun addNotifiedMessageId(id: Long): Boolean {
     synchronized(notifiedMsgLock) {
@@ -513,6 +521,10 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
           sync.newMessages.asSequence().filter { !it.isMine }.map { it.chatId }.toHashSet()
         val nextUnreadMentions = rawMentions
         val nextUnreadReactions = rawReactions
+        val nextActiveChatCalls =
+          sync.activeChatCalls.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        val nextIncomingCall = sync.incomingCall
+        callSyncListener?.invoke(nextIncomingCall, nextActiveChatCalls)
         val sameActiveChat = activeId != null && activeChatIdFlow.value == activeId
 
         _liveState.update { state ->
@@ -717,6 +729,10 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
                 if (syncedAds != null) {
                   if (state.activeAds == syncedAds) state.activeAds else syncedAds
                 } else state.activeAds,
+              incomingCall =
+                if (state.incomingCall == nextIncomingCall) state.incomingCall else nextIncomingCall,
+              activeChatCalls =
+                if (state.activeChatCalls == nextActiveChatCalls) state.activeChatCalls else nextActiveChatCalls,
             )
           if (next == state) state else next
         }

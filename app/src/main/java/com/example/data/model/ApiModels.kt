@@ -614,6 +614,8 @@ data class SyncResponseDto(
   @Json(name = "online_users") val onlineUsers: Map<String, OnlineUserStatusDto> = emptyMap(),
   @Json(name = "group_online_counts") val groupOnlineCounts: Map<String, Int> = emptyMap(),
   @Json(name = "active_ads") val activeAds: List<AdDto>? = null,
+  @Json(name = "incoming_call") val incomingCall: CallSummaryDto? = null,
+  @Json(name = "active_chat_calls") val activeChatCalls: Map<String, CallSummaryDto> = emptyMap(),
   @Json(name = "sync_time") val syncTime: String? = null,
 )
 
@@ -1306,5 +1308,132 @@ data class DeleteGifRequest(
   val id: Long? = null,
   @Json(name = "media_url") val mediaUrl: String? = null,
 )
+
+// Pure P2P WebRTC Calls (Voice / Video / Group / Channel)
+@JsonClass(generateAdapter = true)
+data class IceServerDto(
+  val urls: List<String> = emptyList(),
+  val username: String? = null,
+  val credential: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class CallParticipantDto(
+  @Json(name = "user_id") val userId: Long,
+  val username: String = "",
+  @Json(name = "full_name") val fullName: String = "",
+  @Json(name = "avatar_url") val avatarUrl: String? = null,
+  @Json(name = "role") val role: String = "member",
+  @Json(name = "can_speak") val canSpeak: Boolean = true,
+  @Json(name = "hand_raised") val handRaised: Boolean = false,
+  @Json(name = "is_muted") val isMuted: Boolean = false,
+  @Json(name = "is_video_on") val isVideoOn: Boolean = false,
+  @Json(name = "is_online") val isOnline: Boolean = true,
+  @Json(name = "joined_at") val joinedAt: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class CallSummaryDto(
+  val id: Long,
+  @Json(name = "chat_id") val chatId: Long,
+  @Json(name = "chat_title") val chatTitle: String = "",
+  @Json(name = "chat_type") val chatType: String = "private",
+  @Json(name = "chat_avatar_url") val chatAvatarUrl: String? = null,
+  @Json(name = "call_type") val callType: String = "voice",
+  val status: String = "ringing",
+  @Json(name = "initiator_id") val initiatorId: Long = 0L,
+  @Json(name = "initiator_name") val initiatorName: String = "",
+  @Json(name = "initiator_avatar_url") val initiatorAvatarUrl: String? = null,
+  @Json(name = "participant_count") val participantCount: Int = 0,
+  @Json(name = "started_at") val startedAt: String? = null,
+  @Json(name = "created_at") val createdAt: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class CallDetailDto(
+  val id: Long,
+  @Json(name = "chat_id") val chatId: Long,
+  @Json(name = "chat_title") val chatTitle: String = "",
+  @Json(name = "chat_type") val chatType: String = "private",
+  @Json(name = "chat_avatar_url") val chatAvatarUrl: String? = null,
+  @Json(name = "call_type") val callType: String = "voice",
+  val status: String = "active",
+  @Json(name = "initiator_id") val initiatorId: Long = 0L,
+  @Json(name = "is_admin") val isAdmin: Boolean = false,
+  @Json(name = "can_speak") val canSpeak: Boolean = true,
+  val participants: List<CallParticipantDto> = emptyList(),
+  @Json(name = "ice_servers") val iceServers: List<IceServerDto> = emptyList(),
+  @Json(name = "started_at") val startedAt: String? = null,
+  @Json(name = "created_at") val createdAt: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class CallSignalDto(
+  val id: Long = 0L,
+  @Json(name = "from_user_id") val fromUserId: Long,
+  @Json(name = "to_user_id") val toUserId: Long,
+  val type: String,
+  val payload: String = "",
+  @Json(name = "created_at") val createdAt: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class CallActionResponseDto(
+  val ok: Boolean = true,
+  val call: CallDetailDto? = null,
+  @Json(name = "call_summary") val callSummary: CallSummaryDto? = null,
+  val message: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class CallPollResponseDto(
+  val call: CallDetailDto? = null,
+  val status: String = "active",
+  val participants: List<CallParticipantDto> = emptyList(),
+  val signals: List<CallSignalDto> = emptyList(),
+  @Json(name = "latest_signal_id") val latestSignalId: Long = 0L,
+  @Json(name = "ice_servers") val iceServers: List<IceServerDto> = emptyList(),
+  @Json(name = "ended_reason") val endedReason: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class ActiveCallsResponseDto(
+  @Json(name = "active_calls") val activeCalls: List<CallSummaryDto> = emptyList(),
+  val call: CallSummaryDto? = null,
+  @Json(name = "incoming_call") val incomingCall: CallSummaryDto? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class StartCallRequest(
+  @Json(name = "call_type") val callType: String = "voice",
+)
+
+@JsonClass(generateAdapter = true)
+data class JoinCallRequest(
+  @Json(name = "is_video_on") val isVideoOn: Boolean = false,
+  @Json(name = "is_muted") val isMuted: Boolean = false,
+)
+
+@JsonClass(generateAdapter = true)
+data class LeaveCallRequest(
+  @Json(name = "end_for_all") val endForAll: Boolean = false,
+)
+
+@JsonClass(generateAdapter = true)
+data class SendCallSignalRequest(
+  @Json(name = "to_user_id") val toUserId: Long,
+  val type: String,
+  val payload: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class UpdateCallStateRequest(
+  @Json(name = "is_muted") val isMuted: Boolean? = null,
+  @Json(name = "is_video_on") val isVideoOn: Boolean? = null,
+  @Json(name = "hand_raised") val handRaised: Boolean? = null,
+  @Json(name = "target_user_id") val targetUserId: Long? = null,
+  @Json(name = "can_speak") val canSpeak: Boolean? = null,
+)
+
 
 

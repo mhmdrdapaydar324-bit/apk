@@ -39,6 +39,7 @@ import okhttp3.Request
 
 enum class DownloadCategory(val folderName: String, val persianLabel: String) {
   IMAGE("images", "تصاویر"),
+  GIF("gifs", "گیف‌ها"),
   VOICE("voices", "پیام‌های صوتی"),
   VIDEO("videos", "ویدیوها"),
   FILE("files", "سایر فایل‌ها"),
@@ -67,6 +68,8 @@ sealed interface DownloadState {
 data class StorageSummary(
   val imageBytes: Long = 0L,
   val imageCount: Int = 0,
+  val gifBytes: Long = 0L,
+  val gifCount: Int = 0,
   val voiceBytes: Long = 0L,
   val voiceCount: Int = 0,
   val videoBytes: Long = 0L,
@@ -75,8 +78,8 @@ data class StorageSummary(
   val fileCount: Int = 0,
   val imageCacheBytes: Long = 0L,
 ) {
-  val totalDownloadsBytes: Long get() = imageBytes + voiceBytes + videoBytes + fileBytes
-  val totalDownloadsCount: Int get() = imageCount + voiceCount + videoCount + fileCount
+  val totalDownloadsBytes: Long get() = imageBytes + gifBytes + voiceBytes + videoBytes + fileBytes
+  val totalDownloadsCount: Int get() = imageCount + gifCount + voiceCount + videoCount + fileCount
 }
 
 class CardinalDownloadManager(private val appContext: Context) {
@@ -129,7 +132,23 @@ class CardinalDownloadManager(private val appContext: Context) {
       for (rec in loaded) {
         val f = File(rec.localPath)
         if (f.exists() && f.isFile && f.length() > 0L) {
-          val normalized = if (rec.sizeBytes != f.length()) rec.copy(sizeBytes = f.length()) else rec
+          val migratedCategory =
+            if (
+              rec.category != DownloadCategory.GIF &&
+                (rec.fileName.endsWith(".gif", ignoreCase = true) ||
+                  rec.mimeType.equals("image/gif", ignoreCase = true) ||
+                  rec.localPath.contains("/gifs/"))
+            ) {
+              DownloadCategory.GIF
+            } else {
+              rec.category
+            }
+          val normalized =
+            if (rec.sizeBytes != f.length() || migratedCategory != rec.category) {
+              rec.copy(sizeBytes = f.length(), category = migratedCategory)
+            } else {
+              rec
+            }
           if (normalized !== rec) dirty = true
           valid.add(normalized)
           recordsByUrl[normalized.url] = normalized
@@ -574,6 +593,8 @@ class CardinalDownloadManager(private val appContext: Context) {
   suspend fun computeStorageSummary(context: Context): StorageSummary = withContext(Dispatchers.IO) {
     var imgBytes = 0L
     var imgCount = 0
+    var gifBytes = 0L
+    var gifCount = 0
     var voiceBytes = 0L
     var voiceCount = 0
     var videoBytes = 0L
@@ -586,6 +607,10 @@ class CardinalDownloadManager(private val appContext: Context) {
         DownloadCategory.IMAGE -> {
           imgBytes += rec.sizeBytes
           imgCount++
+        }
+        DownloadCategory.GIF -> {
+          gifBytes += rec.sizeBytes
+          gifCount++
         }
         DownloadCategory.VOICE -> {
           voiceBytes += rec.sizeBytes
@@ -608,6 +633,8 @@ class CardinalDownloadManager(private val appContext: Context) {
     StorageSummary(
       imageBytes = imgBytes,
       imageCount = imgCount,
+      gifBytes = gifBytes,
+      gifCount = gifCount,
       voiceBytes = voiceBytes,
       voiceCount = voiceCount,
       videoBytes = videoBytes,
@@ -652,17 +679,21 @@ class CardinalDownloadManager(private val appContext: Context) {
       return sb.toString()
     }
 
-    fun resolveCategory(media: MediaDto): DownloadCategory =
-      when {
+    fun resolveCategory(media: MediaDto): DownloadCategory {
+      val isFileMode = media.type.equals("file", ignoreCase = true) && !media.isVoice
+      return when {
+        !isFileMode && media.isGifMedia -> DownloadCategory.GIF
         media.isAudioOrVoice -> DownloadCategory.VOICE
-        media.type == "image" -> DownloadCategory.IMAGE
-        media.type == "video" -> DownloadCategory.VIDEO
+        media.type.equals("image", ignoreCase = true) -> DownloadCategory.IMAGE
+        media.type.equals("video", ignoreCase = true) -> DownloadCategory.VIDEO
         else -> DownloadCategory.FILE
       }
+    }
 
     fun defaultMime(category: DownloadCategory): String =
       when (category) {
         DownloadCategory.IMAGE -> "image/*"
+        DownloadCategory.GIF -> "image/gif"
         DownloadCategory.VOICE -> "audio/mp4"
         DownloadCategory.VIDEO -> "video/*"
         DownloadCategory.FILE -> "application/octet-stream"
@@ -681,6 +712,7 @@ class CardinalDownloadManager(private val appContext: Context) {
           else ->
             when (category) {
               DownloadCategory.IMAGE -> "image.jpg"
+              DownloadCategory.GIF -> "animation.gif"
               DownloadCategory.VOICE -> "voice.m4a"
               DownloadCategory.VIDEO -> "video.mp4"
               DownloadCategory.FILE -> "file.bin"

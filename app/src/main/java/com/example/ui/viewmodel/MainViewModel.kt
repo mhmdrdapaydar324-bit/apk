@@ -1096,13 +1096,17 @@ class MainViewModel(
     _uiState.update { it.copy(userProfilePreview = null) }
   }
 
-  fun openInvitePreview(code: String, onAlreadyMember: ((Long) -> Unit)? = null) {
+  fun openInvitePreview(
+    code: String,
+    aroundId: Long? = null,
+    onAlreadyMember: ((Long) -> Unit)? = null,
+  ) {
     val cleanCode = AdTargetParser.extractInviteCode(code)
     if (cleanCode.isEmpty()) return
     viewModelScope.launch {
       _inviteModalState.value = InviteModalState(isLoading = true, loadingCode = cleanCode)
       _uiState.update { it.copy(isLoadingInvitePreview = true, invitePreview = null) }
-      when (val res = repo.previewByInvite(cleanCode)) {
+      when (val res = repo.previewByInvite(cleanCode, aroundId?.takeIf { it > 0L })) {
         is ApiResult.Success -> {
           val data = res.data.copy(inviteCode = res.data.inviteCode ?: cleanCode)
           if (data.isMember && data.chat != null && onAlreadyMember != null) {
@@ -1121,7 +1125,17 @@ class MainViewModel(
         }
         is ApiResult.Error -> {
           _uiState.update { it.copy(isLoadingInvitePreview = false, invitePreview = null) }
-          if (res.isRouteMissing) {
+          val isBanned =
+            res.httpCode == 403 ||
+              res.errorCode.equals("BANNED_FROM_CHAT", ignoreCase = true)
+          if (isBanned) {
+            _inviteModalState.value =
+              InviteModalState(
+                errorMessage =
+                  "شما از این کانال یا گروه اخراج یا مسدود شده‌اید و امکان استفاده از لینک دعوت را ندارید.",
+                errorCode = null,
+              )
+          } else if (res.isRouteMissing) {
             _inviteModalState.value = InviteModalState(fallbackJoinCode = cleanCode)
           } else {
             _inviteModalState.value =
@@ -1160,10 +1174,18 @@ class MainViewModel(
           onJoined(res.data.chat.id)
         }
         is ApiResult.Error -> {
+          val isBanned =
+            res.httpCode == 403 ||
+              res.errorCode.equals("BANNED_FROM_CHAT", ignoreCase = true)
           _inviteModalState.value =
             InviteModalState(
-              errorMessage = res.message.ifBlank { "امکان عضویت با این لینک دعوت وجود ندارد." },
-              errorCode = cleanCode,
+              errorMessage =
+                if (isBanned) {
+                  "شما از این کانال یا گروه اخراج یا مسدود شده‌اید و امکان استفاده از لینک دعوت را ندارید."
+                } else {
+                  res.message.ifBlank { "امکان عضویت با این لینک دعوت وجود ندارد." }
+                },
+              errorCode = if (isBanned) null else cleanCode,
             )
         }
       }

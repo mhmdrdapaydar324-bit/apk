@@ -539,11 +539,23 @@ object Formatters {
 
   fun formatPhone(phone: String): String = ltrIsolate(phone.trim())
 
+  private val yellowBadgeActiveCache =
+    java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Boolean>>()
+  private const val YELLOW_BADGE_CACHE_TTL_MS = 30_000L
+
   fun isYellowBadgeActive(isPremiumYellow: Boolean, expiresAtIso: String?): Boolean {
     if (!isPremiumYellow) return false
-    if (expiresAtIso.isNullOrBlank()) return true
-    val remaining = formatRemainingDays(expiresAtIso) ?: return true
-    return remaining > 0
+    val key = expiresAtIso?.trim().orEmpty()
+    if (key.isEmpty()) return true
+    val nowMs = System.currentTimeMillis()
+    yellowBadgeActiveCache[key]?.let { (ts, cachedActive) ->
+      if (nowMs - ts < YELLOW_BADGE_CACHE_TTL_MS) return cachedActive
+    }
+    val remaining = formatRemainingDays(key) ?: return true
+    val active = remaining > 0
+    if (yellowBadgeActiveCache.size >= 256) yellowBadgeActiveCache.clear()
+    yellowBadgeActiveCache[key] = nowMs to active
+    return active
   }
 
   fun formatDeviceName(raw: String?, platform: String?): String {

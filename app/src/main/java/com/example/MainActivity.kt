@@ -62,11 +62,15 @@ import com.example.data.repository.AuthSessionState
 import com.example.data.repository.CardinalRepository
 import com.example.sync.CardinalSyncEngine
 import com.example.sync.CardinalSyncService
+import com.example.call.CallPhase
+import com.example.ui.components.ActiveCallScreen
 import com.example.ui.components.AvatarLightboxDialog
 import com.example.ui.components.CardinalAlertDialog
 import com.example.ui.components.CardinalAvatar
+import com.example.ui.components.IncomingCallOverlay
 import com.example.ui.components.LocalDownloadedHeavyAvatars
 import com.example.ui.components.LocalOnMarkHeavyAvatarDownloaded
+import com.example.ui.components.MiniCallBar
 import com.example.ui.components.OfficialBotBadge
 import com.example.ui.components.VerifiedBadgesRow
 import com.example.ui.components.resolveAvatarRingStyle
@@ -96,6 +100,7 @@ class MainActivity : ComponentActivity() {
     val app = application as CardinalApplication
     repository = app.repository
     val syncEngine = app.syncEngine
+    val callManager = app.callManager
     CardinalNotificationHelper.ensureChannels(applicationContext)
     extractTargetFromIntent(intent)
 
@@ -449,6 +454,74 @@ class MainActivity : ComponentActivity() {
               },
             )
           }
+
+          // Global Pure P2P WebRTC Call Overlays & Mini Bar
+          val callState by callManager.state.collectAsStateWithLifecycle()
+          var pendingAnswerWithVideo by remember { mutableStateOf<Boolean?>(null) }
+          val callPermLauncher =
+            rememberLauncherForActivityResult(
+              ActivityResultContracts.RequestMultiplePermissions()
+            ) { _ ->
+              callManager.answerIncomingCall(withVideo = pendingAnswerWithVideo)
+              pendingAnswerWithVideo = null
+            }
+          LaunchedEffect(callState.errorMessage) {
+            val err = callState.errorMessage
+            if (!err.isNullOrBlank()) {
+              Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+              callManager.clearError()
+            }
+          }
+          if (callState.hasIncoming) {
+            IncomingCallOverlay(
+              callState = callState,
+              onAcceptAudio = {
+                pendingAnswerWithVideo = false
+                callPermLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+              },
+              onAcceptVideo = {
+                pendingAnswerWithVideo = true
+                callPermLauncher.launch(
+                  arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+                )
+              },
+              onDecline = { callManager.declineIncomingCall() },
+            )
+          } else if (callState.isInCall && !callState.isMinimized) {
+            ActiveCallScreen(
+              callState = callState,
+              eglBaseContext = callManager.getEglBaseContext(),
+              localVideoTrack =
+                if (callState.localVideoTrackVersion >= 0) callManager.getLocalVideoTrack() else null,
+              getRemoteVideoTrack = { uid ->
+                if (callState.remoteVideoTracksVersion >= 0) callManager.getRemoteVideoTrack(uid)
+                else null
+              },
+              firstRemoteVideoTrack =
+                if (callState.remoteVideoTracksVersion >= 0) callManager.getFirstRemoteVideoTrack()
+                else null,
+              onMinimize = { callManager.setMinimized(true) },
+              onToggleMute = { callManager.toggleMute() },
+              onToggleVideo = { callManager.toggleVideo() },
+              onSwitchCamera = { callManager.switchCamera() },
+              onToggleSpeaker = { callManager.toggleSpeaker() },
+              onToggleHandRaise = { callManager.toggleHandRaise() },
+              onAllowSpeak = { uid, allow -> callManager.setParticipantCanSpeak(uid, allow) },
+              onHangup = { endForAll -> callManager.leaveCall(endForAll = endForAll) },
+            )
+          } else if (callState.isInCall && callState.isMinimized) {
+            Box(
+              modifier = Modifier.fillMaxSize().statusBarsPadding().padding(top = 6.dp),
+              contentAlignment = Alignment.TopCenter,
+            ) {
+              MiniCallBar(
+                callState = callState,
+                onExpand = { callManager.setMinimized(false) },
+                onToggleMute = { callManager.toggleMute() },
+                onHangup = { callManager.leaveCall(endForAll = false) },
+              )
+            }
+          }
         }
       }
     }
@@ -532,9 +605,14 @@ private fun CardinalMainNav(
         else -> {
           when (val target = AdTargetParser.parseRawUrl(deepLink)) {
             is ParsedTarget.Invite ->
-              mainViewModel.openInvitePreview(target.code) { chatId ->
-                navController.navigate("chat/$chatId") { launchSingleTop = true }
-              }
+              mainViewModel.openInvitePreview(
+                code = target.code,
+                onAlreadyMember = { chatId ->
+                  val jumpSuffix = if (target.postId > 0L) "?jumpTo=${target.postId}" else ""
+                  navController.navigate("chat/$chatId$jumpSuffix") { launchSingleTop = true }
+                },
+                aroundId = target.postId.takeIf { it > 0L },
+              )
             is ParsedTarget.Mention -> {
               mainViewModel.resolveUsername(target.handle, target.postId) { chatId, pId, isPreview ->
                 val route =

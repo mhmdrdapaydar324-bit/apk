@@ -1504,7 +1504,8 @@ class ChatViewModel(
 
   private fun downloadCategoryFromMessageType(messageType: String): DownloadCategory =
     when (messageType) {
-      "image_link", "gif_link" -> DownloadCategory.IMAGE
+      "gif_link" -> DownloadCategory.GIF
+      "image_link" -> DownloadCategory.IMAGE
       "video_link" -> DownloadCategory.VIDEO
       "voice_link" -> DownloadCategory.VOICE
       else -> DownloadCategory.FILE

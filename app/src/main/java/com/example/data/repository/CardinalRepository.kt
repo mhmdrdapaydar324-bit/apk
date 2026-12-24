@@ -621,14 +621,22 @@ class CardinalRepository(context: Context) {
     api.previewPublicChat(id, limit, aroundId)
   }
 
-  suspend fun previewByInvite(code: String): ApiResult<PublicChatPreviewResponseDto> {
+  suspend fun previewByInvite(
+    code: String,
+    aroundId: Long? = null,
+  ): ApiResult<PublicChatPreviewResponseDto> {
     val cleanCode = AdTargetParser.extractInviteCode(code)
     if (cleanCode.isBlank()) {
       return ApiResult.Error(400, "INVALID_INVITE", "کد دعوت نامعتبر است.")
     }
-    var res = safeCall { api.previewByInvite(cleanCode) }
-    if (res is ApiResult.Error && res.isRouteMissing) {
-      res = safeCall { api.previewByInviteQuery(cleanCode) }
+    val safeAroundId = aroundId?.takeIf { it > 0L }
+    var res = safeCall { api.previewByInvite(cleanCode, safeAroundId) }
+    if (res is ApiResult.Error) {
+      val isBanned =
+        res.httpCode == 403 || res.errorCode.equals("BANNED_FROM_CHAT", ignoreCase = true)
+      if (!isBanned && res.isRouteMissing) {
+        res = safeCall { api.previewByInviteQuery(cleanCode, safeAroundId) }
+      }
     }
     return res
   }
@@ -1717,5 +1725,60 @@ class CardinalRepository(context: Context) {
     mediaUrl: String? = null,
   ): ApiResult<GenericActionResponseDto> = safeCall {
     api.deleteSavedGif(DeleteGifRequest(id = id, mediaUrl = mediaUrl))
+  }
+
+  // Pure P2P WebRTC Calls
+  suspend fun startCall(chatId: Long, callType: String): ApiResult<CallActionResponseDto> = safeCall {
+    api.startCall(chatId, StartCallRequest(callType = callType))
+  }
+
+  suspend fun getActiveCalls(): ApiResult<ActiveCallsResponseDto> = safeCall {
+    api.getActiveCalls()
+  }
+
+  suspend fun getChatActiveCall(chatId: Long): ApiResult<ActiveCallsResponseDto> = safeCall {
+    api.getChatActiveCall(chatId)
+  }
+
+  suspend fun joinCall(
+    callId: Long,
+    isVideoOn: Boolean = false,
+    isMuted: Boolean = false,
+  ): ApiResult<CallActionResponseDto> = safeCall {
+    api.joinCall(callId, JoinCallRequest(isVideoOn = isVideoOn, isMuted = isMuted))
+  }
+
+  suspend fun declineCall(callId: Long): ApiResult<GenericActionResponseDto> = safeCall {
+    api.declineCall(callId)
+  }
+
+  suspend fun leaveCall(
+    callId: Long,
+    endForAll: Boolean = false,
+  ): ApiResult<GenericActionResponseDto> = safeCall {
+    api.leaveCall(callId, LeaveCallRequest(endForAll = endForAll))
+  }
+
+  suspend fun sendCallSignal(
+    callId: Long,
+    toUserId: Long,
+    type: String,
+    payload: String,
+  ): ApiResult<GenericActionResponseDto> = safeCall {
+    api.sendCallSignal(callId, SendCallSignalRequest(toUserId = toUserId, type = type, payload = payload))
+  }
+
+  suspend fun pollCall(
+    callId: Long,
+    sinceSignalId: Long,
+  ): ApiResult<CallPollResponseDto> = safeCall {
+    api.pollCall(callId, sinceSignalId = sinceSignalId)
+  }
+
+  suspend fun updateCallState(
+    callId: Long,
+    request: UpdateCallStateRequest,
+  ): ApiResult<CallActionResponseDto> = safeCall {
+    api.updateCallState(callId, request)
   }
 }
