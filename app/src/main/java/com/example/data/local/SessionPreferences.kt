@@ -52,6 +52,7 @@ class SessionPreferences(private val context: Context) {
   private val autoDownloadMaxMbKey = intPreferencesKey("auto_download_max_mb_v1")
   private val downloadRetentionDaysKey = intPreferencesKey("download_retention_days_v1")
   private val autoPlayGifsKey = booleanPreferencesKey("auto_play_gifs_v1")
+  private val emojiTrayModeKey = stringPreferencesKey("emoji_tray_mode_v1")
 
   @Volatile private var cachedToken: String? = null
   @Volatile private var cachedUserId: Long? = null
@@ -155,6 +156,11 @@ class SessionPreferences(private val context: Context) {
           autoPlayGifs = prefs[autoPlayGifsKey] ?: true,
         )
       }
+      .distinctUntilChanged()
+
+  val emojiTrayModeFlow: Flow<String> =
+    safeDataFlow
+      .map { prefs -> if (prefs[emojiTrayModeKey] == "gif") "gif" else "emoji" }
       .distinctUntilChanged()
 
   suspend fun getToken(): String? =
@@ -350,6 +356,11 @@ class SessionPreferences(private val context: Context) {
     context.dataStore.edit { it[autoPlayGifsKey] = enabled }
   }
 
+  suspend fun setEmojiTrayMode(mode: String) {
+    val normalized = if (mode == "gif") "gif" else "emoji"
+    context.dataStore.edit { it[emojiTrayModeKey] = normalized }
+  }
+
   suspend fun clearSession() {
     cachedToken = null
     cachedUserId = null
@@ -373,6 +384,7 @@ class SessionPreferences(private val context: Context) {
       val savedAutoMaxMb = prefs[autoDownloadMaxMbKey]
       val savedRetention = prefs[downloadRetentionDaysKey]
       val savedAutoPlayGifs = prefs[autoPlayGifsKey]
+      val savedEmojiTrayMode = prefs[emojiTrayModeKey]
       prefs.clear()
       if (savedTheme != null) prefs[themeModeKey] = savedTheme
       if (savedWallpaper != null) prefs[wallpaperKey] = savedWallpaper
@@ -388,6 +400,7 @@ class SessionPreferences(private val context: Context) {
       if (savedAutoMaxMb != null) prefs[autoDownloadMaxMbKey] = savedAutoMaxMb
       if (savedRetention != null) prefs[downloadRetentionDaysKey] = savedRetention
       if (savedAutoPlayGifs != null) prefs[autoPlayGifsKey] = savedAutoPlayGifs
+      if (savedEmojiTrayMode != null) prefs[emojiTrayModeKey] = savedEmojiTrayMode
     }
   }
 }

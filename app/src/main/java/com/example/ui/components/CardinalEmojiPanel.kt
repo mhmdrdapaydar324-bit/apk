@@ -52,7 +52,7 @@ import com.example.ui.theme.LocalCardinalColors
 import java.text.BreakIterator
 import java.util.Locale
 
-private enum class EmojiPanelMode {
+enum class EmojiPanelMode {
   EMOJI,
   GIF,
 }
@@ -243,6 +243,8 @@ fun deleteGraphemeFromState(state: TextFieldState): String {
 fun CardinalEmojiPanel(
   recentEmojis: List<String>,
   height: Dp,
+  panelMode: EmojiPanelMode,
+  onPanelModeChange: (EmojiPanelMode) -> Unit,
   onEmojiSelected: (String) -> Unit,
   onBackspace: () -> Unit,
   onGifSelected: (GifItem) -> Unit = {},
@@ -262,7 +264,6 @@ fun CardinalEmojiPanel(
       initialValue = DownloadPreferences()
     )
 
-  var panelMode by remember { mutableStateOf(EmojiPanelMode.EMOJI) }
   var selectedCategoryId by remember {
     mutableStateOf(if (recentEmojis.size >= 8) "recent" else "smileys")
   }
@@ -345,7 +346,7 @@ fun CardinalEmojiPanel(
             Modifier.padding(horizontal = 3.dp)
               .minimumInteractiveComponentSize()
               .clip(RoundedCornerShape(999.dp))
-              .clickable { panelMode = EmojiPanelMode.GIF }
+              .clickable { onPanelModeChange(EmojiPanelMode.GIF) }
               .testTag("emoji_switch_to_gif_button"),
         ) {
           Text(
@@ -424,7 +425,7 @@ fun CardinalEmojiPanel(
             modifier =
               Modifier.minimumInteractiveComponentSize()
                 .clip(RoundedCornerShape(999.dp))
-                .clickable { panelMode = EmojiPanelMode.EMOJI }
+                .clickable { onPanelModeChange(EmojiPanelMode.EMOJI) }
                 .testTag("gif_switch_to_emoji_button"),
           ) {
             Text(
@@ -667,7 +668,7 @@ fun CardinalEmojiPanel(
             modifier =
               Modifier.clip(RoundedCornerShape(999.dp))
                 .background(if (active) extColors.accentSoft else Color.Transparent)
-                .clickable { panelMode = mode }
+                .clickable { onPanelModeChange(mode) }
                 .padding(horizontal = 16.dp, vertical = 3.dp),
             contentAlignment = Alignment.Center,
           ) {

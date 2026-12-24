@@ -1773,16 +1773,50 @@ fun LinkMediaCard(
       var retryKey by remember(safeMediaUrl) { mutableIntStateOf(0) }
       val dataBitmap = rememberDataUriImageBitmap(safeMediaUrl, maxDim = 768)
       val density = LocalDensity.current
-      val targetWidthPx = remember(density) { with(density) { 276.dp.roundToPx() }.coerceIn(240, 1080) }
+      var naturalRatio by remember(safeMediaUrl) { mutableFloatStateOf(0f) }
+      val resolvedRatio =
+        remember(dataBitmap, naturalRatio) {
+          when {
+            dataBitmap != null && dataBitmap.height > 0 ->
+              dataBitmap.width.toFloat() / dataBitmap.height.toFloat()
+            naturalRatio > 0f -> naturalRatio
+            else -> 0f
+          }
+        }
+      val maxBubbleW = 264.dp
+      val maxBubbleH = 310.dp
+      val minBubbleW = 136.dp
+      val minBubbleH = 92.dp
+      val (boxWidth, boxHeight) =
+        remember(resolvedRatio) {
+          if (resolvedRatio <= 0f) {
+            236.dp to 180.dp
+          } else {
+            val clampedRatio = resolvedRatio.coerceIn(0.42f, 2.6f)
+            if (clampedRatio >= 1f) {
+              val h = (maxBubbleW / clampedRatio).coerceIn(minBubbleH, maxBubbleH)
+              maxBubbleW to h
+            } else {
+              val idealH = maxBubbleW / clampedRatio
+              if (idealH <= maxBubbleH) {
+                maxBubbleW to idealH.coerceAtLeast(minBubbleH)
+              } else {
+                val fittedW = (maxBubbleH * clampedRatio).coerceIn(minBubbleW, maxBubbleW)
+                fittedW to maxBubbleH
+              }
+            }
+          }
+        }
+      val maxWpx = remember(density) { with(density) { 264.dp.roundToPx() }.coerceIn(320, 1080) }
+      val maxHpx = remember(density) { with(density) { 310.dp.roundToPx() }.coerceIn(320, 1280) }
 
       Box(
         modifier =
           modifier
-            .widthIn(min = 180.dp, max = 276.dp)
-            .heightIn(min = 84.dp, max = 440.dp)
-            .fillMaxWidth()
+            .width(boxWidth)
+            .height(boxHeight)
             .clip(RoundedCornerShape(14.dp))
-            .background(Color.Black.copy(alpha = 0.14f))
+            .background(Color.Black.copy(alpha = 0.08f))
             .clickable { if (localFile != null || dataBitmap != null || !imgError) showLightbox = true },
         contentAlignment = Alignment.Center,
       ) {
@@ -1791,18 +1825,18 @@ fun LinkMediaCard(
             bitmap = dataBitmap,
             contentDescription = media.filename ?: "تصویر",
             contentScale = ContentScale.Fit,
-            modifier = Modifier.fillMaxWidth().heightIn(max = 440.dp),
+            modifier = Modifier.fillMaxSize(),
           )
         } else {
           val modelData: Any = localFile ?: safeMediaUrl
           val mediaReq =
-            remember(modelData, retryKey, context, targetWidthPx) {
+            remember(modelData, retryKey, context, maxWpx, maxHpx) {
               ImageRequest.Builder(context)
                 .data(modelData)
-                .size(coil.size.Size(targetWidthPx, coil.size.Dimension.Undefined))
+                .size(coil.size.Size(maxWpx, maxHpx))
                 .scale(coil.size.Scale.FIT)
                 .precision(Precision.INEXACT)
-                .crossfade(false)
+                .crossfade(100)
                 .setParameter("retry_key", retryKey)
                 .build()
             }
@@ -1813,11 +1847,16 @@ fun LinkMediaCard(
             onState = { st ->
               imgLoading = st is AsyncImagePainter.State.Loading
               imgError = st is AsyncImagePainter.State.Error
-              if (st is AsyncImagePainter.State.Error) {
+              if (st is AsyncImagePainter.State.Success) {
+                val sz = st.painter.intrinsicSize
+                if (sz != androidx.compose.ui.geometry.Size.Unspecified && sz.width > 0f && sz.height > 0f) {
+                  naturalRatio = sz.width / sz.height
+                }
+              } else if (st is AsyncImagePainter.State.Error) {
                 Log.w("CardinalMedia", "Failed to load media ($safeMediaUrl): ${st.result.throwable.message}")
               }
             },
-            modifier = Modifier.fillMaxWidth().heightIn(max = 440.dp),
+            modifier = Modifier.fillMaxSize(),
           )
         }
 

@@ -265,6 +265,28 @@ fun ChatDetailScreen(
   var showPreviewInfoSheet by remember(chatId) { mutableStateOf(false) }
 
   val recentEmojis by mainViewModel.recentEmojis.collectAsStateWithLifecycle()
+  val appForEmojiPrefs = remember(context) { context.applicationContext as CardinalApplication }
+  val savedEmojiTrayModeStr by
+    appForEmojiPrefs.repository.prefs.emojiTrayModeFlow.collectAsStateWithLifecycle(
+      initialValue = "emoji"
+    )
+  var preferredPanelMode by
+    remember(savedEmojiTrayModeStr) {
+      mutableStateOf(
+        if (savedEmojiTrayModeStr == "gif") EmojiPanelMode.GIF else EmojiPanelMode.EMOJI
+      )
+    }
+  val onPanelModeChange: (EmojiPanelMode) -> Unit =
+    remember(scope, appForEmojiPrefs) {
+      { nextMode ->
+        preferredPanelMode = nextMode
+        scope.launch {
+          appForEmojiPrefs.repository.prefs.setEmojiTrayMode(
+            if (nextMode == EmojiPanelMode.GIF) "gif" else "emoji"
+          )
+        }
+      }
+    }
   var trayMode by remember(chatId) { mutableStateOf(InputTrayMode.NONE) }
   var holdingHeightForImeOpen by remember(chatId) { mutableStateOf(false) }
   var showSendOptionsMenu by remember(chatId) { mutableStateOf(false) }
@@ -1780,6 +1802,8 @@ fun ChatDetailScreen(
             slowModeWaitSeconds = state.slowModeWaitSeconds,
             showSendOptionsMenu = showSendOptionsMenu,
             trayMode = trayMode,
+            preferredPanelMode = preferredPanelMode,
+            onPanelModeChange = onPanelModeChange,
             holdingHeightForImeOpen = holdingHeightForImeOpen,
             savedImeHeightPx = savedImeHeightPx,
             imeOnlyState = imeOnlyState,
@@ -4068,6 +4092,8 @@ private class MutableBooleanRef(var value: Boolean = false)
 @Composable
 private fun UnifiedInputTray(
   trayMode: InputTrayMode,
+  preferredPanelMode: EmojiPanelMode,
+  onPanelModeChange: (EmojiPanelMode) -> Unit,
   holdingHeightForImeOpen: Boolean,
   savedImeHeightPx: Int,
   imeOnlyState: State<Int>,
@@ -4106,6 +4132,8 @@ private fun UnifiedInputTray(
       CardinalEmojiPanel(
         recentEmojis = recentEmojis,
         height = fallbackHeightDp,
+        panelMode = preferredPanelMode,
+        onPanelModeChange = onPanelModeChange,
         onEmojiSelected = onEmojiSelected,
         onBackspace = onBackspace,
         onGifSelected = onGifSelected,
@@ -5311,6 +5339,8 @@ private fun ChatComposerBar(
   slowModeWaitSeconds: Int,
   showSendOptionsMenu: Boolean,
   trayMode: InputTrayMode,
+  preferredPanelMode: EmojiPanelMode,
+  onPanelModeChange: (EmojiPanelMode) -> Unit,
   holdingHeightForImeOpen: Boolean,
   savedImeHeightPx: Int,
   imeOnlyState: State<Int>,
@@ -5906,14 +5936,40 @@ private fun ChatComposerBar(
           },
           modifier = Modifier.size(44.dp).minimumInteractiveComponentSize().testTag("chat_emoji_toggle"),
         ) {
-          Icon(
-            imageVector =
-              if (trayMode == InputTrayMode.EMOJI) Icons.Outlined.Keyboard
-              else Icons.Outlined.SentimentSatisfiedAlt,
-            contentDescription = if (trayMode == InputTrayMode.EMOJI) "کیبورد" else "ایموجی",
-            tint = if (trayMode == InputTrayMode.EMOJI) extColors.accentText else extColors.textSecondary,
-            modifier = Modifier.size(22.dp),
-          )
+          when {
+            trayMode == InputTrayMode.EMOJI -> {
+              Icon(
+                imageVector = Icons.Outlined.Keyboard,
+                contentDescription = "کیبورد",
+                tint = extColors.accentText,
+                modifier = Modifier.size(22.dp),
+              )
+            }
+            preferredPanelMode == EmojiPanelMode.GIF -> {
+              Surface(
+                shape = RoundedCornerShape(7.dp),
+                color = extColors.accentSoft,
+                border = BorderStroke(1.3.dp, extColors.accentText.copy(alpha = 0.85f)),
+              ) {
+                Text(
+                  text = "GIF",
+                  color = extColors.accentText,
+                  fontSize = 10.sp,
+                  fontWeight = FontWeight.ExtraBold,
+                  letterSpacing = 0.4.sp,
+                  modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                )
+              }
+            }
+            else -> {
+              Icon(
+                imageVector = Icons.Outlined.SentimentSatisfiedAlt,
+                contentDescription = "ایموجی",
+                tint = extColors.textSecondary,
+                modifier = Modifier.size(22.dp),
+              )
+            }
+          }
         }
       }
     }
@@ -5922,6 +5978,8 @@ private fun ChatComposerBar(
 
   UnifiedInputTray(
     trayMode = trayMode,
+    preferredPanelMode = preferredPanelMode,
+    onPanelModeChange = onPanelModeChange,
     holdingHeightForImeOpen = holdingHeightForImeOpen,
     savedImeHeightPx = savedImeHeightPx,
     imeOnlyState = imeOnlyState,
