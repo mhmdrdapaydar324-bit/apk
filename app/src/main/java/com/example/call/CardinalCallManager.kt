@@ -681,10 +681,13 @@ class CardinalCallManager(
         _state.update { it.copy(localVideoTrackVersion = it.localVideoTrackVersion + 1) }
       }
       if (!isVideoCapturing) {
-        if (com.example.CardinalApplication.isLowRamProfile) {
-          cameraCapturer?.startCapture(480, 360, 20)
-        } else {
-          cameraCapturer?.startCapture(640, 480, 24)
+        when {
+          com.example.CardinalApplication.effectiveUltraLowEnd ->
+            cameraCapturer?.startCapture(320, 240, 15)
+          com.example.CardinalApplication.effectiveLowRam ->
+            cameraCapturer?.startCapture(480, 360, 20)
+          else ->
+            cameraCapturer?.startCapture(640, 480, 24)
         }
         isVideoCapturing = true
       }

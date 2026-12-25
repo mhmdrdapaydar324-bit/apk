@@ -17,6 +17,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.ExitToApp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material3.*
 import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.runtime.*
@@ -114,6 +116,7 @@ fun HomeScreen(
   onOpenContacts: () -> Unit,
   onOpenSettings: () -> Unit,
   onOpenStarred: () -> Unit = {},
+  onOpenAnimeHome: () -> Unit = {},
   onPreviewChat: (Long) -> Unit = onOpenChat,
 ) {
   val chats by viewModel.chatsFlow.collectAsStateWithLifecycle()
@@ -290,7 +293,17 @@ fun HomeScreen(
           remember(meIsPremiumYellowRaw, meYellowExpiry) {
             Formatters.isYellowBadgeActive(meIsPremiumYellowRaw, meYellowExpiry)
           }
-        val meHasVip = meIsVerifiedBlue || meIsPremiumYellow || (me?.hasVipOrOfficialBadge() == true)
+        val meRedExpiry = meLiveBadge?.redBadgeExpiresAt ?: me?.redBadgeExpiresAt
+        val meIsPremiumRedRaw =
+          (me?.isPremiumRed == true) ||
+            (me?.canAccessAnimeHome == true) ||
+            (meLiveBadge?.isPremiumRed == true) ||
+            (meLiveBadge?.canAccessAnimeHome == true)
+        val meIsPremiumRed =
+          remember(meIsPremiumRedRaw, meRedExpiry) {
+            Formatters.isRedBadgeActive(meIsPremiumRedRaw, meRedExpiry)
+          }
+        val meHasVip = meIsVerifiedBlue || meIsPremiumYellow || meIsPremiumRed || (me?.hasVipOrOfficialBadge() == true)
         val meStatusEmoji =
           if (meHasVip) (meLiveBadge?.statusEmoji ?: me?.statusEmoji)?.takeIf { it.isNotBlank() } else null
         val drawerHeaderText = if (extColors.isDark) extColors.textPrimary else Color.White
@@ -367,11 +380,12 @@ fun HomeScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
               )
-              if (meIsVerifiedBlue || meIsPremiumYellow) {
+              if (meIsVerifiedBlue || meIsPremiumYellow || meIsPremiumRed) {
                 VerifiedBadgesRow(
                   isVerifiedBlue = meIsVerifiedBlue,
                   isPremiumYellow = meIsPremiumYellow,
                   badgeSize = 16.dp,
+                  isPremiumRed = meIsPremiumRed,
                 )
               }
               if (meStatusEmoji != null) {
@@ -410,6 +424,37 @@ fun HomeScreen(
           onClick = {
             scope.launch { drawerState.close() }
             showEmojiStatusSheet = true
+          },
+        )
+        DrawerActionItem(
+          label = "خانه",
+          icon = Icons.Rounded.Home,
+          iconTintOverride = PremiumRedStart,
+          trailing = {
+            Surface(
+              shape = RoundedCornerShape(999.dp),
+              color =
+                if (meIsPremiumRed) OnlineEmerald.copy(alpha = 0.16f)
+                else PremiumRedMid.copy(alpha = 0.14f),
+              border =
+                BorderStroke(
+                  0.75.dp,
+                  if (meIsPremiumRed) OnlineEmerald.copy(alpha = 0.45f)
+                  else PremiumRedStart.copy(alpha = 0.4f),
+                ),
+            ) {
+              Text(
+                text = if (meIsPremiumRed) "فعال" else "تیک قرمز",
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (meIsPremiumRed) OnlineEmerald else PremiumRedStart,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+              )
+            }
+          },
+          onClick = {
+            scope.launch { drawerState.close() }
+            onOpenAnimeHome()
           },
         )
         DrawerActionItem(
@@ -618,7 +663,14 @@ fun HomeScreen(
             } else {
             AnimatedContent(
               targetState = isSearchOpen,
-              transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+              transitionSpec = {
+                if (CardinalApplication.effectiveUltraLowEnd) {
+                  androidx.compose.animation.EnterTransition.None togetherWith
+                    androidx.compose.animation.ExitTransition.None
+                } else {
+                  fadeIn(tween(150)) togetherWith fadeOut(tween(120))
+                }
+              },
               label = "homeHeaderSearch",
             ) { searching ->
               if (searching) {
@@ -748,6 +800,40 @@ fun HomeScreen(
                       overflow = TextOverflow.Ellipsis,
                     )
                   }
+                  val topMe = drawerHeaderState.currentUser
+                  val topLiveBadge = drawerHeaderState.meBadges
+                  val topHasRedBadge =
+                    Formatters.isRedBadgeActive(
+                      (topMe?.isPremiumRed == true) ||
+                        (topMe?.canAccessAnimeHome == true) ||
+                        (topLiveBadge?.isPremiumRed == true) ||
+                        (topLiveBadge?.canAccessAnimeHome == true),
+                      topLiveBadge?.redBadgeExpiresAt ?: topMe?.redBadgeExpiresAt,
+                    )
+                  IconButton(
+                    onClick = onOpenAnimeHome,
+                    modifier = Modifier.testTag("home_anime_hub_button"),
+                  ) {
+                    Box(contentAlignment = Alignment.Center) {
+                      Icon(
+                        Icons.Rounded.Home,
+                        contentDescription = "بخش خانه (انیمه)",
+                        tint = PremiumRedStart,
+                        modifier = Modifier.size(23.dp),
+                      )
+                      if (topHasRedBadge) {
+                        Box(
+                          modifier =
+                            Modifier.align(Alignment.TopEnd)
+                              .offset(x = 3.dp, y = (-2).dp)
+                              .size(7.dp)
+                              .clip(CircleShape)
+                              .background(OnlineEmerald)
+                              .border(1.dp, extColors.topBarBackground, CircleShape),
+                        )
+                      }
+                    }
+                  }
                   IconButton(
                     onClick = { showFoldersSheet = true },
                     modifier = Modifier.testTag("home_manage_tabs_button"),
@@ -775,16 +861,27 @@ fun HomeScreen(
             }
 
             // Auto-hide entire top tab bar when only «همه» is active (< 2 tabs)
-            AnimatedVisibility(
-              visible = !isSelectionMode && !isSearchOpen && !uiMeta.showArchived && safeTabItems.size >= 2,
-            ) {
-              HomeFilterTabsBar(
-                tabItems = safeTabItems,
-                pagerState = pagerState,
-                unreadByTab = unreadByTab,
-                unreadByFolderId = unreadByFolderId,
-                onSelectPage = { index -> scope.launch { pagerState.scrollToPage(index) } },
-              )
+            val tabsVisible = !isSelectionMode && !isSearchOpen && !uiMeta.showArchived && safeTabItems.size >= 2
+            if (CardinalApplication.effectiveUltraLowEnd) {
+              if (tabsVisible) {
+                HomeFilterTabsBar(
+                  tabItems = safeTabItems,
+                  pagerState = pagerState,
+                  unreadByTab = unreadByTab,
+                  unreadByFolderId = unreadByFolderId,
+                  onSelectPage = { index -> scope.launch { pagerState.scrollToPage(index) } },
+                )
+              }
+            } else {
+              AnimatedVisibility(visible = tabsVisible) {
+                HomeFilterTabsBar(
+                  tabItems = safeTabItems,
+                  pagerState = pagerState,
+                  unreadByTab = unreadByTab,
+                  unreadByFolderId = unreadByFolderId,
+                  onSelectPage = { index -> scope.launch { pagerState.scrollToPage(index) } },
+                )
+              }
             }
 
             HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
@@ -798,7 +895,11 @@ fun HomeScreen(
             shape = CircleShape,
             containerColor = extColors.accent,
             contentColor = Color.White,
-            elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 4.dp),
+            elevation =
+              FloatingActionButtonDefaults.elevation(
+                defaultElevation = if (CardinalApplication.effectiveUltraLowEnd) 0.dp else 4.dp,
+                pressedElevation = if (CardinalApplication.effectiveUltraLowEnd) 0.dp else 6.dp,
+              ),
             modifier = Modifier.size(56.dp).testTag("home_new_chat_fab"),
           ) {
             Icon(
@@ -811,7 +912,18 @@ fun HomeScreen(
       },
     ) { innerPadding ->
       Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-        AnimatedVisibility(visible = !uiMeta.bannerMessage.isNullOrBlank()) {
+        val bannerVisible = !uiMeta.bannerMessage.isNullOrBlank()
+        AnimatedVisibility(
+          visible = bannerVisible,
+          enter =
+            if (CardinalApplication.effectiveUltraLowEnd)
+              androidx.compose.animation.EnterTransition.None
+            else androidx.compose.animation.expandVertically() + fadeIn(),
+          exit =
+            if (CardinalApplication.effectiveUltraLowEnd)
+              androidx.compose.animation.ExitTransition.None
+            else androidx.compose.animation.shrinkVertically() + fadeOut(),
+        ) {
           Surface(
             color = extColors.accentSoft,
             shape = RoundedCornerShape(10.dp),
@@ -955,7 +1067,7 @@ fun HomeScreen(
           }
           HorizontalPager(
             state = pagerState,
-            beyondViewportPageCount = if (CardinalApplication.isLowRamProfile) 0 else 1,
+            beyondViewportPageCount = if (CardinalApplication.effectiveLowRam) 0 else 1,
             key = { idx -> safeTabItems.getOrNull(idx)?.stableId ?: "page_$idx" },
             modifier = Modifier.weight(1f).fillMaxWidth().testTag("home_tabs_pager"),
           ) { pageIndex ->
@@ -1049,7 +1161,7 @@ fun HomeScreen(
                 val chatListState = rememberLazyListState(
                   prefetchStrategy = remember {
                     LazyListPrefetchStrategy(
-                      nestedPrefetchItemCount = if (CardinalApplication.isLowRamProfile) 0 else 2
+                      nestedPrefetchItemCount = if (CardinalApplication.effectiveLowRam) 0 else 2
                     )
                   }
                 )
@@ -1671,11 +1783,12 @@ private fun DrawerActionItem(
   label: String,
   icon: ImageVector,
   tint: Color? = null,
+  iconTintOverride: Color? = null,
   trailing: (@Composable () -> Unit)? = null,
   onClick: () -> Unit,
 ) {
   val extColors = LocalCardinalColors.current
-  val iconTint = tint ?: extColors.textSecondary
+  val iconTint = iconTintOverride ?: tint ?: extColors.textSecondary
   val labelColor = tint ?: extColors.textPrimary
   Row(
     modifier =
@@ -1838,6 +1951,7 @@ private fun UnifiedGlobalSearchList(
           isOnline = user.isOnline,
           isVerifiedBlue = user.isVerifiedBlue,
           isPremiumYellow = user.isPremiumYellow,
+          isPremiumRed = Formatters.isRedBadgeActive(user.isPremiumRed || user.canAccessAnimeHome, user.redBadgeExpiresAt),
           typeBadge = "پیوی",
           subtitle =
             listOfNotNull(
@@ -1929,6 +2043,7 @@ private fun GlobalResultRow(
   isOnline: Boolean,
   isVerifiedBlue: Boolean,
   isPremiumYellow: Boolean,
+  isPremiumRed: Boolean = false,
   typeBadge: String,
   subtitle: String,
   onClick: () -> Unit,
@@ -1964,8 +2079,8 @@ private fun GlobalResultRow(
           overflow = TextOverflow.Ellipsis,
           modifier = Modifier.weight(1f, fill = false),
         )
-        if (isVerifiedBlue || isPremiumYellow) {
-          VerifiedBadgesRow(isVerifiedBlue, isPremiumYellow, badgeSize = 15.dp)
+        if (isVerifiedBlue || isPremiumYellow || isPremiumRed) {
+          VerifiedBadgesRow(isVerifiedBlue, isPremiumYellow, badgeSize = 15.dp, isPremiumRed = isPremiumRed)
         }
         Spacer(modifier = Modifier.width(2.dp))
         Surface(
@@ -2092,12 +2207,14 @@ private fun SponsoredAdBanner(ad: AdDto, onClick: () -> Unit) {
         contentAlignment = Alignment.Center,
       ) {
         if (!resolvedImg.isNullOrBlank()) {
+          val adDim = if (CardinalApplication.effectiveUltraLowEnd) 112 else 160
           val adImgRequest =
-            remember(resolvedImg, context) {
+            remember(resolvedImg, context, adDim) {
               ImageRequest.Builder(context)
                 .data(resolvedImg)
-                .size(160, 160)
+                .size(adDim, adDim)
                 .precision(Precision.INEXACT)
+                .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
                 .crossfade(false)
                 .build()
             }
@@ -2207,7 +2324,10 @@ private fun QuickActionBentoTile(
         modifier =
           Modifier.size(42.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(Brush.linearGradient(gradient)),
+            .background(
+              if (CardinalApplication.effectiveUltraLowEnd) SolidColor(gradient.first())
+              else Brush.linearGradient(gradient)
+            ),
         contentAlignment = Alignment.Center,
       ) {
         Icon(
@@ -2281,7 +2401,18 @@ private fun ChatListRow(
     remember(yellowRaw, yellowExpiry) {
       Formatters.isYellowBadgeActive(yellowRaw, yellowExpiry)
     }
-  val hasVipOrOfficial = isVerifiedBlue || isPremiumYellow || (chat.peer?.hasVipOrOfficialBadge() == true)
+  val redRaw =
+    chat.type == "private" &&
+      !isSaved &&
+      !isSupportBot &&
+      (liveBadge?.isPremiumRed ?: (chat.isPremiumRed || (chat.peer?.isPremiumRed == true) || (chat.peer?.canAccessAnimeHome == true)))
+  val redExpiry =
+    liveBadge?.redBadgeExpiresAt ?: chat.peer?.redBadgeExpiresAt ?: chat.redBadgeExpiresAt
+  val isPremiumRed =
+    remember(redRaw, redExpiry) {
+      Formatters.isRedBadgeActive(redRaw, redExpiry)
+    }
+  val hasVipOrOfficial = isVerifiedBlue || isPremiumYellow || isPremiumRed || (chat.peer?.hasVipOrOfficialBadge() == true)
   val statusEmoji =
     if (hasVipOrOfficial && !isSaved) (liveBadge?.statusEmoji ?: chat.peer?.statusEmoji)?.takeIf { it.isNotBlank() } else null
   val lastMsg = chat.lastMessage
@@ -2405,12 +2536,13 @@ private fun ChatListRow(
             modifier = Modifier.weight(1f, fill = false),
           )
 
-          if (isVerifiedBlue || isPremiumYellow) {
+          if (isVerifiedBlue || isPremiumYellow || isPremiumRed) {
             Spacer(modifier = Modifier.width(4.dp))
             VerifiedBadgesRow(
               isVerifiedBlue = isVerifiedBlue,
               isPremiumYellow = isPremiumYellow,
               badgeSize = 16.dp,
+              isPremiumRed = isPremiumRed,
             )
           }
 
@@ -2612,11 +2744,17 @@ private fun ChatListRow(
               )
             }
             if (unreadReactionsCount > 0) {
+              val reactionBgModifier =
+                if (com.example.CardinalApplication.effectiveUltraLowEnd) {
+                  Modifier.background(Color(0xFFE11D48))
+                } else {
+                  Modifier.background(ReactionBadgeBrush)
+                }
               Box(
                 modifier =
                   Modifier.size(22.dp)
                     .clip(CircleShape)
-                    .background(ReactionBadgeBrush)
+                    .then(reactionBgModifier)
                     .testTag("chat_reaction_badge_${chat.id}"),
                 contentAlignment = Alignment.Center,
               ) {
@@ -2629,15 +2767,21 @@ private fun ChatListRow(
               }
             }
             if (unreadMentionsCount > 0) {
-              val mentionBadgeBrush =
-                remember(extColors.accent) {
-                  Brush.linearGradient(listOf(Color(0xFF3390EC), extColors.accent))
+              val mentionBgModifier =
+                if (com.example.CardinalApplication.effectiveUltraLowEnd) {
+                  Modifier.background(extColors.accent)
+                } else {
+                  val mentionBadgeBrush =
+                    remember(extColors.accent) {
+                      Brush.linearGradient(listOf(Color(0xFF3390EC), extColors.accent))
+                    }
+                  Modifier.background(mentionBadgeBrush)
                 }
               Box(
                 modifier =
                   Modifier.size(22.dp)
                     .clip(CircleShape)
-                    .background(mentionBadgeBrush)
+                    .then(mentionBgModifier)
                     .testTag("chat_mention_badge_${chat.id}"),
                 contentAlignment = Alignment.Center,
               ) {

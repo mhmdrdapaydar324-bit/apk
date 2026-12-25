@@ -13,6 +13,8 @@ import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import java.lang.reflect.ParameterizedType
 import java.lang.reflect.Type
 import java.util.concurrent.TimeUnit
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
@@ -220,12 +222,39 @@ object NetworkModule {
     val logging =
       HttpLoggingInterceptor().apply {
         level =
-          if (BuildConfig.DEBUG) HttpLoggingInterceptor.Level.BASIC
+          if (BuildConfig.DEBUG && !com.example.CardinalApplication.effectiveUltraLowEnd)
+            HttpLoggingInterceptor.Level.BASIC
           else HttpLoggingInterceptor.Level.NONE
+      }
+
+    val ultraLite = com.example.CardinalApplication.effectiveUltraLowEnd
+    val lowRam = com.example.CardinalApplication.effectiveLowRam
+    val apiDispatcher =
+      Dispatcher().apply {
+        maxRequests =
+          when {
+            ultraLite -> 6
+            lowRam -> 10
+            else -> 20
+          }
+        maxRequestsPerHost =
+          when {
+            ultraLite -> 3
+            lowRam -> 4
+            else -> 8
+          }
+      }
+    val apiPool =
+      when {
+        ultraLite -> ConnectionPool(2, 90, TimeUnit.SECONDS)
+        lowRam -> ConnectionPool(3, 2, TimeUnit.MINUTES)
+        else -> ConnectionPool(5, 5, TimeUnit.MINUTES)
       }
 
     val client =
       OkHttpClient.Builder()
+        .dispatcher(apiDispatcher)
+        .connectionPool(apiPool)
         .cache(null)
         .addInterceptor(authInterceptor)
         .addInterceptor(logging)

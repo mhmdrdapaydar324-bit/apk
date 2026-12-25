@@ -121,7 +121,12 @@ class ChatViewModel(
 
   private val prehydratedMessages: List<MessageDto> =
     if (!initialIsPreview && initialChatId > 0L) {
-      val initialCap = if (com.example.CardinalApplication.isLowRamProfile) 18 else 30
+      val initialCap =
+        when {
+          com.example.CardinalApplication.effectiveUltraLowEnd -> 12
+          com.example.CardinalApplication.effectiveLowRam -> 18
+          else -> 30
+        }
       repo.getMemoryCachedMessages(initialChatId).take(initialCap)
     } else {
       emptyList()
@@ -207,6 +212,8 @@ class ChatViewModel(
                 isVerifiedBlue = u.isVerifiedBlue,
                 isPremiumYellow = u.isPremiumYellow,
                 yellowBadgeExpiresAt = u.yellowBadgeExpiresAt,
+                isPremiumRed = u.isPremiumRed || u.canAccessAnimeHome,
+                redBadgeExpiresAt = u.redBadgeExpiresAt,
                 peer = u,
                 canPost = true,
               )
@@ -464,7 +471,12 @@ class ChatViewModel(
               if (hasPrehydratedMessages) emptyList()
               else repo.getLatestCachedMessages(
                 targetChatId,
-                limit = if (com.example.CardinalApplication.isLowRamProfile) 20 else 30,
+                limit =
+                  when {
+                    com.example.CardinalApplication.effectiveUltraLowEnd -> 16
+                    com.example.CardinalApplication.effectiveLowRam -> 20
+                    else -> 30
+                  },
               ),
               repo.getDraftText(targetChatId),
             )
@@ -539,7 +551,13 @@ class ChatViewModel(
 
         // Step 3: Let the NavHost slide transition finish cleanly when messages are already on screen.
         if (_uiState.value.messages.isNotEmpty()) {
-          delay(if (com.example.CardinalApplication.isLowRamProfile) 60L else 160L)
+          delay(
+            when {
+              com.example.CardinalApplication.effectiveUltraLowEnd -> 40L
+              com.example.CardinalApplication.effectiveLowRam -> 60L
+              else -> 160L
+            }
+          )
         }
 
         // Step 4: Parallelize lean chat detail (membersLimit = 1) + message sync, applying in one update.
@@ -739,7 +757,12 @@ class ChatViewModel(
         is ApiResult.Success -> {
           mergeSenderBadges(res.data.senderBadges)
           _uiState.update { st ->
-            val maxInMemory = if (CardinalApplication.isLowRamProfile) 140 else 280
+            val maxInMemory =
+              when {
+                CardinalApplication.effectiveUltraLowEnd -> 80
+                CardinalApplication.effectiveLowRam -> 140
+                else -> 280
+              }
             val rawMerged =
               if (st.isPreview || st.isDetachedWindow) {
                 (st.messages + res.data.messages).distinctBy { it.id }.sortedByDescending { it.id }

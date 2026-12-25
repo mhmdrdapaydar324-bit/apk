@@ -23,6 +23,7 @@ data class DeviceVisualMediaItem(
   val dateAddedSec: Long,
   val isVideo: Boolean,
   val durationMs: Long = 0L,
+  val mediaStoreId: Long = if (id >= 0L) id else -id - 1L,
 )
 
 data class DeviceAudioItem(
@@ -113,6 +114,25 @@ object DeviceMediaLoader {
       Manifest.permission.READ_EXTERNAL_STORAGE
     }
 
+  private fun computeEffectiveTimestampSec(
+    dateAddedRaw: Long,
+    dateModifiedRaw: Long,
+    dateTakenRaw: Long,
+    nowSec: Long,
+  ): Long {
+    val maxValidSec = nowSec + 3_600L // allow up to +1h clock skew; reject corrupt future dates
+    fun cleanSec(raw: Long): Long {
+      if (raw <= 0L) return 0L
+      val sec = if (raw > 100_000_000_000L) raw / 1000L else raw
+      return if (sec in 1L..maxValidSec) sec else 0L
+    }
+    val added = cleanSec(dateAddedRaw)
+    val modified = cleanSec(dateModifiedRaw)
+    val taken = cleanSec(if (dateTakenRaw > 100_000_000_000L) dateTakenRaw / 1000L else dateTakenRaw)
+    val primary = maxOf(added, modified)
+    return if (primary > 0L) primary else taken
+  }
+
   suspend fun loadVisualMediaPage(
     context: Context,
     pageSize: Int = 90,
@@ -120,28 +140,37 @@ object DeviceMediaLoader {
     videoOffset: Int = 0,
   ): VisualMediaPage = withContext(Dispatchers.IO) {
     val resolver = context.contentResolver
+    val nowSec = System.currentTimeMillis() / 1000L
+    val upperDateBoundSec = nowSec + 86_400L
     val fetchPerType = pageSize + 1
-    val images = ArrayList<DeviceVisualMediaItem>(fetchPerType)
-    val videos = ArrayList<DeviceVisualMediaItem>(fetchPerType)
-    var moreImagesInStore = false
-    var moreVideosInStore = false
+    val idProbeLimit = maxOf(120, pageSize)
 
-    fun normalizeEpochSec(raw: Long): Long = if (raw > 100_000_000_000L) raw / 1000L else raw
+    val baseSelection =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        "${MediaStore.MediaColumns.SIZE} > 0 AND ${MediaStore.MediaColumns.IS_PENDING} = 0"
+      } else {
+        "${MediaStore.MediaColumns.SIZE} > 0"
+      }
 
-    fun queryMediaPageCursor(
+    fun queryCursor(
       collection: Uri,
       projection: Array<String>,
+      selection: String,
+      selectionArgs: Array<String>?,
+      sortColumns: Array<String>,
       offset: Int,
       limit: Int,
-      dateColName: String,
-      idColName: String,
     ): Cursor? {
       return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         val args =
           Bundle().apply {
+            putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+            if (selectionArgs != null) {
+              putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
+            }
             putInt(ContentResolver.QUERY_ARG_LIMIT, limit)
             putInt(ContentResolver.QUERY_ARG_OFFSET, offset)
-            putStringArray(ContentResolver.QUERY_ARG_SORT_COLUMNS, arrayOf(dateColName, idColName))
+            putStringArray(ContentResolver.QUERY_ARG_SORT_COLUMNS, sortColumns)
             putInt(
               ContentResolver.QUERY_ARG_SORT_DIRECTION,
               ContentResolver.QUERY_SORT_DIRECTION_DESCENDING,
@@ -149,201 +178,335 @@ object DeviceMediaLoader {
           }
         resolver.query(collection, projection, args, null)
       } else {
-        resolver.query(
-          collection,
-          projection,
-          null,
-          null,
-          "$dateColName DESC, $idColName DESC",
+        val sortOrder = sortColumns.joinToString(", ") { "$it DESC" }
+        resolver.query(collection, projection, selection, selectionArgs, sortOrder)
+      }
+    }
+
+    fun readMediaRows(
+      collection: Uri,
+      projection: Array<String>,
+      isVideo: Boolean,
+      selection: String,
+      selectionArgs: Array<String>?,
+      sortColumns: Array<String>,
+      offset: Int,
+      limit: Int,
+    ): Pair<List<DeviceVisualMediaItem>, Boolean> {
+      val list = ArrayList<DeviceVisualMediaItem>(limit.coerceAtMost(200))
+      var hasMoreRows = false
+      runCatching {
+        queryCursor(
+          collection = collection,
+          projection = projection,
+          selection = selection,
+          selectionArgs = selectionArgs,
+          sortColumns = sortColumns,
+          offset = offset,
+          limit = limit + 1,
+        )?.use { cursor ->
+          val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+          val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+          val mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+          val sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+          val dateAddedCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
+          val dateModCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+          val dateTakenCol =
+            if (isVideo) cursor.getColumnIndex(MediaStore.Video.Media.DATE_TAKEN)
+            else cursor.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
+          val durCol = if (isVideo) cursor.getColumnIndex(MediaStore.Video.Media.DURATION) else -1
+          val pendingCol =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+              cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+            } else -1
+
+          val canStart =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R || offset <= 0) {
+              true
+            } else {
+              cursor.moveToPosition(offset - 1)
+            }
+          if (canStart) {
+            while (cursor.moveToNext()) {
+              if (list.size >= limit) {
+                hasMoreRows = true
+                break
+              }
+              val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
+              val isPending = pendingCol >= 0 && cursor.getInt(pendingCol) == 1
+              if (size <= 0L || isPending) continue
+              val rawId = cursor.getLong(idCol)
+              val uri = ContentUris.withAppendedId(collection, rawId)
+              val fallbackName = if (isVideo) "video_$rawId.mp4" else "image_$rawId.jpg"
+              val fallbackMime = if (isVideo) "video/mp4" else "image/jpeg"
+              val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else fallbackName
+              val mime = if (mimeCol >= 0) cursor.getString(mimeCol).orEmpty() else fallbackMime
+              val dateAdded = if (dateAddedCol >= 0) cursor.getLong(dateAddedCol) else 0L
+              val dateMod = if (dateModCol >= 0) cursor.getLong(dateModCol) else 0L
+              val dateTaken = if (dateTakenCol >= 0) cursor.getLong(dateTakenCol) else 0L
+              val effDateSec =
+                computeEffectiveTimestampSec(
+                  dateAddedRaw = dateAdded,
+                  dateModifiedRaw = dateMod,
+                  dateTakenRaw = dateTaken,
+                  nowSec = nowSec,
+                )
+              val duration =
+                if (durCol >= 0) cursor.getLong(durCol).coerceAtLeast(0L) else 0L
+              list.add(
+                DeviceVisualMediaItem(
+                  id = if (isVideo) -rawId - 1L else rawId,
+                  uri = uri,
+                  displayName = name.ifBlank { fallbackName },
+                  mimeType = mime.ifBlank { fallbackMime },
+                  sizeBytes = size,
+                  dateAddedSec = effDateSec,
+                  isVideo = isVideo,
+                  durationMs = duration,
+                  mediaStoreId = rawId,
+                )
+              )
+            }
+          }
+        }
+      }
+      return list to hasMoreRows
+    }
+
+    val imageProjection =
+      buildList {
+        add(MediaStore.Images.Media._ID)
+        add(MediaStore.Images.Media.DISPLAY_NAME)
+        add(MediaStore.Images.Media.MIME_TYPE)
+        add(MediaStore.Images.Media.SIZE)
+        add(MediaStore.Images.Media.DATE_ADDED)
+        add(MediaStore.Images.Media.DATE_MODIFIED)
+        add(MediaStore.Images.Media.DATE_TAKEN)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          add(MediaStore.Images.Media.IS_PENDING)
+        }
+      }.toTypedArray()
+
+    val videoProjection =
+      buildList {
+        add(MediaStore.Video.Media._ID)
+        add(MediaStore.Video.Media.DISPLAY_NAME)
+        add(MediaStore.Video.Media.MIME_TYPE)
+        add(MediaStore.Video.Media.SIZE)
+        add(MediaStore.Video.Media.DATE_ADDED)
+        add(MediaStore.Video.Media.DATE_MODIFIED)
+        add(MediaStore.Video.Media.DATE_TAKEN)
+        add(MediaStore.Video.Media.DURATION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          add(MediaStore.Video.Media.IS_PENDING)
+        }
+      }.toTypedArray()
+
+    val sortByNewest = compareByDescending<DeviceVisualMediaItem> { it.dateAddedSec }
+      .thenByDescending { it.mediaStoreId }
+
+    val isFirstPage = imageOffset == 0 && videoOffset == 0
+    if (isFirstPage) {
+      val imageMap = LinkedHashMap<Long, DeviceVisualMediaItem>(idProbeLimit + fetchPerType)
+      val videoMap = LinkedHashMap<Long, DeviceVisualMediaItem>(idProbeLimit + fetchPerType)
+      val validModSelection = "$baseSelection AND ${MediaStore.MediaColumns.DATE_MODIFIED} <= ?"
+      val validAddSelection = "$baseSelection AND ${MediaStore.MediaColumns.DATE_ADDED} <= ?"
+      val boundArgs = arrayOf(upperDateBoundSec.toString())
+
+      // 1) Highest _ID (auto-incrementing: guarantees fresh screenshots/camera photos even with corrupt dates)
+      val (imgById, moreImgId) =
+        readMediaRows(
+          collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+          projection = imageProjection,
+          isVideo = false,
+          selection = baseSelection,
+          selectionArgs = null,
+          sortColumns = arrayOf(MediaStore.MediaColumns._ID),
+          offset = 0,
+          limit = idProbeLimit,
         )
+      imgById.forEach { imageMap[it.id] = it }
+
+      // 2) Valid DATE_MODIFIED DESC
+      val (imgByMod, moreImgMod) =
+        readMediaRows(
+          collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+          projection = imageProjection,
+          isVideo = false,
+          selection = validModSelection,
+          selectionArgs = boundArgs,
+          sortColumns = arrayOf(MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns._ID),
+          offset = 0,
+          limit = fetchPerType,
+        )
+      imgByMod.forEach { imageMap.putIfAbsent(it.id, it) }
+
+      // 3) Valid DATE_ADDED DESC
+      val (imgByAdd, moreImgAdd) =
+        readMediaRows(
+          collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+          projection = imageProjection,
+          isVideo = false,
+          selection = validAddSelection,
+          selectionArgs = boundArgs,
+          sortColumns = arrayOf(MediaStore.MediaColumns.DATE_ADDED, MediaStore.MediaColumns._ID),
+          offset = 0,
+          limit = fetchPerType,
+        )
+      imgByAdd.forEach { imageMap.putIfAbsent(it.id, it) }
+
+      // Videos: same 3-query union
+      val (vidById, moreVidId) =
+        readMediaRows(
+          collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+          projection = videoProjection,
+          isVideo = true,
+          selection = baseSelection,
+          selectionArgs = null,
+          sortColumns = arrayOf(MediaStore.MediaColumns._ID),
+          offset = 0,
+          limit = idProbeLimit,
+        )
+      vidById.forEach { videoMap[it.id] = it }
+
+      val (vidByMod, moreVidMod) =
+        readMediaRows(
+          collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+          projection = videoProjection,
+          isVideo = true,
+          selection = validModSelection,
+          selectionArgs = boundArgs,
+          sortColumns = arrayOf(MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns._ID),
+          offset = 0,
+          limit = fetchPerType,
+        )
+      vidByMod.forEach { videoMap.putIfAbsent(it.id, it) }
+
+      val (vidByAdd, moreVidAdd) =
+        readMediaRows(
+          collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+          projection = videoProjection,
+          isVideo = true,
+          selection = validAddSelection,
+          selectionArgs = boundArgs,
+          sortColumns = arrayOf(MediaStore.MediaColumns.DATE_ADDED, MediaStore.MediaColumns._ID),
+          offset = 0,
+          limit = fetchPerType,
+        )
+      vidByAdd.forEach { videoMap.putIfAbsent(it.id, it) }
+
+      // Fallback if union is smaller than pageSize (e.g., unusual clock devices)
+      if (imageMap.size + videoMap.size < pageSize) {
+        val (imgFallback, _) =
+          readMediaRows(
+            collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            projection = imageProjection,
+            isVideo = false,
+            selection = baseSelection,
+            selectionArgs = null,
+            sortColumns = arrayOf(MediaStore.MediaColumns._ID),
+            offset = 0,
+            limit = pageSize,
+          )
+        imgFallback.forEach { imageMap.putIfAbsent(it.id, it) }
+        val (vidFallback, _) =
+          readMediaRows(
+            collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            projection = videoProjection,
+            isVideo = true,
+            selection = baseSelection,
+            selectionArgs = null,
+            sortColumns = arrayOf(MediaStore.MediaColumns._ID),
+            offset = 0,
+            limit = pageSize,
+          )
+        vidFallback.forEach { videoMap.putIfAbsent(it.id, it) }
       }
-    }
 
-    runCatching {
-      val imageProjection =
-        buildList {
-          add(MediaStore.Images.Media._ID)
-          add(MediaStore.Images.Media.DISPLAY_NAME)
-          add(MediaStore.Images.Media.MIME_TYPE)
-          add(MediaStore.Images.Media.SIZE)
-          add(MediaStore.Images.Media.DATE_ADDED)
-          add(MediaStore.Images.Media.DATE_MODIFIED)
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            add(MediaStore.Images.Media.IS_PENDING)
+      val combined = ArrayList<DeviceVisualMediaItem>(imageMap.size + videoMap.size)
+      combined.addAll(imageMap.values)
+      combined.addAll(videoMap.values)
+      combined.sortWith(sortByNewest)
+
+      val emitted = combined.take(pageSize)
+      val emittedImages = emitted.count { !it.isVideo }
+      val emittedVideos = emitted.count { it.isVideo }
+      val hasMore =
+        combined.size > pageSize ||
+          moreImgId ||
+          moreImgMod ||
+          moreImgAdd ||
+          moreVidId ||
+          moreVidMod ||
+          moreVidAdd
+
+      VisualMediaPage(
+        items = emitted,
+        nextImageOffset = emittedImages,
+        nextVideoOffset = emittedVideos,
+        hasMore = hasMore,
+      )
+    } else {
+      val (images, moreImages) =
+        readMediaRows(
+          collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+          projection = imageProjection,
+          isVideo = false,
+          selection = baseSelection,
+          selectionArgs = null,
+          sortColumns =
+            arrayOf(
+              MediaStore.MediaColumns.DATE_MODIFIED,
+              MediaStore.MediaColumns.DATE_ADDED,
+              MediaStore.MediaColumns._ID,
+            ),
+          offset = imageOffset,
+          limit = fetchPerType,
+        )
+      val (videos, moreVideos) =
+        readMediaRows(
+          collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+          projection = videoProjection,
+          isVideo = true,
+          selection = baseSelection,
+          selectionArgs = null,
+          sortColumns =
+            arrayOf(
+              MediaStore.MediaColumns.DATE_MODIFIED,
+              MediaStore.MediaColumns.DATE_ADDED,
+              MediaStore.MediaColumns._ID,
+            ),
+          offset = videoOffset,
+          limit = fetchPerType,
+        )
+
+      val sortedImages = images.sortedWith(sortByNewest)
+      val sortedVideos = videos.sortedWith(sortByNewest)
+      val merged = ArrayList<DeviceVisualMediaItem>(pageSize)
+      var imgIdx = 0
+      var vidIdx = 0
+      while (merged.size < pageSize && (imgIdx < sortedImages.size || vidIdx < sortedVideos.size)) {
+        val takeImage =
+          when {
+            imgIdx >= sortedImages.size -> false
+            vidIdx >= sortedVideos.size -> true
+            else -> sortByNewest.compare(sortedImages[imgIdx], sortedVideos[vidIdx]) <= 0
           }
-        }.toTypedArray()
-      queryMediaPageCursor(
-        collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-        projection = imageProjection,
-        offset = imageOffset,
-        limit = fetchPerType,
-        dateColName = MediaStore.Images.Media.DATE_ADDED,
-        idColName = MediaStore.Images.Media._ID,
-      )?.use { cursor ->
-          val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-          val nameCol = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
-          val mimeCol = cursor.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
-          val sizeCol = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
-          val dateCol = cursor.getColumnIndex(MediaStore.Images.Media.DATE_ADDED)
-          val modCol = cursor.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
-          val pendingCol =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-              cursor.getColumnIndex(MediaStore.Images.Media.IS_PENDING)
-            } else -1
-          val canStart =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R || imageOffset <= 0) {
-              true
-            } else {
-              cursor.moveToPosition(imageOffset - 1)
-            }
-          if (canStart) {
-            var count = 0
-            while (cursor.moveToNext()) {
-              if (count >= pageSize) {
-                moreImagesInStore = true
-                break
-              }
-              val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
-              val isPending = pendingCol >= 0 && cursor.getInt(pendingCol) == 1
-              if (size <= 0L || isPending) {
-                count++
-                continue
-              }
-              val id = cursor.getLong(idCol)
-              val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-              val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else "image_$id.jpg"
-              val mime = if (mimeCol >= 0) cursor.getString(mimeCol).orEmpty() else "image/jpeg"
-              val dateAdded = if (dateCol >= 0) cursor.getLong(dateCol) else 0L
-              val dateMod = if (modCol >= 0) cursor.getLong(modCol) else 0L
-              val effDateSec = normalizeEpochSec(if (dateAdded > 0L) dateAdded else dateMod)
-              images.add(
-                DeviceVisualMediaItem(
-                  id = id,
-                  uri = uri,
-                  displayName = name.ifBlank { "image_$id.jpg" },
-                  mimeType = mime.ifBlank { "image/jpeg" },
-                  sizeBytes = size,
-                  dateAddedSec = effDateSec,
-                  isVideo = false,
-                  durationMs = 0L,
-                )
-              )
-              count++
-            }
-          }
+        if (takeImage) {
+          merged.add(sortedImages[imgIdx++])
+        } else {
+          merged.add(sortedVideos[vidIdx++])
         }
-    }
-
-    runCatching {
-      val videoProjection =
-        buildList {
-          add(MediaStore.Video.Media._ID)
-          add(MediaStore.Video.Media.DISPLAY_NAME)
-          add(MediaStore.Video.Media.MIME_TYPE)
-          add(MediaStore.Video.Media.SIZE)
-          add(MediaStore.Video.Media.DATE_ADDED)
-          add(MediaStore.Video.Media.DATE_MODIFIED)
-          add(MediaStore.Video.Media.DURATION)
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            add(MediaStore.Video.Media.IS_PENDING)
-          }
-        }.toTypedArray()
-      queryMediaPageCursor(
-        collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-        projection = videoProjection,
-        offset = videoOffset,
-        limit = fetchPerType,
-        dateColName = MediaStore.Video.Media.DATE_ADDED,
-        idColName = MediaStore.Video.Media._ID,
-      )?.use { cursor ->
-          val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
-          val nameCol = cursor.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
-          val mimeCol = cursor.getColumnIndex(MediaStore.Video.Media.MIME_TYPE)
-          val sizeCol = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
-          val dateCol = cursor.getColumnIndex(MediaStore.Video.Media.DATE_ADDED)
-          val modCol = cursor.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
-          val durCol = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
-          val pendingCol =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-              cursor.getColumnIndex(MediaStore.Video.Media.IS_PENDING)
-            } else -1
-          val canStart =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R || videoOffset <= 0) {
-              true
-            } else {
-              cursor.moveToPosition(videoOffset - 1)
-            }
-          if (canStart) {
-            var count = 0
-            while (cursor.moveToNext()) {
-              if (count >= pageSize) {
-                moreVideosInStore = true
-                break
-              }
-              val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
-              val isPending = pendingCol >= 0 && cursor.getInt(pendingCol) == 1
-              if (size <= 0L || isPending) {
-                count++
-                continue
-              }
-              val id = cursor.getLong(idCol)
-              val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
-              val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else "video_$id.mp4"
-              val mime = if (mimeCol >= 0) cursor.getString(mimeCol).orEmpty() else "video/mp4"
-              val dateAdded = if (dateCol >= 0) cursor.getLong(dateCol) else 0L
-              val dateMod = if (modCol >= 0) cursor.getLong(modCol) else 0L
-              val effDateSec = normalizeEpochSec(if (dateAdded > 0L) dateAdded else dateMod)
-              val duration = if (durCol >= 0) cursor.getLong(durCol) else 0L
-              videos.add(
-                DeviceVisualMediaItem(
-                  id = -id - 1L, // Avoid key collision with image IDs
-                  uri = uri,
-                  displayName = name.ifBlank { "video_$id.mp4" },
-                  mimeType = mime.ifBlank { "video/mp4" },
-                  sizeBytes = size,
-                  dateAddedSec = effDateSec,
-                  isVideo = true,
-                  durationMs = duration.coerceAtLeast(0L),
-                )
-              )
-              count++
-            }
-          }
-        }
-    }
-
-    // Ensure both lists are sorted descending on normalized epoch seconds before interleaving
-    images.sortByDescending { it.dateAddedSec }
-    videos.sortByDescending { it.dateAddedSec }
-
-    // Two-way merge sorted by dateAddedSec DESC so next offsets advance strictly by emitted rows
-    val merged = ArrayList<DeviceVisualMediaItem>(pageSize)
-    var imgIdx = 0
-    var vidIdx = 0
-    while (merged.size < pageSize && (imgIdx < images.size || vidIdx < videos.size)) {
-      val takeImage =
-        when {
-          imgIdx >= images.size -> false
-          vidIdx >= videos.size -> true
-          images[imgIdx].dateAddedSec >= videos[vidIdx].dateAddedSec -> true
-          else -> false
-        }
-      if (takeImage) {
-        merged.add(images[imgIdx++])
-      } else {
-        merged.add(videos[vidIdx++])
       }
+
+      val hasMore = imgIdx < sortedImages.size || vidIdx < sortedVideos.size || moreImages || moreVideos
+      VisualMediaPage(
+        items = merged,
+        nextImageOffset = imageOffset + imgIdx,
+        nextVideoOffset = videoOffset + vidIdx,
+        hasMore = hasMore,
+      )
     }
-
-    val hasMore =
-      imgIdx < images.size || vidIdx < videos.size || moreImagesInStore || moreVideosInStore
-
-    VisualMediaPage(
-      items = merged,
-      nextImageOffset = imageOffset + imgIdx,
-      nextVideoOffset = videoOffset + vidIdx,
-      hasMore = hasMore,
-    )
   }
 
   suspend fun loadRecentVisualMedia(

@@ -53,6 +53,7 @@ class SessionPreferences(private val context: Context) {
   private val downloadRetentionDaysKey = intPreferencesKey("download_retention_days_v1")
   private val autoPlayGifsKey = booleanPreferencesKey("auto_play_gifs_v1")
   private val emojiTrayModeKey = stringPreferencesKey("emoji_tray_mode_v1")
+  private val ultraLiteModeKey = stringPreferencesKey("ultra_lite_mode_v1")
 
   @Volatile private var cachedToken: String? = null
   @Volatile private var cachedUserId: Long? = null
@@ -162,6 +163,14 @@ class SessionPreferences(private val context: Context) {
     safeDataFlow
       .map { prefs -> if (prefs[emojiTrayModeKey] == "gif") "gif" else "emoji" }
       .distinctUntilChanged()
+
+  val ultraLiteModeFlow: Flow<String> =
+    safeDataFlow
+      .map { prefs -> normalizeUltraLiteMode(prefs[ultraLiteModeKey]) }
+      .distinctUntilChanged()
+
+  suspend fun getUltraLiteMode(): String =
+    normalizeUltraLiteMode(safeDataFlow.first()[ultraLiteModeKey])
 
   suspend fun getToken(): String? =
     cachedToken ?: safeDataFlow.first()[tokenKey].also { cachedToken = it }
@@ -361,6 +370,17 @@ class SessionPreferences(private val context: Context) {
     context.dataStore.edit { it[emojiTrayModeKey] = normalized }
   }
 
+  suspend fun setUltraLiteMode(mode: String) {
+    val normalized = normalizeUltraLiteMode(mode)
+    context.dataStore.edit { it[ultraLiteModeKey] = normalized }
+  }
+
+  private fun normalizeUltraLiteMode(raw: String?): String =
+    when (raw) {
+      "on", "off" -> raw
+      else -> "auto"
+    }
+
   suspend fun clearSession() {
     cachedToken = null
     cachedUserId = null
@@ -385,6 +405,7 @@ class SessionPreferences(private val context: Context) {
       val savedRetention = prefs[downloadRetentionDaysKey]
       val savedAutoPlayGifs = prefs[autoPlayGifsKey]
       val savedEmojiTrayMode = prefs[emojiTrayModeKey]
+      val savedUltraLiteMode = prefs[ultraLiteModeKey]
       prefs.clear()
       if (savedTheme != null) prefs[themeModeKey] = savedTheme
       if (savedWallpaper != null) prefs[wallpaperKey] = savedWallpaper
@@ -401,6 +422,7 @@ class SessionPreferences(private val context: Context) {
       if (savedRetention != null) prefs[downloadRetentionDaysKey] = savedRetention
       if (savedAutoPlayGifs != null) prefs[autoPlayGifsKey] = savedAutoPlayGifs
       if (savedEmojiTrayMode != null) prefs[emojiTrayModeKey] = savedEmojiTrayMode
+      if (savedUltraLiteMode != null) prefs[ultraLiteModeKey] = savedUltraLiteMode
     }
   }
 }

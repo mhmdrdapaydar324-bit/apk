@@ -105,7 +105,6 @@ class MainActivity : ComponentActivity() {
     val app = application as CardinalApplication
     repository = app.repository
     val syncEngine = app.syncEngine
-    val callManager = app.callManager
     CardinalNotificationHelper.ensureChannels(applicationContext)
     extractTargetFromIntent(intent)
 
@@ -278,7 +277,7 @@ class MainActivity : ComponentActivity() {
                   {
                     mainViewModel.dismissUserProfilePreview()
                     launchPreviewCall(false) {
-                      callManager.startCall(
+                      app.callManager.startCall(
                         chatId = previewChatId,
                         chatTitle = previewUser.fullName,
                         chatType = "private",
@@ -293,7 +292,7 @@ class MainActivity : ComponentActivity() {
                   {
                     mainViewModel.dismissUserProfilePreview()
                     launchPreviewCall(true) {
-                      callManager.startCall(
+                      app.callManager.startCall(
                         chatId = previewChatId,
                         chatTitle = previewUser.fullName,
                         chatType = "private",
@@ -529,76 +528,8 @@ class MainActivity : ComponentActivity() {
             )
           }
 
-          // Global Pure P2P WebRTC Call Overlays & Mini Bar
-          val callState by callManager.state.collectAsStateWithLifecycle()
-          var pendingAnswerWithVideo by remember { mutableStateOf<Boolean?>(null) }
-          val callPermLauncher =
-            rememberLauncherForActivityResult(
-              ActivityResultContracts.RequestMultiplePermissions()
-            ) { _ ->
-              callManager.answerIncomingCall(withVideo = pendingAnswerWithVideo)
-              pendingAnswerWithVideo = null
-            }
-          LaunchedEffect(callState.errorMessage) {
-            val err = callState.errorMessage
-            if (!err.isNullOrBlank()) {
-              Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
-              callManager.clearError()
-            }
-          }
-          if (callState.hasIncoming) {
-            IncomingCallOverlay(
-              callState = callState,
-              onAcceptAudio = {
-                pendingAnswerWithVideo = false
-                callPermLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-              },
-              onAcceptVideo = {
-                pendingAnswerWithVideo = true
-                callPermLauncher.launch(
-                  arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
-                )
-              },
-              onDecline = { callManager.declineIncomingCall() },
-            )
-          } else if (callState.isInCall && !callState.isMinimized) {
-            val remoteTrackGetter = remember(callManager) {
-              { uid: Long -> callManager.getRemoteVideoTrack(uid) }
-            }
-            ActiveCallScreen(
-              callState = callState,
-              eglBaseContext = callManager.getEglBaseContext(),
-              localVideoTrack =
-                if (callState.localVideoTrackVersion >= 0) callManager.getLocalVideoTrack() else null,
-              getRemoteVideoTrack = remoteTrackGetter,
-              firstRemoteVideoTrack =
-                if (callState.remoteVideoTracksVersion >= 0) callManager.getFirstRemoteVideoTrack()
-                else null,
-              onMinimize = { callManager.setMinimized(true) },
-              onToggleMute = { callManager.toggleMute() },
-              onToggleVideo = { callManager.toggleVideo() },
-              onSwitchCamera = { callManager.switchCamera() },
-              onToggleSpeaker = { callManager.toggleSpeaker() },
-              onToggleHandRaise = { callManager.toggleHandRaise() },
-              onAllowSpeak = { uid, allow -> callManager.setParticipantCanSpeak(uid, allow) },
-              onKickParticipant = { uid -> callManager.kickParticipant(uid) },
-              onHangup = { endForAll -> callManager.leaveCall(endForAll = endForAll) },
-              durationSecFlow = callManager.durationSec,
-            )
-          } else if (callState.isInCall && callState.isMinimized) {
-            Box(
-              modifier = Modifier.fillMaxSize().statusBarsPadding().padding(top = 6.dp),
-              contentAlignment = Alignment.TopCenter,
-            ) {
-              MiniCallBar(
-                callState = callState,
-                onExpand = { callManager.setMinimized(false) },
-                onToggleMute = { callManager.toggleMute() },
-                onHangup = { callManager.leaveCall(endForAll = false) },
-                durationSecFlow = callManager.durationSec,
-              )
-            }
-          }
+          // Global Pure P2P WebRTC Call Overlays & Mini Bar (isolated from NavHost recomposition)
+          GlobalCallOverlayHost(app = app)
         }
       }
     }
@@ -631,6 +562,83 @@ class MainActivity : ComponentActivity() {
 }
 
 private class PopTransitionFlag(var skip: Boolean = false)
+
+@Composable
+private fun GlobalCallOverlayHost(app: CardinalApplication) {
+  val needed by app.callOverlayNeededFlow.collectAsStateWithLifecycle()
+  if (!needed) return
+  val context = LocalContext.current
+  val callManager = remember(app) { app.callManager }
+  val callState by callManager.state.collectAsStateWithLifecycle()
+  var pendingAnswerWithVideo by remember { mutableStateOf<Boolean?>(null) }
+  val callPermLauncher =
+    rememberLauncherForActivityResult(
+      ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+      callManager.answerIncomingCall(withVideo = pendingAnswerWithVideo)
+      pendingAnswerWithVideo = null
+    }
+  LaunchedEffect(callState.errorMessage) {
+    val err = callState.errorMessage
+    if (!err.isNullOrBlank()) {
+      Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+      callManager.clearError()
+    }
+  }
+  if (callState.hasIncoming) {
+    IncomingCallOverlay(
+      callState = callState,
+      onAcceptAudio = {
+        pendingAnswerWithVideo = false
+        callPermLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+      },
+      onAcceptVideo = {
+        pendingAnswerWithVideo = true
+        callPermLauncher.launch(
+          arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+        )
+      },
+      onDecline = { callManager.declineIncomingCall() },
+    )
+  } else if (callState.isInCall && !callState.isMinimized) {
+    val remoteTrackGetter = remember(callManager) {
+      { uid: Long -> callManager.getRemoteVideoTrack(uid) }
+    }
+    ActiveCallScreen(
+      callState = callState,
+      eglBaseContext = callManager.getEglBaseContext(),
+      localVideoTrack =
+        if (callState.localVideoTrackVersion >= 0) callManager.getLocalVideoTrack() else null,
+      getRemoteVideoTrack = remoteTrackGetter,
+      firstRemoteVideoTrack =
+        if (callState.remoteVideoTracksVersion >= 0) callManager.getFirstRemoteVideoTrack()
+        else null,
+      onMinimize = { callManager.setMinimized(true) },
+      onToggleMute = { callManager.toggleMute() },
+      onToggleVideo = { callManager.toggleVideo() },
+      onSwitchCamera = { callManager.switchCamera() },
+      onToggleSpeaker = { callManager.toggleSpeaker() },
+      onToggleHandRaise = { callManager.toggleHandRaise() },
+      onAllowSpeak = { uid, allow -> callManager.setParticipantCanSpeak(uid, allow) },
+      onKickParticipant = { uid -> callManager.kickParticipant(uid) },
+      onHangup = { endForAll -> callManager.leaveCall(endForAll = endForAll) },
+      durationSecFlow = callManager.durationSec,
+    )
+  } else if (callState.isInCall && callState.isMinimized) {
+    Box(
+      modifier = Modifier.fillMaxSize().statusBarsPadding().padding(top = 6.dp),
+      contentAlignment = Alignment.TopCenter,
+    ) {
+      MiniCallBar(
+        callState = callState,
+        onExpand = { callManager.setMinimized(false) },
+        onToggleMute = { callManager.toggleMute() },
+        onHangup = { callManager.leaveCall(endForAll = false) },
+        durationSecFlow = callManager.durationSec,
+      )
+    }
+  }
+}
 
 @Composable
 private fun CardinalMainNav(
@@ -715,7 +723,7 @@ private fun CardinalMainNav(
     navController = navController,
     startDestination = "home",
     enterTransition = {
-      if (CardinalApplication.isLowRamProfile) {
+      if (CardinalApplication.effectiveLowRam) {
         EnterTransition.None
       } else {
         slideIntoContainer(
@@ -725,7 +733,7 @@ private fun CardinalMainNav(
       }
     },
     exitTransition = {
-      if (CardinalApplication.isLowRamProfile) {
+      if (CardinalApplication.effectiveLowRam) {
         ExitTransition.None
       } else {
         slideOutOfContainer(
@@ -736,7 +744,7 @@ private fun CardinalMainNav(
       }
     },
     popEnterTransition = {
-      if (popTransitionFlag.skip || CardinalApplication.isLowRamProfile) {
+      if (popTransitionFlag.skip || CardinalApplication.effectiveLowRam) {
         EnterTransition.None
       } else {
         slideIntoContainer(
@@ -747,7 +755,7 @@ private fun CardinalMainNav(
       }
     },
     popExitTransition = {
-      if (popTransitionFlag.skip || CardinalApplication.isLowRamProfile) {
+      if (popTransitionFlag.skip || CardinalApplication.effectiveLowRam) {
         ExitTransition.None
       } else {
         slideOutOfContainer(
@@ -768,6 +776,7 @@ private fun CardinalMainNav(
         onOpenContacts = { navController.navigate("contacts") { launchSingleTop = true } },
         onOpenSettings = { navController.navigate("settings") { launchSingleTop = true } },
         onOpenStarred = { navController.navigate("starred") { launchSingleTop = true } },
+        onOpenAnimeHome = { navController.navigate("anime_home") { launchSingleTop = true } },
         onPreviewChat = { chatId ->
           popTransitionFlag.skip = false
           navController.navigate("chat/$chatId?isPreview=true") { launchSingleTop = true }
@@ -918,6 +927,16 @@ private fun CardinalMainNav(
         mainViewModel = mainViewModel,
         onBack = { navController.popBackStack() },
         onOpenStarred = { navController.navigate("starred") { launchSingleTop = true } },
+        onOpenAnimeHome = { navController.navigate("anime_home") { launchSingleTop = true } },
+      )
+    }
+
+    composable("anime_home") {
+      val animeVm: com.example.ui.viewmodel.AnimeHubViewModel =
+        viewModel(factory = com.example.ui.viewmodel.AnimeHubViewModel.Factory(repo))
+      com.example.ui.screens.AnimeHomeScreen(
+        viewModel = animeVm,
+        onBack = { navController.popBackStack() },
       )
     }
   }
@@ -964,6 +983,7 @@ private fun UserProfilePreviewDialog(
   val u = preview.user
   val isBot = u.isSupportBot || u.username.equals("support", ignoreCase = true)
   val yellowActive = Formatters.isYellowBadgeActive(u.isPremiumYellow, u.yellowBadgeExpiresAt)
+  val redActive = Formatters.isRedBadgeActive(u.isPremiumRed || u.canAccessAnimeHome, u.redBadgeExpiresAt)
   val statusEmoji =
     if (u.hasVipOrOfficialBadge()) u.statusEmoji?.takeIf { it.isNotBlank() } else null
   var zoomedAvatarUrl by remember { mutableStateOf<String?>(null) }
@@ -1016,7 +1036,7 @@ private fun UserProfilePreviewDialog(
             fontWeight = FontWeight.Bold,
             color = extColors.textPrimary,
           )
-          VerifiedBadgesRow(u.isVerifiedBlue || isBot, yellowActive, badgeSize = 17.dp)
+          VerifiedBadgesRow(u.isVerifiedBlue || isBot, yellowActive, badgeSize = 17.dp, isPremiumRed = redActive)
           if (statusEmoji != null) {
             Text(text = statusEmoji, fontSize = 17.sp)
           }
@@ -1284,6 +1304,7 @@ private fun ResolveResultDialog(
         ) {
           val isBot = u.isSupportBot || u.username.equals("support", ignoreCase = true)
           val yellowActive = Formatters.isYellowBadgeActive(u.isPremiumYellow, u.yellowBadgeExpiresAt)
+          val redActive = Formatters.isRedBadgeActive(u.isPremiumRed || u.canAccessAnimeHome, u.redBadgeExpiresAt)
           CardinalAvatar(
             title = u.fullName,
             avatarUrl = u.avatarUrl,
@@ -1299,7 +1320,7 @@ private fun ResolveResultDialog(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
           ) {
             Text(u.fullName, style = MaterialTheme.typography.titleMedium)
-            VerifiedBadgesRow(u.isVerifiedBlue || isBot, yellowActive)
+            VerifiedBadgesRow(u.isVerifiedBlue || isBot, yellowActive, isPremiumRed = redActive)
             if (isBot) OfficialBotBadge()
           }
           if (!u.username.isNullOrBlank()) {

@@ -17,6 +17,7 @@ import androidx.compose.material.icons.automirrored.outlined.Backspace
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Gif
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -589,17 +590,33 @@ fun CardinalEmojiPanel(
               key = { it.url },
               contentType = { "gif" },
             ) { item ->
-              val cachedFile = remember(item.url, context) { GifStreamCache.peekCachedGifFile(context, item.url) }
+              val displayUrl =
+                remember(item.url) { com.example.util.Formatters.resolveMediaUrl(item.url) ?: item.url }
+              var cachedFile by remember(displayUrl, context) {
+                mutableStateOf(GifStreamCache.peekCachedGifFile(context, displayUrl))
+              }
+              val isConstrained = CardinalApplication.effectiveLowRam
+              val isUltraLite = CardinalApplication.effectiveUltraLowEnd
+              LaunchedEffect(displayUrl, item.isVideo, downloadPrefs.autoPlayGifs, isUltraLite) {
+                if (item.isVideo && cachedFile == null && (downloadPrefs.autoPlayGifs || !isUltraLite)) {
+                  val fetched = GifStreamCache.prefetchCachedGifFile(context, displayUrl)
+                  if (fetched != null) cachedFile = fetched
+                }
+              }
               val previewModel =
-                remember(item.url, item.isVideo, cachedFile, downloadPrefs.autoPlayGifs, context) {
-                  val dataSource: Any = cachedFile ?: item.url
+                remember(displayUrl, item.isVideo, cachedFile, downloadPrefs.autoPlayGifs, isConstrained, context) {
+                  val dataSource: Any = cachedFile ?: displayUrl
                   ImageRequest.Builder(context)
                     .data(dataSource)
                     .apply {
                       if (item.isVideo) {
                         videoFrameMillis(400L)
                       } else {
-                        repeatCount(if (downloadPrefs.autoPlayGifs) -1 else 0)
+                        repeatCount(if (!isConstrained && downloadPrefs.autoPlayGifs) -1 else 0)
+                      }
+                      if (isConstrained) {
+                        size(180, 180)
+                        bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
                       }
                     }
                     .allowHardware(false)
@@ -619,6 +636,19 @@ fun CardinalEmojiPanel(
                     )
                     .testTag("gif_grid_item"),
               ) {
+                if (item.isVideo && cachedFile == null) {
+                  Box(
+                    modifier = Modifier.fillMaxSize().background(Color(0xFF1A2230)),
+                    contentAlignment = Alignment.Center,
+                  ) {
+                    Icon(
+                      imageVector = Icons.Rounded.Gif,
+                      contentDescription = null,
+                      tint = Color.White.copy(alpha = 0.55f),
+                      modifier = Modifier.size(34.dp),
+                    )
+                  }
+                }
                 AsyncImage(
                   model = previewModel,
                   contentDescription = item.filename.ifBlank { "گیف ذخیره‌شده" },

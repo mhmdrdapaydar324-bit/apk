@@ -69,6 +69,16 @@ fun ChatPeekPreviewDialog(
       val exp = chat.peer?.yellowBadgeExpiresAt ?: chat.yellowBadgeExpiresAt
       Formatters.isYellowBadgeActive(raw, exp)
     }
+  val isPremiumRed =
+    remember(chat.type, chat.isPremiumRed, chat.redBadgeExpiresAt, chat.peer?.isPremiumRed, chat.peer?.redBadgeExpiresAt) {
+      chat.type == "private" &&
+        !isSaved &&
+        !isSupportBot &&
+        Formatters.isRedBadgeActive(
+          chat.isPremiumRed || (chat.peer?.isPremiumRed == true),
+          chat.peer?.redBadgeExpiresAt ?: chat.redBadgeExpiresAt,
+        )
+    }
 
   var messages by remember(chat.id) { mutableStateOf<List<MessageDto>>(emptyList()) }
   var isLoading by remember(chat.id) { mutableStateOf(true) }
@@ -180,7 +190,7 @@ fun ChatPeekPreviewDialog(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                   )
-                  VerifiedBadgesRow(isVerifiedBlue, isPremiumYellow, badgeSize = 14.dp)
+                  VerifiedBadgesRow(isVerifiedBlue, isPremiumYellow, badgeSize = 14.dp, isPremiumRed = isPremiumRed)
                 }
                 Text(
                   text =

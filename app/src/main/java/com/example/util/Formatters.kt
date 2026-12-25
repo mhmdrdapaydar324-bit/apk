@@ -559,6 +559,25 @@ object Formatters {
     return active
   }
 
+  private val redBadgeActiveCache =
+    java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Boolean>>()
+  private const val RED_BADGE_CACHE_TTL_MS = 30_000L
+
+  fun isRedBadgeActive(isPremiumRed: Boolean, expiresAtIso: String?): Boolean {
+    if (!isPremiumRed) return false
+    val key = expiresAtIso?.trim().orEmpty()
+    if (key.isEmpty()) return true
+    val nowMs = System.currentTimeMillis()
+    redBadgeActiveCache[key]?.let { (ts, cachedActive) ->
+      if (nowMs - ts < RED_BADGE_CACHE_TTL_MS) return cachedActive
+    }
+    val remaining = formatRemainingDays(key) ?: return true
+    val active = remaining > 0
+    if (redBadgeActiveCache.size >= 256) redBadgeActiveCache.clear()
+    redBadgeActiveCache[key] = nowMs to active
+    return active
+  }
+
   fun formatDeviceName(raw: String?, platform: String?): String {
     val cleaned = raw?.trim().orEmpty()
     val looksLikeUa =
@@ -734,8 +753,10 @@ object Formatters {
     return sb.toString()
   }
 
+  private val PHONE_CLEANUP_REGEX = Regex("[\\s\\-()\\u200C\\u200E\\u200F]+")
+
   fun normalizePhoneInput(input: String): String =
-    toEnglishDigits(input).replace(Regex("[\\s\\-()\\u200C\\u200E\\u200F]+"), "").trim()
+    toEnglishDigits(input).replace(PHONE_CLEANUP_REGEX, "").trim()
 }
 
 fun ChatDto.isSupportBotChat(): Boolean =
@@ -749,28 +770,49 @@ fun ChatDto.isSavedChat(): Boolean = type == "saved"
 fun ChatDto.effectiveIsVerifiedBlue(): Boolean =
   isSavedChat() || isSupportBotChat() || isVerifiedBlue || (peer?.isVerifiedBlue == true)
 
+fun com.example.data.model.UserDto.hasActiveRedBadge(): Boolean =
+  Formatters.isRedBadgeActive(isPremiumRed || canAccessAnimeHome, redBadgeExpiresAt)
+
+fun ChatDto.hasActivePeerRedBadge(): Boolean =
+  type == "private" &&
+    !isSavedChat() &&
+    !isSupportBotChat() &&
+    Formatters.isRedBadgeActive(
+      isPremiumRed || (peer?.isPremiumRed == true),
+      redBadgeExpiresAt ?: peer?.redBadgeExpiresAt,
+    )
+
 fun com.example.data.model.UserDto.hasVipOrOfficialBadge(): Boolean =
   isVerifiedBlue ||
     isSupportBot ||
-    Formatters.isYellowBadgeActive(isPremiumYellow, yellowBadgeExpiresAt)
+    Formatters.isYellowBadgeActive(isPremiumYellow, yellowBadgeExpiresAt) ||
+    hasActiveRedBadge()
 
 fun com.example.data.model.MessageSenderDto.hasVipOrOfficialBadge(): Boolean =
   isVerifiedBlue ||
     isSupportBot ||
-    Formatters.isYellowBadgeActive(isPremiumYellow, yellowBadgeExpiresAt)
+    Formatters.isYellowBadgeActive(isPremiumYellow, yellowBadgeExpiresAt) ||
+    Formatters.isRedBadgeActive(isPremiumRed || canAccessAnimeHome, redBadgeExpiresAt)
 
 fun com.example.data.model.BadgeStatusDto.hasVipOrOfficialBadge(): Boolean =
-  isVerifiedBlue || Formatters.isYellowBadgeActive(isPremiumYellow, yellowBadgeExpiresAt)
+  isVerifiedBlue ||
+    Formatters.isYellowBadgeActive(isPremiumYellow, yellowBadgeExpiresAt) ||
+    Formatters.isRedBadgeActive((isPremiumRed == true) || (canAccessAnimeHome == true), redBadgeExpiresAt)
 
 fun com.example.data.model.OnlineUserStatusDto.hasVipOrOfficialBadge(): Boolean =
   (isVerifiedBlue == true) ||
-    Formatters.isYellowBadgeActive(isPremiumYellow == true, yellowBadgeExpiresAt)
+    Formatters.isYellowBadgeActive(isPremiumYellow == true, yellowBadgeExpiresAt) ||
+    Formatters.isRedBadgeActive((isPremiumRed == true) || (canAccessAnimeHome == true), redBadgeExpiresAt)
 
 fun com.example.data.model.MessageReaderDto.hasVipOrOfficialBadge(): Boolean =
-  isVerifiedBlue || Formatters.isYellowBadgeActive(isPremiumYellow, yellowBadgeExpiresAt)
+  isVerifiedBlue ||
+    Formatters.isYellowBadgeActive(isPremiumYellow, yellowBadgeExpiresAt) ||
+    Formatters.isRedBadgeActive(isPremiumRed, redBadgeExpiresAt)
 
 fun com.example.data.model.PollVoterDto.hasVipOrOfficialBadge(): Boolean =
-  isVerifiedBlue || Formatters.isYellowBadgeActive(isPremiumYellow, yellowBadgeExpiresAt)
+  isVerifiedBlue ||
+    Formatters.isYellowBadgeActive(isPremiumYellow, yellowBadgeExpiresAt) ||
+    Formatters.isRedBadgeActive(isPremiumRed, redBadgeExpiresAt)
 
 private fun Int.isWhitespace(): Boolean = Character.isWhitespace(this)
 

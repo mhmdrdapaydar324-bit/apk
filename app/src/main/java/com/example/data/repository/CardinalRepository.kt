@@ -48,10 +48,56 @@ class CardinalRepository(context: Context) {
   private val viewedAdIdsThisSession: MutableSet<Long> =
     Collections.synchronizedSet(mutableSetOf())
 
+  private data class JsonSig(val len: Int, val h1: Int, val h2: Int)
+
+  private fun computeJsonSig(json: String): JsonSig {
+    val len = json.length
+    val h1 = json.hashCode()
+    // Secondary lightweight rolling hash sampling corners/middle to avoid theoretical hash collisions
+    var h2 = len * 31
+    if (len > 0) {
+      h2 = h2 * 31 + json[0].code
+      h2 = h2 * 31 + json[len - 1].code
+      h2 = h2 * 31 + json[len / 2].code
+      if (len > 16) {
+        h2 = h2 * 31 + json[len / 4].code
+        h2 = h2 * 31 + json[(len * 3) / 4].code
+      }
+    }
+    return JsonSig(len, h1, h2)
+  }
+
   private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-  private val memoryMessagesCache = LruCache<Long, List<MessageDto>>(24)
-  private val parsedChatCache = LruCache<Long, Pair<String, ChatDto>>(96)
-  private val parsedMessageCache = LruCache<Long, Pair<String, MessageDto>>(1600)
+  private val memoryMessagesCap: Int =
+    when {
+      com.example.CardinalApplication.effectiveUltraLowEnd -> 20
+      com.example.CardinalApplication.effectiveLowRam -> 35
+      else -> 60
+    }
+  private val memoryMessagesCache =
+    LruCache<Long, List<MessageDto>>(
+      when {
+        com.example.CardinalApplication.effectiveUltraLowEnd -> 8
+        com.example.CardinalApplication.effectiveLowRam -> 14
+        else -> 24
+      }
+    )
+  private val parsedChatCache =
+    LruCache<Long, Pair<JsonSig, ChatDto>>(
+      when {
+        com.example.CardinalApplication.effectiveUltraLowEnd -> 48
+        com.example.CardinalApplication.effectiveLowRam -> 64
+        else -> 96
+      }
+    )
+  private val parsedMessageCache =
+    LruCache<Long, Pair<JsonSig, MessageDto>>(
+      when {
+        com.example.CardinalApplication.effectiveUltraLowEnd -> 280
+        com.example.CardinalApplication.effectiveLowRam -> 650
+        else -> 1600
+      }
+    )
   // Chats whose older pages were loaded by an open screen (chatId -> number of screens).
   // While held, the chat cache is not trimmed, so loaded history stays on screen.
   private val historyHolds = ConcurrentHashMap<Long, Int>()
@@ -95,22 +141,30 @@ class CardinalRepository(context: Context) {
 
   private fun putMemoryCachedMessages(chatId: Long, messages: List<MessageDto>) {
     if (chatId <= 0L) return
-    memoryMessagesCache.put(chatId, messages.take(60))
+    val cap =
+      when {
+        com.example.CardinalApplication.effectiveUltraLowEnd -> 20
+        com.example.CardinalApplication.effectiveLowRam -> 35
+        else -> memoryMessagesCap
+      }
+    memoryMessagesCache.put(chatId, messages.take(cap))
   }
 
   private fun decodeChatCached(chatId: Long, json: String): ChatDto? {
+    val sig = computeJsonSig(json)
     val hit = parsedChatCache.get(chatId)
-    if (hit != null && hit.first == json) return hit.second
+    if (hit != null && hit.first == sig) return hit.second
     val parsed = runCatching { chatAdapter.fromJson(json) }.getOrNull() ?: return null
-    parsedChatCache.put(chatId, json to parsed)
+    parsedChatCache.put(chatId, sig to parsed)
     return parsed
   }
 
   private fun decodeMessageCached(messageId: Long, json: String): MessageDto? {
+    val sig = computeJsonSig(json)
     val hit = parsedMessageCache.get(messageId)
-    if (hit != null && hit.first == json) return hit.second
+    if (hit != null && hit.first == sig) return hit.second
     val parsed = runCatching { messageAdapter.fromJson(json) }.getOrNull() ?: return null
-    parsedMessageCache.put(messageId, json to parsed)
+    parsedMessageCache.put(messageId, sig to parsed)
     return parsed
   }
 
@@ -130,13 +184,25 @@ class CardinalRepository(context: Context) {
 
   suspend fun prewarmTopChats(ownerUserId: Long, chatIds: List<Long>) {
     if (ownerUserId <= 0L || chatIds.isEmpty()) return
+    val maxChats =
+      when {
+        com.example.CardinalApplication.effectiveUltraLowEnd -> 4
+        com.example.CardinalApplication.effectiveLowRam -> 8
+        else -> 16
+      }
+    val msgLimit =
+      when {
+        com.example.CardinalApplication.effectiveUltraLowEnd -> 14
+        com.example.CardinalApplication.effectiveLowRam -> 18
+        else -> 25
+      }
     withContext(Dispatchers.IO) {
-      for (chatId in chatIds.take(24)) {
+      for (chatId in chatIds.take(maxChats)) {
         if (chatId <= 0L) continue
         if (memoryMessagesCache.get(chatId)?.isNotEmpty() == true) continue
         val msgs =
           messageDao
-            .getLatestMessages(ownerUserId, chatId, 25)
+            .getLatestMessages(ownerUserId, chatId, msgLimit)
             .mapNotNull { decodeMessageCached(it.messageId, it.messageJson) }
         if (msgs.isNotEmpty()) {
           putMemoryCachedMessages(chatId, msgs)
@@ -1404,7 +1470,7 @@ class CardinalRepository(context: Context) {
         val updated = msg.copy(poll = poll)
         val json = messageAdapter.toJson(updated)
         if (json != existing.messageJson) {
-          parsedMessageCache.put(messageId, json to updated)
+          parsedMessageCache.put(messageId, computeJsonSig(json) to updated)
           messageDao.upsertMessages(listOf(existing.copy(messageJson = json)))
         }
       }
@@ -1733,7 +1799,7 @@ class CardinalRepository(context: Context) {
     id: Long? = null,
     mediaUrl: String? = null,
   ): ApiResult<GenericActionResponseDto> = safeCall {
-    api.deleteSavedGif(DeleteGifRequest(id = id, mediaUrl = mediaUrl))
+    api.deleteSavedGif(DeleteGifRequest(id = id, url = mediaUrl, mediaUrl = mediaUrl))
   }
 
   // Pure P2P WebRTC Calls
@@ -1799,5 +1865,31 @@ class CardinalRepository(context: Context) {
     targetUserId: Long,
   ): ApiResult<CallActionResponseDto> = safeCall {
     api.kickCallParticipant(callId, KickCallParticipantRequest(targetUserId = targetUserId))
+  }
+
+  // ==================== v4.5.0 «خانه» Anime Hub (Lightweight Server Endpoints Only) ====================
+
+  suspend fun getAnimeAccess(): ApiResult<AnimeAccessDto> = safeCall {
+    api.getAnimeAccess()
+  }
+
+  suspend fun getAnimeSites(): ApiResult<AnimeSitesResponseDto> = safeCall {
+    api.getAnimeSites()
+  }
+
+  suspend fun getAnimeBookmarks(): ApiResult<AnimeBookmarksResponseDto> = safeCall {
+    api.getAnimeBookmarks()
+  }
+
+  suspend fun toggleAnimeBookmark(
+    request: AnimeBookmarkToggleRequest,
+  ): ApiResult<AnimeBookmarkToggleResponseDto> = safeCall {
+    api.toggleAnimeBookmark(request)
+  }
+
+  suspend fun deleteAnimeBookmark(
+    bookmarkId: Long,
+  ): ApiResult<GenericActionResponseDto> = safeCall {
+    api.deleteAnimeBookmark(bookmarkId)
   }
 }

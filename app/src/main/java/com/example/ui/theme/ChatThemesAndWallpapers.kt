@@ -107,6 +107,9 @@ object CardinalChatThemes {
 
   fun outgoingBrush(key: String?, isDark: Boolean): Brush {
     val spec = forKey(key)
+    if (com.example.CardinalApplication.effectiveUltraLowEnd) {
+      return androidx.compose.ui.graphics.SolidColor(if (isDark) spec.darkStart else spec.lightStart)
+    }
     val colors = if (isDark) listOf(spec.darkStart, spec.darkEnd) else listOf(spec.lightStart, spec.lightEnd)
     return Brush.linearGradient(colors)
   }
@@ -377,6 +380,18 @@ fun ChatWallpaperBackground(
   modifier: Modifier = Modifier,
 ) {
   val spec = remember(wallpaperKey) { CardinalWallpapers.forKey(wallpaperKey) }
+  val ultraLite = com.example.CardinalApplication.effectiveUltraLowEnd
+
+  if (ultraLite) {
+    val flatColor = if (isDark) spec.darkColors.first() else spec.lightColors.first()
+    Box(
+      modifier = modifier
+        .fillMaxSize()
+        .background(flatColor),
+    )
+    return
+  }
+
   val bgBrush =
     remember(wallpaperKey, isDark) {
       val colors = if (isDark) spec.darkColors else spec.lightColors

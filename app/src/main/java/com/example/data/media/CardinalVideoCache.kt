@@ -111,7 +111,7 @@ object CardinalVideoCache {
       simpleCache?.let { return it }
       val appCtx = context.applicationContext
       val dir = cacheDir(appCtx).apply { mkdirs() }
-      val maxBytes = if (CardinalApplication.isLowRamProfile) LOW_RAM_MAX_BYTES else NORMAL_MAX_BYTES
+      val maxBytes = if (CardinalApplication.effectiveLowRam) LOW_RAM_MAX_BYTES else NORMAL_MAX_BYTES
       val evictor = LeastRecentlyUsedCacheEvictor(maxBytes)
       val dbProvider = StandaloneDatabaseProvider(appCtx)
       val created = SimpleCache(dir, evictor, dbProvider)

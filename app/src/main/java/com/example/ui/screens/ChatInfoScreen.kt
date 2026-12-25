@@ -331,6 +331,15 @@ fun ChatInfoScreen(
           val isSaved = currentChat.isSavedChat()
           val vBlue = isSupportBot || isSaved || currentChat.effectiveIsVerifiedBlue() || (peerProfile?.isVerifiedBlue == true)
           val pYellow = !isSaved && (currentChat.isPremiumYellow || (peerProfile?.isPremiumYellow == true))
+          val pRedExpiry = peerProfile?.redBadgeExpiresAt ?: currentChat.redBadgeExpiresAt
+          val pRed =
+            currentChat.type == "private" &&
+              !isSaved &&
+              !isSupportBot &&
+              Formatters.isRedBadgeActive(
+                currentChat.isPremiumRed || (peerProfile?.isPremiumRed == true) || (peerProfile?.canAccessAnimeHome == true),
+                pRedExpiry,
+              )
 
           Column(
             modifier =
@@ -456,7 +465,7 @@ fun ChatInfoScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
               )
-              VerifiedBadgesRow(isVerifiedBlue = vBlue, isPremiumYellow = pYellow, badgeSize = 19.dp)
+              VerifiedBadgesRow(isVerifiedBlue = vBlue, isPremiumYellow = pYellow, badgeSize = 19.dp, isPremiumRed = pRed)
               if (isSupportBot) {
                 OfficialBotBadge()
               }
@@ -524,6 +533,26 @@ fun ChatInfoScreen(
                   text = "تیک زرد ویژه (به ارث رسیده از مالک)",
                   style = MaterialTheme.typography.labelSmall,
                   color = if (extColors.isDark) PremiumGoldStart else Color(0xFFB45309),
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                )
+              }
+            }
+            if (pRed) {
+              val redDays = remember(pRedExpiry) { Formatters.formatRemainingDays(pRedExpiry) }
+              Spacer(modifier = Modifier.height(6.dp))
+              Surface(
+                color = PremiumRedMid.copy(alpha = 0.14f),
+                border = BorderStroke(0.75.dp, PremiumRedStart.copy(alpha = 0.4f)),
+                shape = RoundedCornerShape(999.dp),
+              ) {
+                Text(
+                  text =
+                    if (redDays != null && redDays > 0)
+                      "اشتراک تیک قرمز فعال • ${Formatters.formatInt(redDays)} روز باقی‌مانده"
+                    else "اشتراک تیک قرمز فعال (دسترسی به بخش خانه)",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = if (extColors.isDark) PremiumRedStart else PremiumRedEnd,
+                  fontWeight = FontWeight.Medium,
                   modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
                 )
               }
@@ -1070,7 +1099,12 @@ fun ChatInfoScreen(
                           overflow = TextOverflow.Ellipsis,
                           modifier = Modifier.weight(1f, fill = false),
                         )
-                        VerifiedBadgesRow(member.isVerifiedBlue, member.isPremiumYellow, badgeSize = 13.dp)
+                        VerifiedBadgesRow(
+                          member.isVerifiedBlue,
+                          member.isPremiumYellow,
+                          badgeSize = 13.dp,
+                          isPremiumRed = Formatters.isRedBadgeActive(member.isPremiumRed || member.canAccessAnimeHome, member.redBadgeExpiresAt),
+                        )
                         if (memberStatusEmoji != null) {
                           Text(text = memberStatusEmoji, fontSize = 12.5.sp)
                         }
@@ -1543,6 +1577,7 @@ fun ChatInfoScreen(
                 actionMember.isVerifiedBlue,
                 actionMember.isPremiumYellow,
                 badgeSize = 14.dp,
+                isPremiumRed = Formatters.isRedBadgeActive(actionMember.isPremiumRed || actionMember.canAccessAnimeHome, actionMember.redBadgeExpiresAt),
               )
             }
             if (cleanUname != null) {

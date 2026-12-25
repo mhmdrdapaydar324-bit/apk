@@ -240,7 +240,12 @@ fun ContactsScreen(
                       overflow = TextOverflow.Ellipsis,
                       modifier = Modifier.weight(1f, fill = false),
                     )
-                    VerifiedBadgesRow(contact.isVerifiedBlue, contact.isPremiumYellow, badgeSize = 15.dp)
+                    VerifiedBadgesRow(
+                      contact.isVerifiedBlue,
+                      contact.isPremiumYellow,
+                      badgeSize = 15.dp,
+                      isPremiumRed = Formatters.isRedBadgeActive(contact.isPremiumRed || contact.canAccessAnimeHome, contact.redBadgeExpiresAt),
+                    )
                   }
                   Text(
                     text =

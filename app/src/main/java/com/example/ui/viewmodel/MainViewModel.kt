@@ -508,6 +508,9 @@ class MainViewModel(
   val themeMode: StateFlow<ThemeMode> =
     repo.themeModeFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ThemeMode.DARK)
 
+  val ultraLiteMode: StateFlow<String> =
+    repo.prefs.ultraLiteModeFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "auto")
+
   val wallpaper: StateFlow<String> =
     repo.wallpaperFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "default")
 
@@ -635,6 +638,15 @@ class MainViewModel(
               val nextExpiry =
                 if (liveMe != null) liveMe.yellowBadgeExpiresAt
                 else (senderMe?.yellowBadgeExpiresAt ?: cur.yellowBadgeExpiresAt)
+              val nextRed = mergedBadge.isPremiumRed ?: cur.isPremiumRed
+              val nextRedExpiry =
+                if (liveMe != null) liveMe.redBadgeExpiresAt
+                else (senderMe?.redBadgeExpiresAt ?: cur.redBadgeExpiresAt)
+              val nextRedRemaining =
+                if (liveMe != null) (liveMe.redBadgeRemainingSeconds ?: cur.redBadgeRemainingSeconds)
+                else (senderMe?.redBadgeRemainingSeconds ?: cur.redBadgeRemainingSeconds)
+              val nextCanAccessAnime =
+                mergedBadge.canAccessAnimeHome ?: cur.canAccessAnimeHome
               val nextEmoji =
                 if (liveMe != null) liveMe.statusEmoji
                 else (senderMe?.statusEmoji ?: cur.statusEmoji)
@@ -642,12 +654,20 @@ class MainViewModel(
                 cur.isVerifiedBlue != nextBlue ||
                   cur.isPremiumYellow != nextYellow ||
                   cur.yellowBadgeExpiresAt != nextExpiry ||
+                  cur.isPremiumRed != nextRed ||
+                  cur.redBadgeExpiresAt != nextRedExpiry ||
+                  cur.redBadgeRemainingSeconds != nextRedRemaining ||
+                  cur.canAccessAnimeHome != nextCanAccessAnime ||
                   cur.statusEmoji != nextEmoji
               ) {
                 cur.copy(
                   isVerifiedBlue = nextBlue,
                   isPremiumYellow = nextYellow,
                   yellowBadgeExpiresAt = nextExpiry,
+                  isPremiumRed = nextRed,
+                  redBadgeExpiresAt = nextRedExpiry,
+                  redBadgeRemainingSeconds = nextRedRemaining,
+                  canAccessAnimeHome = nextCanAccessAnime,
                   statusEmoji = nextEmoji,
                 ).also { userToPersist = it }
               } else {
@@ -701,6 +721,10 @@ class MainViewModel(
                     isVerifiedBlue = merged.isVerifiedBlue,
                     isPremiumYellow = merged.isPremiumYellow,
                     yellowBadgeExpiresAt = merged.yellowBadgeExpiresAt,
+                    isPremiumRed = merged.isPremiumRed,
+                    redBadgeExpiresAt = merged.redBadgeExpiresAt,
+                    redBadgeRemainingSeconds = merged.redBadgeRemainingSeconds,
+                    canAccessAnimeHome = merged.canAccessAnimeHome,
                     statusEmoji = merged.statusEmoji,
                   )
                 else -> null
@@ -738,6 +762,14 @@ class MainViewModel(
       yellowBadgeExpiresAt =
         if (liveMe != null) liveMe.yellowBadgeExpiresAt
         else (senderMe?.yellowBadgeExpiresAt ?: user.yellowBadgeExpiresAt),
+      isPremiumRed = authoritative.isPremiumRed ?: user.isPremiumRed,
+      redBadgeExpiresAt =
+        if (liveMe != null) liveMe.redBadgeExpiresAt
+        else (senderMe?.redBadgeExpiresAt ?: user.redBadgeExpiresAt),
+      redBadgeRemainingSeconds =
+        if (liveMe != null) (liveMe.redBadgeRemainingSeconds ?: user.redBadgeRemainingSeconds)
+        else (senderMe?.redBadgeRemainingSeconds ?: user.redBadgeRemainingSeconds),
+      canAccessAnimeHome = authoritative.canAccessAnimeHome ?: user.canAccessAnimeHome,
       statusEmoji =
         if (liveMe != null) liveMe.statusEmoji
         else (senderMe?.statusEmoji ?: user.statusEmoji),
@@ -760,7 +792,16 @@ class MainViewModel(
             if (prewarmedUserId != userId || topIds != lastPrewarmedIds) {
               prewarmedUserId = userId
               lastPrewarmedIds = topIds
-              viewModelScope.launch { repo.prewarmTopChats(userId, topIds) }
+              viewModelScope.launch {
+                val delayMs =
+                  when {
+                    com.example.CardinalApplication.effectiveUltraLowEnd -> 1_200L
+                    com.example.CardinalApplication.effectiveLowRam -> 600L
+                    else -> 0L
+                  }
+                if (delayMs > 0L) kotlinx.coroutines.delay(delayMs)
+                repo.prewarmTopChats(userId, topIds)
+              }
             }
           }
         }
@@ -792,6 +833,10 @@ class MainViewModel(
             isVerifiedBlue = fetched.isVerifiedBlue,
             isPremiumYellow = fetched.isPremiumYellow,
             yellowBadgeExpiresAt = fetched.yellowBadgeExpiresAt,
+            isPremiumRed = fetched.isPremiumRed,
+            redBadgeExpiresAt = fetched.redBadgeExpiresAt,
+            redBadgeRemainingSeconds = fetched.redBadgeRemainingSeconds,
+            canAccessAnimeHome = fetched.canAccessAnimeHome,
           )
         )
         _uiState.update {
@@ -816,6 +861,10 @@ class MainViewModel(
             isVerifiedBlue = fetched.isVerifiedBlue,
             isPremiumYellow = fetched.isPremiumYellow,
             yellowBadgeExpiresAt = fetched.yellowBadgeExpiresAt,
+            isPremiumRed = fetched.isPremiumRed,
+            redBadgeExpiresAt = fetched.redBadgeExpiresAt,
+            redBadgeRemainingSeconds = fetched.redBadgeRemainingSeconds,
+            canAccessAnimeHome = fetched.canAccessAnimeHome,
           )
         )
         _uiState.update {
@@ -1267,6 +1316,17 @@ class MainViewModel(
 
   fun setAutoPlayGifs(enabled: Boolean) {
     viewModelScope.launch { repo.prefs.setAutoPlayGifs(enabled) }
+  }
+
+  fun setUltraLiteMode(mode: String) {
+    val normalized = if (mode == "on" || mode == "off") mode else "auto"
+    val app = repo.appContext as? com.example.CardinalApplication
+    if (app != null) {
+      app.applyUltraLiteModePref(normalized)
+    } else {
+      com.example.CardinalApplication.ultraLiteModePref = normalized
+    }
+    viewModelScope.launch { repo.prefs.setUltraLiteMode(normalized) }
   }
 
   fun saveImeHeightPx(heightPx: Int) {

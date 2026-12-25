@@ -481,6 +481,7 @@ fun SeenBySheet(
         ) {
           itemsIndexed(uniqueReaders, key = { idx, r -> "${r.effectiveId}_$idx" }) { _, reader ->
             val yellowActive = Formatters.isYellowBadgeActive(reader.isPremiumYellow, reader.yellowBadgeExpiresAt)
+            val redActive = Formatters.isRedBadgeActive(reader.isPremiumRed, reader.redBadgeExpiresAt)
             Row(
               modifier = Modifier
                 .fillMaxWidth()
@@ -507,7 +508,7 @@ fun SeenBySheet(
                   horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                   Text(reader.fullName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                  VerifiedBadgesRow(reader.isVerifiedBlue, yellowActive, badgeSize = 14.dp)
+                  VerifiedBadgesRow(reader.isVerifiedBlue, yellowActive, badgeSize = 14.dp, isPremiumRed = redActive)
                   if (reader.hasVipOrOfficialBadge() && !reader.statusEmoji.isNullOrBlank()) {
                     Text(reader.statusEmoji, fontSize = 13.sp)
                   }

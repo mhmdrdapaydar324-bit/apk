@@ -55,6 +55,8 @@ import com.example.util.Formatters
 import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 private val DEFAULT_WAVEFORM: List<Int> =
@@ -78,20 +80,36 @@ fun VoiceMessageCard(
   val extColors = LocalCardinalColors.current
 
   val safeUrl = remember(media.url) { Formatters.resolveMediaUrl(media.url) ?: media.url }
-  val activeTasks by downloadManager.activeTasksFlow.collectAsStateWithLifecycle()
-  val records by downloadManager.recordsFlow.collectAsStateWithLifecycle()
-  val playback by voicePlayer.state.collectAsStateWithLifecycle()
+  val taskState by
+    remember(safeUrl, downloadManager) {
+      downloadManager.activeTasksFlow.map { it[safeUrl] }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = downloadManager.activeTasksFlow.value[safeUrl])
+  val downloadedRecordState by
+    remember(safeUrl, downloadManager) {
+      downloadManager.observeRecord(safeUrl)
+    }.collectAsStateWithLifecycle(initialValue = downloadManager.getDownloadedRecord(safeUrl))
+  val downloadedRecord = downloadedRecordState
+  val playback by
+    remember(safeUrl, messageId, voicePlayer) {
+      voicePlayer.state
+        .map { st ->
+          if (st.activeUrl == safeUrl && (st.activeMessageId == null || st.activeMessageId == messageId)) st
+          else null
+        }
+        .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(
+      initialValue =
+        voicePlayer.state.value.takeIf { st ->
+          st.activeUrl == safeUrl && (st.activeMessageId == null || st.activeMessageId == messageId)
+        }
+    )
 
-  val downloadedRecord =
-    remember(safeUrl, records) { downloadManager.getDownloadedRecord(safeUrl) }
-  val taskState = activeTasks[safeUrl]
   val isDownloading = taskState is DownloadState.Downloading
   val downloadProgress = (taskState as? DownloadState.Downloading)?.progress ?: 0f
 
-  val isThisActive =
-    playback.activeUrl == safeUrl && (playback.activeMessageId == null || playback.activeMessageId == messageId)
-  val isPlayingThis = isThisActive && playback.isPlaying
-  val isBufferingThis = isThisActive && playback.isBufferingOrDownloading
+  val isThisActive = playback != null
+  val isPlayingThis = playback?.isPlaying == true
+  val isBufferingThis = playback?.isBufferingOrDownloading == true
 
   val waveform =
     remember(media.waveform) {
@@ -106,13 +124,13 @@ fun VoiceMessageCard(
 
   val totalDurationMs =
     when {
-      isThisActive && playback.durationMs > 0 -> playback.durationMs
+      playback != null && playback!!.durationMs > 0 -> playback!!.durationMs
       media.durationSec != null && media.durationSec > 0 -> media.durationSec * 1000
       else -> 0
     }
   val progressFraction =
-    if (isThisActive && totalDurationMs > 0) {
-      (playback.positionMs.toFloat() / totalDurationMs.toFloat()).coerceIn(0f, 1f)
+    if (playback != null && totalDurationMs > 0) {
+      (playback!!.positionMs.toFloat() / totalDurationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
 
   val accentTint =
@@ -251,8 +269,8 @@ fun VoiceMessageCard(
             isDownloading || isBufferingThis ->
               if (downloadProgress > 0f) "در حال دانلود ${Formatters.formatInt((downloadProgress * 100).toInt())}٪"
               else "در حال آماده‌سازی..."
-            isThisActive && totalDurationMs > 0 ->
-              "${Formatters.formatDurationMs(playback.positionMs)} / ${Formatters.formatDurationMs(totalDurationMs)}"
+            playback != null && totalDurationMs > 0 ->
+              "${Formatters.formatDurationMs(playback!!.positionMs)} / ${Formatters.formatDurationMs(totalDurationMs)}"
             media.durationSec != null && media.durationSec > 0 ->
               Formatters.formatDuration(media.durationSec)
             else -> "پیام صوتی"
@@ -274,9 +292,10 @@ fun VoiceMessageCard(
           )
         }
         Spacer(modifier = Modifier.weight(1f))
-        if (isThisActive && !isBufferingThis) {
+        val activePlayback = playback
+        if (activePlayback != null && !isBufferingThis) {
           val speedText =
-            when (playback.playbackSpeed) {
+            when (activePlayback.playbackSpeed) {
               1.5f -> "1.5x"
               2.0f -> "2x"
               else -> "1x"
@@ -363,14 +382,20 @@ fun VoiceRecordingComposerBar(
   onCancelClick: () -> Unit,
 ) {
   val extColors = LocalCardinalColors.current
-  val pulseTransition = rememberInfiniteTransition(label = "voicePulse")
-  val dotAlpha by
-    pulseTransition.animateFloat(
-      initialValue = 1f,
-      targetValue = 0.25f,
-      animationSpec = infiniteRepeatable(animation = tween(650), repeatMode = RepeatMode.Reverse),
-      label = "voiceDotAlpha",
-    )
+  val dotAlpha =
+    if (com.example.CardinalApplication.effectiveUltraLowEnd) {
+      1f
+    } else {
+      val pulseTransition = rememberInfiniteTransition(label = "voicePulse")
+      val animated by
+        pulseTransition.animateFloat(
+          initialValue = 1f,
+          targetValue = 0.25f,
+          animationSpec = infiniteRepeatable(animation = tween(650), repeatMode = RepeatMode.Reverse),
+          label = "voiceDotAlpha",
+        )
+      animated
+    }
 
   HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
   Row(

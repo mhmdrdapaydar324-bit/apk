@@ -2,8 +2,12 @@ package com.example.ui.components
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -55,6 +59,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -114,9 +121,11 @@ fun TelegramStyleAttachSheet(
   var hasMoreGallery by remember { mutableStateOf(false) }
   var nextImageOffset by remember { mutableIntStateOf(0) }
   var nextVideoOffset by remember { mutableIntStateOf(0) }
+  var galleryRefreshNonce by remember { mutableIntStateOf(0) }
   val galleryGridState = rememberLazyGridState()
   var selectedGalleryUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
   var galleryCaption by remember { mutableStateOf("") }
+  val galleryPageSize = if (CardinalApplication.effectiveUltraLowEnd) 48 else 90
 
   // Camera capture temp URI
   var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
@@ -143,23 +152,81 @@ fun TelegramStyleAttachSheet(
   var linkCaption by remember { mutableStateOf("") }
   var linkType by remember { mutableStateOf("auto") }
 
-  LaunchedEffect(hasVisualPerm, activeTab) {
+  val lifecycleOwner = LocalLifecycleOwner.current
+  DisposableEffect(lifecycleOwner) {
+    val obs = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        hasVisualPerm = DeviceMediaLoader.hasVisualMediaPermission(context)
+        hasLimitedVisual = DeviceMediaLoader.hasLimitedVisualAccessOnly(context)
+        hasAudioPerm = DeviceMediaLoader.hasAudioPermission(context)
+        if (activeTab == AttachTab.GALLERY && hasVisualPerm) {
+          galleryRefreshNonce++
+        }
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(obs)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+  }
+
+  DisposableEffect(hasVisualPerm, activeTab, context) {
+    if (activeTab != AttachTab.GALLERY || !hasVisualPerm) {
+      return@DisposableEffect onDispose { }
+    }
+    val handler = Handler(Looper.getMainLooper())
+    val triggerRefresh = Runnable { galleryRefreshNonce++ }
+    val observer =
+      object : ContentObserver(handler) {
+        override fun onChange(selfChange: Boolean) {
+          handler.removeCallbacks(triggerRefresh)
+          handler.postDelayed(triggerRefresh, 300L)
+        }
+      }
+    val resolver = context.contentResolver
+    runCatching {
+      resolver.registerContentObserver(
+        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+        true,
+        observer,
+      )
+      resolver.registerContentObserver(
+        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+        true,
+        observer,
+      )
+    }
+    onDispose {
+      handler.removeCallbacks(triggerRefresh)
+      runCatching { resolver.unregisterContentObserver(observer) }
+    }
+  }
+
+  LaunchedEffect(hasVisualPerm, activeTab, galleryRefreshNonce, galleryPageSize) {
     if (activeTab == AttachTab.GALLERY && hasVisualPerm) {
-      isLoadingGallery = true
+      val isInitialLoad = galleryRefreshNonce == 0 || galleryItems.isEmpty()
+      if (isInitialLoad) isLoadingGallery = true
       isLoadingMoreGallery = false
       try {
-        val page = DeviceMediaLoader.loadVisualMediaPage(context, pageSize = 90, imageOffset = 0, videoOffset = 0)
+        val page =
+          DeviceMediaLoader.loadVisualMediaPage(
+            context = context,
+            pageSize = galleryPageSize,
+            imageOffset = 0,
+            videoOffset = 0,
+          )
         galleryItems = page.items
         nextImageOffset = page.nextImageOffset
         nextVideoOffset = page.nextVideoOffset
         hasMoreGallery = page.hasMore
+        if (galleryRefreshNonce == 0 && page.items.isNotEmpty()) {
+          galleryGridState.scrollToItem(0)
+        }
       } finally {
         isLoadingGallery = false
       }
     }
   }
 
-  LaunchedEffect(activeTab, hasVisualPerm) {
+  LaunchedEffect(activeTab, hasVisualPerm, galleryPageSize) {
     if (activeTab != AttachTab.GALLERY || !hasVisualPerm) return@LaunchedEffect
     snapshotFlow {
       val info = galleryGridState.layoutInfo
@@ -182,18 +249,15 @@ fun TelegramStyleAttachSheet(
             val page =
               DeviceMediaLoader.loadVisualMediaPage(
                 context = context,
-                pageSize = 90,
+                pageSize = galleryPageSize,
                 imageOffset = prevImgOff,
                 videoOffset = prevVidOff,
               )
             val existingIds = galleryItems.mapTo(HashSet(galleryItems.size + page.items.size)) { it.id }
             val fresh = page.items.filter { it.id !in existingIds }
             if (fresh.isNotEmpty()) {
-              galleryItems =
-                (galleryItems + fresh).sortedWith(
-                  compareByDescending<DeviceVisualMediaItem> { it.dateAddedSec }
-                    .thenByDescending { it.id }
-                )
+              // Append older items without re-sorting visible top rows
+              galleryItems = galleryItems + fresh
             }
             nextImageOffset = page.nextImageOffset
             nextVideoOffset = page.nextVideoOffset
@@ -346,19 +410,18 @@ fun TelegramStyleAttachSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                   ) {
                     Text(
-                      text = "دسترسی محدود به برخی رسانه‌ها",
+                      text = "دسترسی محدود فعال است؛ برای نمایش اسکرین‌شات‌ها و عکس‌های جدید دسترسی را به‌روز کنید",
                       style = MaterialTheme.typography.labelSmall,
                       color = extColors.textSecondary,
+                      modifier = Modifier.weight(1f),
                     )
                     TextButton(
                       onClick = {
-                        multiVisualPicker.launch(
-                          PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                        )
+                        visualPermLauncher.launch(DeviceMediaLoader.visualMediaPermissionsToRequest())
                       },
                       contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                     ) {
-                      Text("انتخاب عکس‌های بیشتر", fontSize = 11.5.sp)
+                      Text("به‌روزرسانی دسترسی", fontSize = 11.5.sp)
                     }
                   }
                 }
@@ -368,8 +431,12 @@ fun TelegramStyleAttachSheet(
                   }
                 } else {
                   val density = LocalDensity.current
+                  val ultraLite = CardinalApplication.effectiveUltraLowEnd
                   val thumbPx =
-                    remember(density) { with(density) { 140.dp.roundToPx() }.coerceIn(180, 280) }
+                    remember(density, ultraLite) {
+                      if (ultraLite) with(density) { 100.dp.roundToPx() }.coerceIn(110, 150)
+                      else with(density) { 140.dp.roundToPx() }.coerceIn(180, 280)
+                    }
                   LazyVerticalGrid(
                     state = galleryGridState,
                     columns = GridCells.Fixed(3),
@@ -518,7 +585,7 @@ fun TelegramStyleAttachSheet(
                               .size(thumbPx, thumbPx)
                               .precision(Precision.INEXACT)
                               .bitmapConfig(
-                                if (CardinalApplication.isLowRamProfile) Bitmap.Config.RGB_565
+                                if (CardinalApplication.effectiveLowRam) Bitmap.Config.RGB_565
                                 else Bitmap.Config.ARGB_8888
                               )
                               .crossfade(false)

@@ -154,6 +154,10 @@ data class UserDto(
   @Json(name = "can_call") val canCall: Boolean? = null,
   @Json(name = "is_verified_blue") val isVerifiedBlue: Boolean = false,
   @Json(name = "is_premium_yellow") val isPremiumYellow: Boolean = false,
+  @Json(name = "is_premium_red") val isPremiumRed: Boolean = false,
+  @Json(name = "red_badge_expires_at") val redBadgeExpiresAt: String? = null,
+  @Json(name = "red_badge_remaining_seconds") val redBadgeRemainingSeconds: Long = 0L,
+  @Json(name = "can_access_anime_home") val canAccessAnimeHome: Boolean = false,
   @Json(name = "is_support_bot") val isSupportBot: Boolean = false,
   @Json(name = "status_emoji") val statusEmoji: String? = null,
   @Json(name = "yellow_badge_expires_at") val yellowBadgeExpiresAt: String? = null,
@@ -250,6 +254,8 @@ data class ChatDto(
   @Json(name = "is_premium_yellow") val isPremiumYellow: Boolean = false,
   @Json(name = "yellow_badge_expires_at") val yellowBadgeExpiresAt: String? = null,
   @Json(name = "yellow_badge_from_owner") val yellowBadgeFromOwner: Boolean = false,
+  @Json(name = "is_premium_red") val isPremiumRed: Boolean = false,
+  @Json(name = "red_badge_expires_at") val redBadgeExpiresAt: String? = null,
   @Json(name = "is_banned") val isBanned: Boolean = false,
   @Json(name = "ban_reason") val banReason: String? = null,
   @Json(name = "banned_at") val bannedAt: String? = null,
@@ -317,6 +323,10 @@ data class MessageSenderDto(
   @Json(name = "avatar_color") val avatarColor: String? = null,
   @Json(name = "is_verified_blue") val isVerifiedBlue: Boolean = false,
   @Json(name = "is_premium_yellow") val isPremiumYellow: Boolean = false,
+  @Json(name = "is_premium_red") val isPremiumRed: Boolean = false,
+  @Json(name = "red_badge_expires_at") val redBadgeExpiresAt: String? = null,
+  @Json(name = "red_badge_remaining_seconds") val redBadgeRemainingSeconds: Long = 0L,
+  @Json(name = "can_access_anime_home") val canAccessAnimeHome: Boolean = false,
   @Json(name = "is_support_bot") val isSupportBot: Boolean = false,
   @Json(name = "status_emoji") val statusEmoji: String? = null,
   @Json(name = "custom_title") val customTitle: String? = null,
@@ -353,9 +363,9 @@ data class MediaDto(
       if (isGif) return true
       if (type.equals("gif", ignoreCase = true)) return true
       val mimeLower = mime?.lowercase()?.trim().orEmpty()
-      if (mimeLower == "image/gif") return true
+      if (mimeLower.startsWith("image/gif")) return true
       val ext =
-        format?.lowercase()?.trim()
+        format?.lowercase()?.trim()?.trimStart('.')
           ?: filename?.substringAfterLast('.', "")?.lowercase()?.trim()
           ?: url.substringBefore('?').substringAfterLast('.', "").lowercase().trim()
       return ext == "gif"
@@ -522,6 +532,10 @@ data class BadgeStatusDto(
   @Json(name = "is_premium_yellow") val isPremiumYellow: Boolean = false,
   @Json(name = "yellow_badge_expires_at") val yellowBadgeExpiresAt: String? = null,
   @Json(name = "yellow_badge_from_owner") val yellowBadgeFromOwner: Boolean = false,
+  @Json(name = "is_premium_red") val isPremiumRed: Boolean? = null,
+  @Json(name = "red_badge_expires_at") val redBadgeExpiresAt: String? = null,
+  @Json(name = "red_badge_remaining_seconds") val redBadgeRemainingSeconds: Long? = null,
+  @Json(name = "can_access_anime_home") val canAccessAnimeHome: Boolean? = null,
   @Json(name = "status_emoji") val statusEmoji: String? = null,
 )
 
@@ -538,6 +552,10 @@ data class OnlineUserStatusDto(
   @Json(name = "last_seen_hidden") val lastSeenHidden: Boolean = false,
   @Json(name = "is_verified_blue") val isVerifiedBlue: Boolean? = null,
   @Json(name = "is_premium_yellow") val isPremiumYellow: Boolean? = null,
+  @Json(name = "is_premium_red") val isPremiumRed: Boolean? = null,
+  @Json(name = "red_badge_expires_at") val redBadgeExpiresAt: String? = null,
+  @Json(name = "red_badge_remaining_seconds") val redBadgeRemainingSeconds: Long? = null,
+  @Json(name = "can_access_anime_home") val canAccessAnimeHome: Boolean? = null,
   @Json(name = "status_emoji") val statusEmoji: String? = null,
   @Json(name = "yellow_badge_expires_at") val yellowBadgeExpiresAt: String? = null,
 )
@@ -1163,6 +1181,8 @@ data class MessageReaderDto(
   @Json(name = "is_verified_blue") val isVerifiedBlue: Boolean = false,
   @Json(name = "is_premium_yellow") val isPremiumYellow: Boolean = false,
   @Json(name = "yellow_badge_expires_at") val yellowBadgeExpiresAt: String? = null,
+  @Json(name = "is_premium_red") val isPremiumRed: Boolean = false,
+  @Json(name = "red_badge_expires_at") val redBadgeExpiresAt: String? = null,
   @Json(name = "status_emoji") val statusEmoji: String? = null,
   @Json(name = "custom_title") val customTitle: String? = null,
   @Json(name = "seen_at") val seenAt: String? = null,
@@ -1256,6 +1276,8 @@ data class PollVoterDto(
   @Json(name = "is_verified_blue") val isVerifiedBlue: Boolean = false,
   @Json(name = "is_premium_yellow") val isPremiumYellow: Boolean = false,
   @Json(name = "yellow_badge_expires_at") val yellowBadgeExpiresAt: String? = null,
+  @Json(name = "is_premium_red") val isPremiumRed: Boolean = false,
+  @Json(name = "red_badge_expires_at") val redBadgeExpiresAt: String? = null,
   @Json(name = "status_emoji") val statusEmoji: String? = null,
   @Json(name = "voted_at") val votedAt: String? = null,
 ) {
@@ -1280,15 +1302,49 @@ data class PollVotersWrapperDto(
 @JsonClass(generateAdapter = true)
 data class SavedGifDto(
   val id: Long = 0L,
-  @Json(name = "media_url") val mediaUrl: String = "",
+  @Json(name = "url") val url: String? = null,
+  @Json(name = "media_url") val mediaUrl: String? = null,
+  @Json(name = "type") val type: String? = null,
+  @Json(name = "media_type") val mediaType: String? = null,
+  @Json(name = "filename") val filename: String? = null,
   @Json(name = "media_filename") val mediaFilename: String? = null,
+  @Json(name = "format") val format: String? = null,
   @Json(name = "media_format") val mediaFormat: String? = null,
+  @Json(name = "mime") val mime: String? = null,
   @Json(name = "media_mime") val mediaMime: String? = null,
+  @Json(name = "size_bytes") val sizeBytes: Long? = null,
   @Json(name = "media_size_bytes") val mediaSizeBytes: Long? = null,
-  @Json(name = "duration_sec") val durationSec: Int? = null,
-  @Json(name = "is_video") val isVideo: Boolean = false,
+  @Json(name = "duration_sec") val durationSec: Double? = null,
+  @Json(name = "is_video") val isVideo: Boolean? = null,
   @Json(name = "created_at") val createdAt: String? = null,
-)
+) {
+  val effectiveUrl: String
+    get() = (url?.takeIf { it.isNotBlank() } ?: mediaUrl.orEmpty()).trim()
+
+  val effectiveFilename: String?
+    get() = filename?.takeIf { it.isNotBlank() } ?: mediaFilename?.takeIf { it.isNotBlank() }
+
+  val effectiveFormat: String?
+    get() = format?.takeIf { it.isNotBlank() } ?: mediaFormat?.takeIf { it.isNotBlank() }
+
+  val effectiveMime: String?
+    get() = mime?.takeIf { it.isNotBlank() } ?: mediaMime?.takeIf { it.isNotBlank() }
+
+  val effectiveSizeBytes: Long?
+    get() = sizeBytes ?: mediaSizeBytes
+
+  val effectiveType: String?
+    get() = type?.takeIf { it.isNotBlank() } ?: mediaType?.takeIf { it.isNotBlank() }
+
+  val effectiveDurationSec: Int
+    get() = durationSec?.let { kotlin.math.round(it).toInt().coerceAtLeast(0) } ?: 0
+
+  val effectiveIsVideo: Boolean
+    get() =
+      isVideo == true ||
+        effectiveType.equals("video", ignoreCase = true) ||
+        effectiveMime.orEmpty().startsWith("video/", ignoreCase = true)
+}
 
 @JsonClass(generateAdapter = true)
 data class SavedGifsResponse(
@@ -1302,18 +1358,26 @@ data class SaveGifResponse(
 
 @JsonClass(generateAdapter = true)
 data class SaveGifRequest(
+  @Json(name = "url") val url: String,
   @Json(name = "media_url") val mediaUrl: String,
+  @Json(name = "type") val type: String? = null,
+  @Json(name = "media_type") val mediaType: String? = null,
+  @Json(name = "filename") val filename: String? = null,
   @Json(name = "media_filename") val mediaFilename: String? = null,
+  @Json(name = "format") val format: String? = null,
   @Json(name = "media_format") val mediaFormat: String? = null,
+  @Json(name = "mime") val mime: String? = null,
   @Json(name = "media_mime") val mediaMime: String? = null,
+  @Json(name = "size_bytes") val sizeBytes: Long? = null,
   @Json(name = "media_size_bytes") val mediaSizeBytes: Long? = null,
-  @Json(name = "duration_sec") val durationSec: Int? = null,
+  @Json(name = "duration_sec") val durationSec: Double? = null,
   @Json(name = "is_video") val isVideo: Boolean = false,
 )
 
 @JsonClass(generateAdapter = true)
 data class DeleteGifRequest(
   val id: Long? = null,
+  @Json(name = "url") val url: String? = null,
   @Json(name = "media_url") val mediaUrl: String? = null,
 )
 

@@ -1,0 +1,703 @@
+package com.example.ui.viewmodel
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.data.anime.AnimeSiteHelpers
+import com.example.data.anime.OnDeviceAnimeEngine
+import com.example.data.model.AnimeBookmarkDto
+import com.example.data.model.AnimeBookmarkToggleRequest
+import com.example.data.model.AnimeCardItem
+import com.example.data.model.AnimeDetailResult
+import com.example.data.model.AnimeDownloadLink
+import com.example.data.model.AnimeSiteDto
+import com.example.data.model.AnimeStreamLink
+import com.example.data.remote.ApiResult
+import com.example.data.repository.CardinalRepository
+import com.example.util.Formatters
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+enum class AnimeHubTab { BROWSE, BOOKMARKS }
+enum class AnimeBrowseMode { SHOWCASE, GRID }
+
+data class AnimeHubUiState(
+  val isCheckingAccess: Boolean = true,
+  val hasAccess: Boolean = false,
+  val remainingDays: Int = 0,
+  val expiresAt: String? = null,
+  val lockMessage: String? = null,
+  val accessCheckError: String? = null,
+  val activeTab: AnimeHubTab = AnimeHubTab.BROWSE,
+  val browseMode: AnimeBrowseMode = AnimeBrowseMode.SHOWCASE,
+  val sites: List<AnimeSiteDto> = emptyList(),
+  val selectedSiteKey: String = "",
+  val selectedGenreKey: String = "all",
+  val items: List<AnimeCardItem> = emptyList(),
+  val popularItems: List<AnimeCardItem> = emptyList(),
+  val currentPage: Int = 1,
+  val hasNextPage: Boolean = false,
+  val isLoadingItems: Boolean = false,
+  val errorMessage: String? = null,
+  val searchQuery: String = "",
+  val activeSearchQuery: String = "",
+  val isSearchMode: Boolean = false,
+  val searchAllSites: Boolean = false,
+  val bookmarks: List<AnimeBookmarkDto> = emptyList(),
+  val bookmarkedUrls: Set<String> = emptySet(),
+  val isLoadingBookmarks: Boolean = false,
+  val isDetailOpen: Boolean = false,
+  val detailSiteKey: String = "",
+  val detailUrl: String = "",
+  val detailFallbackTitle: String = "",
+  val detailFallbackPoster: String? = null,
+  val selectedDetail: AnimeDetailResult? = null,
+  val isLoadingDetail: Boolean = false,
+  val detailError: String? = null,
+  val selectedSeason: Int = 1,
+  val selectedQualityFilter: String = "all",
+  val extractingDirUrls: Set<String> = emptySet(),
+  val activePlayerStream: AnimeStreamLink? = null,
+  val activeWebViewStream: AnimeStreamLink? = null,
+  val statusMessage: String? = null,
+)
+
+class AnimeHubViewModel(
+  private val repo: CardinalRepository,
+) : ViewModel() {
+
+  private val _uiState = MutableStateFlow(AnimeHubUiState())
+  val uiState: StateFlow<AnimeHubUiState> = _uiState.asStateFlow()
+
+  private var listJob: Job? = null
+  private var detailJob: Job? = null
+  private var bootJob: Job? = null
+
+  init {
+    boot()
+  }
+
+  private fun isRedBadgeDenied(err: ApiResult.Error): Boolean =
+    err.httpCode == 403 && err.errorCode.equals("RED_BADGE_REQUIRED", ignoreCase = true)
+
+  private fun currentSite(siteKey: String = _uiState.value.selectedSiteKey): AnimeSiteDto? =
+    _uiState.value.sites.firstOrNull { it.siteKey == siteKey }
+
+  private fun handleRedBadgeDenied(err: ApiResult.Error) {
+    listJob?.cancel()
+    detailJob?.cancel()
+    _uiState.update {
+      it.copy(
+        isCheckingAccess = false,
+        hasAccess = false,
+        lockMessage = err.message.ifBlank { "بخش خانه ویژه دارندگان اشتراک تیک قرمز کاردینال است." },
+        isLoadingItems = false,
+        isLoadingDetail = false,
+        isDetailOpen = false,
+        selectedDetail = null,
+        activePlayerStream = null,
+        activeWebViewStream = null,
+      )
+    }
+  }
+
+  fun boot(forceRefresh: Boolean = false) {
+    bootJob?.cancel()
+    bootJob = viewModelScope.launch {
+      if (forceRefresh) OnDeviceAnimeEngine.clearCache()
+      _uiState.update {
+        it.copy(
+          isCheckingAccess = true,
+          accessCheckError = null,
+          errorMessage = null,
+        )
+      }
+      // ONLY lightweight server calls: anime/access, anime/sites, anime/bookmarks
+      when (val accessRes = repo.getAnimeAccess()) {
+        is ApiResult.Error -> {
+          if (isRedBadgeDenied(accessRes)) handleRedBadgeDenied(accessRes)
+          else _uiState.update {
+            it.copy(
+              isCheckingAccess = false,
+              hasAccess = false,
+              accessCheckError = accessRes.message,
+            )
+          }
+          return@launch
+        }
+        is ApiResult.Success -> {
+          val access = accessRes.data
+          val allowed = access.hasAccess || access.isPremiumRed || access.canAccessAnimeHome
+          val days =
+            if (access.redBadgeRemainingDays > 0) access.redBadgeRemainingDays
+            else Formatters.formatRemainingDays(access.redBadgeExpiresAt) ?: 0
+          if (!allowed) {
+            _uiState.update {
+              it.copy(
+                isCheckingAccess = false,
+                hasAccess = false,
+                remainingDays = 0,
+                expiresAt = access.redBadgeExpiresAt,
+                lockMessage = access.lockMessage,
+              )
+            }
+            return@launch
+          }
+          _uiState.update {
+            it.copy(
+              hasAccess = true,
+              remainingDays = days.coerceAtLeast(0),
+              expiresAt = access.redBadgeExpiresAt,
+              lockMessage = null,
+            )
+          }
+
+          val sitesDeferred = async { repo.getAnimeSites() }
+          val bookmarksDeferred = async { repo.getAnimeBookmarks() }
+          val sitesRes = sitesDeferred.await()
+          val bookmarksRes = bookmarksDeferred.await()
+
+          if (bookmarksRes is ApiResult.Success) {
+            val bm = bookmarksRes.data.bookmarks
+            _uiState.update {
+              it.copy(
+                bookmarks = bm,
+                bookmarkedUrls = bm.map { b -> b.url }.toSet(),
+              )
+            }
+          } else if (bookmarksRes is ApiResult.Error && isRedBadgeDenied(bookmarksRes)) {
+            handleRedBadgeDenied(bookmarksRes)
+            return@launch
+          }
+
+          when (sitesRes) {
+            is ApiResult.Error -> {
+              if (isRedBadgeDenied(sitesRes)) handleRedBadgeDenied(sitesRes)
+              else _uiState.update {
+                it.copy(
+                  isCheckingAccess = false,
+                  errorMessage = sitesRes.message,
+                )
+              }
+            }
+            is ApiResult.Success -> {
+              // Strictly filter out MovieToon even if returned by an older backend
+              val filteredSites = sitesRes.data.sites
+                .filter { !it.siteKey.equals("movietoon", ignoreCase = true) }
+                .sortedBy { it.sortOrder }
+              val curKey = _uiState.value.selectedSiteKey
+              val nextKey = filteredSites.firstOrNull { it.siteKey == curKey }?.siteKey
+                ?: filteredSites.firstOrNull()?.siteKey.orEmpty()
+              val updatedDays =
+                if (sitesRes.data.redBadgeRemainingDays > 0) sitesRes.data.redBadgeRemainingDays
+                else days
+              _uiState.update {
+                it.copy(
+                  isCheckingAccess = false,
+                  sites = filteredSites,
+                  selectedSiteKey = nextKey,
+                  remainingDays = updatedDays,
+                  expiresAt = sitesRes.data.redBadgeExpiresAt ?: it.expiresAt,
+                )
+              }
+              val siteObj = filteredSites.firstOrNull { it.siteKey == nextKey }
+              if (siteObj != null) {
+                loadSiteContent(siteObj, genreKey = "all", page = 1, mode = AnimeBrowseMode.SHOWCASE, forceRefresh = forceRefresh)
+              } else {
+                _uiState.update {
+                  it.copy(
+                    items = emptyList(),
+                    hasNextPage = false,
+                    isLoadingItems = false,
+                    errorMessage = "در حال حاضر هیچ سایت فعالی روی سرور تنظیم نشده است.",
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  fun setTab(tab: AnimeHubTab) {
+    _uiState.update { it.copy(activeTab = tab) }
+    if (tab == AnimeHubTab.BOOKMARKS) {
+      refreshBookmarks()
+    }
+  }
+
+  fun selectSite(siteKey: String) {
+    val siteObj = currentSite(siteKey) ?: return
+    _uiState.update {
+      it.copy(
+        activeTab = AnimeHubTab.BROWSE,
+        selectedSiteKey = siteKey,
+        selectedGenreKey = "all",
+        browseMode = AnimeBrowseMode.SHOWCASE,
+        isSearchMode = false,
+        activeSearchQuery = "",
+        errorMessage = null,
+      )
+    }
+    loadSiteContent(siteObj, genreKey = "all", page = 1, mode = AnimeBrowseMode.SHOWCASE)
+  }
+
+  fun selectGenre(genreKey: String) {
+    val siteObj = currentSite() ?: return
+    val nextMode = if (genreKey == "all") AnimeBrowseMode.SHOWCASE else AnimeBrowseMode.GRID
+    _uiState.update {
+      it.copy(
+        activeTab = AnimeHubTab.BROWSE,
+        selectedGenreKey = genreKey,
+        browseMode = nextMode,
+        isSearchMode = false,
+        activeSearchQuery = "",
+        errorMessage = null,
+      )
+    }
+    loadSiteContent(siteObj, genreKey = genreKey, page = 1, mode = nextMode)
+  }
+
+  fun openGridAll(genreKey: String = _uiState.value.selectedGenreKey) {
+    val siteObj = currentSite() ?: return
+    _uiState.update {
+      it.copy(
+        activeTab = AnimeHubTab.BROWSE,
+        selectedGenreKey = genreKey,
+        browseMode = AnimeBrowseMode.GRID,
+        isSearchMode = false,
+        errorMessage = null,
+      )
+    }
+    if (_uiState.value.items.isEmpty() || _uiState.value.selectedGenreKey != genreKey) {
+      loadSiteContent(siteObj, genreKey = genreKey, page = 1, mode = AnimeBrowseMode.GRID)
+    }
+  }
+
+  fun backToShowcase() {
+    val siteObj = currentSite() ?: return
+    _uiState.update {
+      it.copy(
+        browseMode = AnimeBrowseMode.SHOWCASE,
+        selectedGenreKey = "all",
+        isSearchMode = false,
+        activeSearchQuery = "",
+        searchQuery = "",
+        errorMessage = null,
+      )
+    }
+    loadSiteContent(siteObj, genreKey = "all", page = 1, mode = AnimeBrowseMode.SHOWCASE)
+  }
+
+  fun updateSearchQuery(q: String) {
+    _uiState.update { it.copy(searchQuery = q) }
+  }
+
+  fun toggleSearchAllSites(allSites: Boolean) {
+    _uiState.update { it.copy(searchAllSites = allSites) }
+    val q = _uiState.value.activeSearchQuery.ifBlank { _uiState.value.searchQuery }.trim()
+    if (_uiState.value.isSearchMode && q.length >= 2) {
+      submitSearch(q)
+    }
+  }
+
+  fun submitSearch(queryOverride: String? = null, page: Int = 1) {
+    val q = (queryOverride ?: _uiState.value.searchQuery).trim()
+    if (q.length < 2) {
+      _uiState.update { it.copy(statusMessage = "حداقل ۲ حرف برای جست‌وجو وارد کنید.") }
+      return
+    }
+    listJob?.cancel()
+    _uiState.update {
+      it.copy(
+        activeTab = AnimeHubTab.BROWSE,
+        browseMode = AnimeBrowseMode.GRID,
+        searchQuery = q,
+        activeSearchQuery = q,
+        isSearchMode = true,
+        isLoadingItems = true,
+        errorMessage = null,
+        items = emptyList(),
+        currentPage = page,
+      )
+    }
+    listJob = viewModelScope.launch {
+      val state = _uiState.value
+      val res =
+        if (state.searchAllSites) {
+          OnDeviceAnimeEngine.searchAllSites(state.sites, q, page)
+        } else {
+          val siteObj = currentSite() ?: return@launch
+          OnDeviceAnimeEngine.searchSite(siteObj, q, page)
+        }
+      val bookmarked = _uiState.value.bookmarkedUrls
+      val mapped = res.items.map { it.copy(isBookmarked = it.url in bookmarked) }
+      _uiState.update {
+        it.copy(
+          isLoadingItems = false,
+          items = mapped,
+          currentPage = res.page,
+          hasNextPage = res.hasNext,
+          errorMessage = res.error,
+        )
+      }
+    }
+  }
+
+  fun clearSearch() {
+    backToShowcase()
+  }
+
+  fun prevPage() {
+    val state = _uiState.value
+    if (state.isLoadingItems || state.currentPage <= 1) return
+    val target = state.currentPage - 1
+    if (state.isSearchMode) {
+      submitSearch(state.activeSearchQuery, page = target)
+    } else {
+      currentSite()?.let {
+        loadSiteContent(it, state.selectedGenreKey, target, AnimeBrowseMode.GRID)
+      }
+    }
+  }
+
+  fun nextPage() {
+    val state = _uiState.value
+    if (state.isLoadingItems || !state.hasNextPage) return
+    val target = state.currentPage + 1
+    if (state.isSearchMode) {
+      submitSearch(state.activeSearchQuery, page = target)
+    } else {
+      currentSite()?.let {
+        loadSiteContent(it, state.selectedGenreKey, target, AnimeBrowseMode.GRID)
+      }
+    }
+  }
+
+  fun refreshCurrent() {
+    val state = _uiState.value
+    if (!state.hasAccess) {
+      boot(forceRefresh = true)
+      return
+    }
+    when {
+      state.activeTab == AnimeHubTab.BOOKMARKS -> refreshBookmarks()
+      state.isSearchMode -> submitSearch(state.activeSearchQuery, page = state.currentPage)
+      else -> {
+        val siteObj = currentSite() ?: return
+        loadSiteContent(siteObj, state.selectedGenreKey, state.currentPage, state.browseMode, forceRefresh = true)
+      }
+    }
+  }
+
+  private fun loadSiteContent(
+    site: AnimeSiteDto,
+    genreKey: String,
+    page: Int,
+    mode: AnimeBrowseMode,
+    forceRefresh: Boolean = false,
+  ) {
+    listJob?.cancel()
+    _uiState.update {
+      it.copy(
+        isLoadingItems = true,
+        errorMessage = null,
+        items = emptyList(),
+        currentPage = page,
+      )
+    }
+    listJob = viewModelScope.launch {
+      val mainRes = OnDeviceAnimeEngine.fetchList(site, page, genreKey, forceRefresh)
+      val popularList =
+        if (mode == AnimeBrowseMode.SHOWCASE && page == 1 && genreKey == "all") {
+          val popGenre = if (site.siteKey.equals("anime_ninja", true)) "popular" else "action"
+          val popRes = OnDeviceAnimeEngine.fetchList(site, page = 1, genreKey = popGenre, forceRefresh = forceRefresh)
+          popRes.items.take(12)
+        } else {
+          emptyList()
+        }
+      val bookmarked = _uiState.value.bookmarkedUrls
+      val mappedMain = mainRes.items.map { it.copy(isBookmarked = it.url in bookmarked) }
+      val mappedPop = popularList.map { it.copy(isBookmarked = it.url in bookmarked) }
+      _uiState.update {
+        it.copy(
+          isLoadingItems = false,
+          items = mappedMain,
+          popularItems = if (mode == AnimeBrowseMode.SHOWCASE) mappedPop else it.popularItems,
+          currentPage = mainRes.page,
+          hasNextPage = mainRes.hasNext,
+          errorMessage = mainRes.error,
+        )
+      }
+    }
+  }
+
+  fun refreshBookmarks() {
+    viewModelScope.launch {
+      _uiState.update { it.copy(isLoadingBookmarks = true) }
+      when (val res = repo.getAnimeBookmarks()) {
+        is ApiResult.Error -> {
+          if (isRedBadgeDenied(res)) handleRedBadgeDenied(res)
+          else _uiState.update { it.copy(isLoadingBookmarks = false, statusMessage = res.message) }
+        }
+        is ApiResult.Success -> {
+          val list = res.data.bookmarks
+          val urlSet = list.map { it.url }.toSet()
+          _uiState.update { cur ->
+            cur.copy(
+              isLoadingBookmarks = false,
+              bookmarks = list,
+              bookmarkedUrls = urlSet,
+              items = cur.items.map { it.copy(isBookmarked = it.url in urlSet) },
+              popularItems = cur.popularItems.map { it.copy(isBookmarked = it.url in urlSet) },
+              selectedDetail = cur.selectedDetail?.let { it.copy(isBookmarked = it.url in urlSet) },
+            )
+          }
+        }
+      }
+    }
+  }
+
+  fun toggleBookmark(
+    siteKey: String,
+    siteName: String,
+    url: String,
+    title: String,
+    poster: String?,
+    metaText: String? = null,
+  ) {
+    if (url.isBlank() || siteKey.isBlank()) return
+    val prevBookmarks = _uiState.value.bookmarks
+    val prevUrls = _uiState.value.bookmarkedUrls
+    val currentlyBookmarked = url in prevUrls
+    val nextBookmarked = !currentlyBookmarked
+
+    val optimisticUrls = if (nextBookmarked) prevUrls + url else prevUrls - url
+    val optimisticBookmarks =
+      if (nextBookmarked) {
+        val temp = AnimeBookmarkDto(
+          id = -System.currentTimeMillis(),
+          siteKey = siteKey,
+          siteName = siteName,
+          url = url,
+          title = title,
+          poster = poster,
+          metaText = metaText,
+          isBookmarked = true,
+        )
+        listOf(temp) + prevBookmarks.filterNot { it.url == url }
+      } else {
+        prevBookmarks.filterNot { it.url == url }
+      }
+
+    _uiState.update { cur ->
+      cur.copy(
+        bookmarks = optimisticBookmarks,
+        bookmarkedUrls = optimisticUrls,
+        items = cur.items.map { if (it.url == url) it.copy(isBookmarked = nextBookmarked) else it },
+        popularItems = cur.popularItems.map { if (it.url == url) it.copy(isBookmarked = nextBookmarked) else it },
+        selectedDetail = cur.selectedDetail?.let {
+          if (it.url == url) it.copy(isBookmarked = nextBookmarked) else it
+        },
+      )
+    }
+
+    viewModelScope.launch {
+      val req = AnimeBookmarkToggleRequest(
+        siteKey = siteKey,
+        url = url,
+        title = title,
+        poster = poster,
+        metaText = metaText,
+      )
+      when (val res = repo.toggleAnimeBookmark(req)) {
+        is ApiResult.Error -> {
+          if (isRedBadgeDenied(res)) handleRedBadgeDenied(res)
+          else _uiState.update { cur ->
+            cur.copy(
+              bookmarks = prevBookmarks,
+              bookmarkedUrls = prevUrls,
+              items = cur.items.map { if (it.url == url) it.copy(isBookmarked = currentlyBookmarked) else it },
+              popularItems = cur.popularItems.map { if (it.url == url) it.copy(isBookmarked = currentlyBookmarked) else it },
+              selectedDetail = cur.selectedDetail?.let {
+                if (it.url == url) it.copy(isBookmarked = currentlyBookmarked) else it
+              },
+              statusMessage = res.message,
+            )
+          }
+        }
+        is ApiResult.Success -> {
+          val srv = res.data.bookmarked
+          val srvId = res.data.id
+          _uiState.update { cur ->
+            val finalUrls = if (srv) cur.bookmarkedUrls + url else cur.bookmarkedUrls - url
+            val finalBm = if (srv) {
+              cur.bookmarks.map { if (it.url == url && srvId != null) it.copy(id = srvId) else it }
+            } else {
+              cur.bookmarks.filterNot { it.url == url }
+            }
+            cur.copy(
+              bookmarks = finalBm,
+              bookmarkedUrls = finalUrls,
+              items = cur.items.map { if (it.url == url) it.copy(isBookmarked = srv) else it },
+              popularItems = cur.popularItems.map { if (it.url == url) it.copy(isBookmarked = srv) else it },
+              selectedDetail = cur.selectedDetail?.let { if (it.url == url) it.copy(isBookmarked = srv) else it },
+              statusMessage = if (srv) "به علاقه‌مندی‌ها اضافه شد." else "از علاقه‌مندی‌ها حذف شد.",
+            )
+          }
+        }
+      }
+    }
+  }
+
+  fun openDetail(
+    siteKey: String,
+    url: String,
+    fallbackTitle: String = "",
+    fallbackPoster: String? = null,
+    forceRefresh: Boolean = false,
+  ) {
+    val siteObj = currentSite(siteKey) ?: return
+    detailJob?.cancel()
+    _uiState.update {
+      it.copy(
+        isDetailOpen = true,
+        detailSiteKey = siteKey,
+        detailUrl = url,
+        detailFallbackTitle = fallbackTitle,
+        detailFallbackPoster = fallbackPoster,
+        selectedDetail = if (forceRefresh && it.selectedDetail?.url == url) it.selectedDetail else null,
+        isLoadingDetail = true,
+        detailError = null,
+        selectedQualityFilter = "all",
+      )
+    }
+    detailJob = viewModelScope.launch {
+      val res = OnDeviceAnimeEngine.fetchDetail(siteObj, url, forceRefresh)
+      res.fold(
+        onSuccess = { detail ->
+          val isBm = detail.url in _uiState.value.bookmarkedUrls
+          val firstSeason = detail.seasons.firstOrNull()?.season ?: 1
+          _uiState.update {
+            it.copy(
+              isLoadingDetail = false,
+              selectedDetail = detail.copy(isBookmarked = isBm),
+              selectedSeason = firstSeason,
+              detailError = null,
+            )
+          }
+        },
+        onFailure = { err ->
+          _uiState.update {
+            it.copy(
+              isLoadingDetail = false,
+              detailError = err.message ?: "بارگذاری جزئیات ناموفق بود.",
+            )
+          }
+        },
+      )
+    }
+  }
+
+  fun openEpisodeGroup(groupUrl: String) {
+    val state = _uiState.value
+    openDetail(
+      siteKey = state.detailSiteKey,
+      url = groupUrl,
+      fallbackTitle = state.selectedDetail?.title ?: state.detailFallbackTitle,
+      fallbackPoster = state.selectedDetail?.poster ?: state.detailFallbackPoster,
+      forceRefresh = false,
+    )
+  }
+
+  fun extractAnimexDir(dirLink: AnimeDownloadLink) {
+    if (!dirLink.isDir || dirLink.url in _uiState.value.extractingDirUrls) return
+    _uiState.update { it.copy(extractingDirUrls = it.extractingDirUrls + dirLink.url) }
+    viewModelScope.launch {
+      val extracted = OnDeviceAnimeEngine.fetchAnimexDirectory(dirLink.url, dirLink.season, dirLink.quality)
+      _uiState.update { cur ->
+        val nextSet = cur.extractingDirUrls - dirLink.url
+        val detail = cur.selectedDetail
+        if (detail != null && extracted.isNotEmpty()) {
+          val merged = (detail.downloads + extracted).distinctBy { it.url }
+          val rebuilt = AnimeSiteHelpers.buildSeasonBuckets(merged, detail.streams)
+          cur.copy(
+            extractingDirUrls = nextSet,
+            selectedDetail = detail.copy(downloads = merged, seasons = rebuilt),
+            statusMessage = "${Formatters.formatInt(extracted.size)} فایل جدید استخراج شد.",
+          )
+        } else {
+          cur.copy(
+            extractingDirUrls = nextSet,
+            statusMessage = "فایلی در این پوشه یافت نشد؛ می‌توانید آن را در مرورگر باز کنید.",
+          )
+        }
+      }
+    }
+  }
+
+  fun refreshDetail() {
+    val s = _uiState.value
+    if (s.detailSiteKey.isNotBlank() && s.detailUrl.isNotBlank()) {
+      openDetail(s.detailSiteKey, s.detailUrl, s.selectedDetail?.title ?: s.detailFallbackTitle, s.selectedDetail?.poster ?: s.detailFallbackPoster, forceRefresh = true)
+    }
+  }
+
+  fun closeDetail() {
+    detailJob?.cancel()
+    _uiState.update {
+      it.copy(
+        isDetailOpen = false,
+        isLoadingDetail = false,
+        detailError = null,
+        selectedDetail = null,
+        selectedQualityFilter = "all",
+      )
+    }
+  }
+
+  fun selectSeason(season: Int) {
+    _uiState.update { it.copy(selectedSeason = season) }
+  }
+
+  fun selectQualityFilter(quality: String) {
+    _uiState.update { it.copy(selectedQualityFilter = quality) }
+  }
+
+  fun openNativePlayer(stream: AnimeStreamLink) {
+    _uiState.update { it.copy(activePlayerStream = stream) }
+  }
+
+  fun closeNativePlayer() {
+    _uiState.update { it.copy(activePlayerStream = null) }
+  }
+
+  fun openWebViewPlayer(stream: AnimeStreamLink) {
+    _uiState.update { it.copy(activeWebViewStream = stream) }
+  }
+
+  fun closeWebViewPlayer() {
+    _uiState.update { it.copy(activeWebViewStream = null) }
+  }
+
+  fun showStatusMessage(message: String) {
+    _uiState.update { it.copy(statusMessage = message) }
+  }
+
+  fun clearStatusMessage() {
+    _uiState.update { it.copy(statusMessage = null) }
+  }
+
+  class Factory(private val repo: CardinalRepository) : ViewModelProvider.Factory {
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T {
+      return AnimeHubViewModel(repo) as T
+    }
+  }
+}

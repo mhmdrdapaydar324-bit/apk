@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -29,6 +30,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Precision
+import coil.size.Size
 import com.example.CardinalApplication
 import com.example.data.local.DownloadPreferences
 import com.example.data.media.DownloadCategory
@@ -841,8 +845,19 @@ private fun DownloadedFileRow(
         contentAlignment = Alignment.Center,
       ) {
         if (record.category == DownloadCategory.IMAGE && File(record.localPath).exists()) {
+          val ctx = LocalContext.current
+          val thumbReq =
+            remember(record.localPath, ctx) {
+              ImageRequest.Builder(ctx)
+                .data(File(record.localPath))
+                .size(Size(120, 120))
+                .precision(Precision.INEXACT)
+                .bitmapConfig(Bitmap.Config.RGB_565)
+                .crossfade(false)
+                .build()
+            }
           AsyncImage(
-            model = File(record.localPath),
+            model = thumbReq,
             contentDescription = record.fileName,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),

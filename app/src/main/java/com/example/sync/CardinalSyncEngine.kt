@@ -273,7 +273,14 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
             if (!repo.prefs.getToken().isNullOrBlank()) {
               performSyncTick()
             }
-            delay(nextDelayMs(baseMs = 2500L, maxMs = 25_000L))
+            val baseMs =
+              when {
+                com.example.CardinalApplication.effectiveUltraLowEnd ->
+                  if (activeChatIdFlow.value != null) 3_200L else 4_500L
+                com.example.CardinalApplication.effectiveLowRam -> 3_000L
+                else -> 2_500L
+              }
+            delay(nextDelayMs(baseMs = baseMs, maxMs = 25_000L))
           }
         }
     }
@@ -284,7 +291,9 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
             if (!repo.prefs.getToken().isNullOrBlank()) {
               repo.sendHeartbeat()
             }
-            delay(25000L)
+            val hbMs =
+              if (com.example.CardinalApplication.effectiveUltraLowEnd) 45_000L else 25_000L
+            delay(hbMs)
           }
         }
     }

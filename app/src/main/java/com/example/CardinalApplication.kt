@@ -27,7 +27,9 @@ import com.example.data.media.PomfUploadService
 import com.example.data.media.VoicePlayerManager
 import com.example.data.repository.CardinalRepository
 import com.example.sync.CardinalSyncEngine
+import com.example.ui.components.clearAvatarRingBitmapCache
 import com.example.ui.components.clearDataUriBitmapCache
+import com.example.ui.components.syncDataUriBitmapCacheLimits
 import com.example.ui.components.trimDataUriBitmapCache
 import com.example.ui.components.trimRichTextCaches
 import com.example.ui.theme.clearWallpaperPatternCache
@@ -36,8 +38,12 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -53,13 +59,32 @@ class CardinalApplication : Application(), ImageLoaderFactory {
     private set
 
   val sharedOkHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    val ultraLite = effectiveUltraLowEnd
+    val lowRam = effectiveLowRam
     val dispatcher =
       Dispatcher().apply {
-        maxRequests = if (isLowRamProfile) 12 else 24
-        maxRequestsPerHost = if (isLowRamProfile) 5 else 10
+        maxRequests =
+          when {
+            ultraLite -> 8
+            lowRam -> 12
+            else -> 24
+          }
+        maxRequestsPerHost =
+          when {
+            ultraLite -> 3
+            lowRam -> 5
+            else -> 10
+          }
+      }
+    val connectionPool =
+      when {
+        ultraLite -> ConnectionPool(3, 2, TimeUnit.MINUTES)
+        lowRam -> ConnectionPool(4, 3, TimeUnit.MINUTES)
+        else -> ConnectionPool(5, 5, TimeUnit.MINUTES)
       }
     OkHttpClient.Builder()
       .dispatcher(dispatcher)
+      .connectionPool(connectionPool)
       .followRedirects(true)
       .followSslRedirects(true)
       .retryOnConnectionFailure(true)
@@ -93,9 +118,13 @@ class CardinalApplication : Application(), ImageLoaderFactory {
     CardinalGifRepository(this)
   }
 
+  private val _callOverlayNeededFlow = MutableStateFlow(false)
+  val callOverlayNeededFlow: StateFlow<Boolean> = _callOverlayNeededFlow.asStateFlow()
+
   @Volatile private var callManagerCreated = false
   val callManager: CardinalCallManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
     callManagerCreated = true
+    _callOverlayNeededFlow.value = true
     CardinalCallManager(this, repository)
   }
 
@@ -104,22 +133,39 @@ class CardinalApplication : Application(), ImageLoaderFactory {
 
   override fun onCreate() {
     super.onCreate()
-    isLowRamProfile = runCatching {
+    val detectedLow = runCatching {
       val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
       if (am == null) {
-        false
+        false to false
       } else {
         val memInfo = ActivityManager.MemoryInfo()
         am.getMemoryInfo(memInfo)
         val totalGb = memInfo.totalMem.toDouble() / (1024.0 * 1024.0 * 1024.0)
         val cores = Runtime.getRuntime().availableProcessors()
-        am.isLowRamDevice ||
-          am.memoryClass <= 256 ||
-          totalGb in 0.1..4.3 ||
-          (cores <= 4 && totalGb <= 6.5) ||
-          (Build.VERSION.SDK_INT <= Build.VERSION_CODES.R && totalGb <= 6.2)
+        val low =
+          am.isLowRamDevice ||
+            am.memoryClass <= 256 ||
+            totalGb in 0.1..4.3 ||
+            (cores <= 4 && totalGb <= 6.5) ||
+            (Build.VERSION.SDK_INT <= Build.VERSION_CODES.R && totalGb <= 6.2)
+        val ultra =
+          am.isLowRamDevice ||
+            am.memoryClass <= 192 ||
+            totalGb in 0.1..2.6 ||
+            (cores <= 4 && totalGb <= 3.5) ||
+            (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P && totalGb <= 4.0)
+        low to ultra
       }
-    }.getOrDefault(false)
+    }.getOrDefault(false to false)
+    isLowRamProfile = detectedLow.first
+    isUltraLowEndProfile = detectedLow.second
+    ultraLiteModePref =
+      runCatching {
+        getSharedPreferences(PERF_PREFS_NAME, Context.MODE_PRIVATE)
+          .getString(KEY_ULTRA_LITE_MODE, "auto")
+          ?.takeIf { it == "on" || it == "off" }
+          ?: "auto"
+      }.getOrDefault("auto")
     Coil.setImageLoader(this)
     runCatching { CardinalNotificationHelper.ensureChannels(this) }
     repository = CardinalRepository(this)
@@ -127,16 +173,42 @@ class CardinalApplication : Application(), ImageLoaderFactory {
     downloadManager = CardinalDownloadManager(this, sharedOkHttpClient)
     syncEngine.setCallSyncListener { incoming, activeMap ->
       if (callManagerCreated || incoming != null || activeMap.isNotEmpty()) {
+        _callOverlayNeededFlow.value = true
         callManager.onSyncSnapshot(incoming, activeMap)
       }
     }
     registerNetworkCallbackSafely()
     appScope.launch {
       runCatching {
+        val dsUltra = repository.prefs.getUltraLiteMode()
+        if (dsUltra != ultraLiteModePref) {
+          applyUltraLiteModePref(dsUltra)
+        }
         downloadManager.hydrateIfNeeded()
         val prefs = repository.prefs.downloadPreferencesFlow.first()
         downloadManager.applyRetentionPolicyIfNeeded(prefs.retentionDays)
       }
+    }
+  }
+
+  fun applyUltraLiteModePref(mode: String) {
+    val normalized = if (mode == "on" || mode == "off") mode else "auto"
+    ultraLiteModePref = normalized
+    runCatching {
+      getSharedPreferences(PERF_PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_ULTRA_LITE_MODE, normalized)
+        .apply()
+    }
+    if (normalized == "on") {
+      clearWallpaperPatternCache()
+      clearAvatarRingBitmapCache()
+      trimDataUriBitmapCache(aggressive = true)
+      trimRichTextCaches(aggressive = true)
+      if (::repository.isInitialized) repository.trimMemoryCaches(aggressive = true)
+      runCatching { Coil.imageLoader(this).memoryCache?.trimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) }
+    } else {
+      syncDataUriBitmapCacheLimits()
     }
   }
 
@@ -151,6 +223,7 @@ class CardinalApplication : Application(), ImageLoaderFactory {
       ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> {
         clearDataUriBitmapCache()
         clearWallpaperPatternCache()
+        clearAvatarRingBitmapCache()
         trimRichTextCaches(aggressive = true)
         if (::repository.isInitialized) repository.trimMemoryCaches(aggressive = true)
         runCatching { Coil.imageLoader(this).memoryCache?.clear() }
@@ -159,6 +232,7 @@ class CardinalApplication : Application(), ImageLoaderFactory {
       ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,
       ComponentCallbacks2.TRIM_MEMORY_MODERATE -> {
         trimDataUriBitmapCache(aggressive = false)
+        clearAvatarRingBitmapCache()
         trimRichTextCaches(aggressive = false)
         if (::repository.isInitialized) repository.trimMemoryCaches(aggressive = false)
       }
@@ -170,6 +244,7 @@ class CardinalApplication : Application(), ImageLoaderFactory {
     super.onLowMemory()
     clearDataUriBitmapCache()
     clearWallpaperPatternCache()
+    clearAvatarRingBitmapCache()
     trimRichTextCaches(aggressive = true)
     if (::repository.isInitialized) repository.trimMemoryCaches(aggressive = true)
     runCatching { Coil.imageLoader(this).memoryCache?.clear() }
@@ -219,19 +294,38 @@ class CardinalApplication : Application(), ImageLoaderFactory {
         }
         add(VideoFrameDecoder.Factory())
       }
-      .allowHardware(Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+      .allowHardware(Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && !effectiveUltraLowEnd)
       .allowRgb565(true)
-      .bitmapConfig(if (isLowRamProfile) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
+      .bitmapConfig(if (effectiveLowRam) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
+      .bitmapFactoryMaxParallelism(
+        when {
+          effectiveUltraLowEnd -> 1
+          effectiveLowRam -> 2
+          else -> 4
+        }
+      )
       .memoryCache {
         MemoryCache.Builder(this)
-          .maxSizePercent(if (isLowRamProfile) 0.08 else 0.15)
-          .weakReferencesEnabled(!isLowRamProfile)
+          .maxSizePercent(
+            when {
+              effectiveUltraLowEnd -> 0.05
+              effectiveLowRam -> 0.08
+              else -> 0.15
+            }
+          )
+          .weakReferencesEnabled(!effectiveLowRam)
           .build()
       }
       .diskCache {
         DiskCache.Builder()
           .directory(cacheDir.resolve("cardinal_image_cache_v3"))
-          .maxSizeBytes(if (isLowRamProfile) 64L * 1024L * 1024L else 100L * 1024L * 1024L)
+          .maxSizeBytes(
+            when {
+              effectiveUltraLowEnd -> 32L * 1024L * 1024L
+              effectiveLowRam -> 64L * 1024L * 1024L
+              else -> 100L * 1024L * 1024L
+            }
+          )
           .build()
       }
       .eventListener(
@@ -249,7 +343,26 @@ class CardinalApplication : Application(), ImageLoaderFactory {
   }
 
   companion object {
+    private const val PERF_PREFS_NAME = "cardinal_perf_mirror"
+    private const val KEY_ULTRA_LITE_MODE = "ultra_lite_mode"
+
     @Volatile var isLowRamProfile: Boolean = false
       private set
+
+    @Volatile var isUltraLowEndProfile: Boolean = false
+      private set
+
+    @Volatile var ultraLiteModePref: String = "auto"
+
+    val effectiveUltraLowEnd: Boolean
+      get() =
+        when (ultraLiteModePref) {
+          "on" -> true
+          "off" -> false
+          else -> isUltraLowEndProfile
+        }
+
+    val effectiveLowRam: Boolean
+      get() = effectiveUltraLowEnd || isLowRamProfile
   }
 }

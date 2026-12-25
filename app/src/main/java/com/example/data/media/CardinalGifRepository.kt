@@ -6,21 +6,28 @@ import com.example.data.model.SaveGifRequest
 import com.example.data.model.SavedGifDto
 import com.example.data.remote.ApiResult
 import com.example.data.repository.CardinalRepository
+import com.example.util.Formatters
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.Collections
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -42,6 +49,11 @@ class CardinalGifRepository(context: Context) {
   private val storageFile = File(context.applicationContext.filesDir, "saved_gifs_v2.json")
   private val lock = Any()
   private val syncMutex = Mutex()
+  private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+  private var diskHydrated = false
+  private val pendingSaves = ConcurrentHashMap<String, GifItem>()
+  private val pendingDeletes: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
 
   private val _savedGifsFlow = MutableStateFlow<List<GifItem>>(emptyList())
   val savedGifsFlow: StateFlow<List<GifItem>> = _savedGifsFlow.asStateFlow()
@@ -50,24 +62,48 @@ class CardinalGifRepository(context: Context) {
   val isSyncingFlow: StateFlow<Boolean> = _isSyncingFlow.asStateFlow()
 
   init {
-    CoroutineScope(Dispatchers.IO).launch {
-      val loaded = readSavedFromDisk()
+    repoScope.launch {
       synchronized(lock) {
-        if (_savedGifsFlow.value.isEmpty() && loaded.isNotEmpty()) {
-          _savedGifsFlow.value = loaded
-        }
+        ensureDiskHydratedLocked()
       }
     }
   }
 
+  private fun normalizeGifUrl(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isBlank()) return ""
+    return (Formatters.resolveMediaUrl(trimmed) ?: trimmed).trim()
+  }
+
+  private fun ensureDiskHydratedLocked() {
+    if (diskHydrated) return
+    diskHydrated = true
+    val loaded = readSavedFromDisk()
+    if (loaded.isEmpty()) return
+    val current = _savedGifsFlow.value
+    if (current.isEmpty()) {
+      _savedGifsFlow.value = loaded.filterNot { it.url in pendingDeletes }
+    } else {
+      val seen = HashSet<String>(current.size + loaded.size)
+      val merged = ArrayList<GifItem>(current.size + loaded.size)
+      for (item in current) {
+        if (item.url !in pendingDeletes && seen.add(item.url)) merged.add(item)
+      }
+      for (item in loaded) {
+        if (item.url !in pendingDeletes && seen.add(item.url)) merged.add(item)
+      }
+      _savedGifsFlow.value = merged.take(MAX_SAVED_GIFS)
+    }
+  }
+
   fun isGifSaved(url: String): Boolean {
-    val cleanUrl = url.trim()
+    val cleanUrl = normalizeGifUrl(url)
     if (cleanUrl.isBlank()) return false
-    return _savedGifsFlow.value.any { it.url == cleanUrl }
+    return _savedGifsFlow.value.any { normalizeGifUrl(it.url) == cleanUrl }
   }
 
   fun saveGifLocal(item: GifItem): GifItem? {
-    val cleanUrl = item.url.trim()
+    val cleanUrl = normalizeGifUrl(item.url)
     if (cleanUrl.isBlank()) return null
     val inferredExt = inferExtension(cleanUrl, item.format, item.isVideo)
     val inferredVideo =
@@ -86,7 +122,9 @@ class CardinalGifRepository(context: Context) {
         savedAt = if (item.savedAt > 0L) item.savedAt else System.currentTimeMillis(),
       )
     synchronized(lock) {
-      val existing = _savedGifsFlow.value.firstOrNull { it.url == cleanUrl }
+      ensureDiskHydratedLocked()
+      pendingDeletes.remove(cleanUrl)
+      val existing = _savedGifsFlow.value.firstOrNull { normalizeGifUrl(it.url) == cleanUrl }
       val merged =
         if (normalized.id == 0L && existing != null && existing.id > 0L) {
           normalized.copy(id = existing.id)
@@ -94,7 +132,7 @@ class CardinalGifRepository(context: Context) {
           normalized
         }
       val updated =
-        (listOf(merged) + _savedGifsFlow.value.filterNot { it.url == cleanUrl })
+        (listOf(merged) + _savedGifsFlow.value.filterNot { normalizeGifUrl(it.url) == cleanUrl })
           .take(MAX_SAVED_GIFS)
       _savedGifsFlow.value = updated
       writeSavedToDisk(updated)
@@ -103,13 +141,68 @@ class CardinalGifRepository(context: Context) {
   }
 
   fun removeSavedGifLocal(url: String): Long? {
-    val cleanUrl = url.trim()
+    val cleanUrl = normalizeGifUrl(url)
+    if (cleanUrl.isBlank()) return null
     synchronized(lock) {
-      val removedId = _savedGifsFlow.value.firstOrNull { it.url == cleanUrl }?.id?.takeIf { it > 0L }
-      val updated = _savedGifsFlow.value.filterNot { it.url == cleanUrl }
+      ensureDiskHydratedLocked()
+      pendingSaves.remove(cleanUrl)
+      val removedId =
+        _savedGifsFlow.value.firstOrNull { normalizeGifUrl(it.url) == cleanUrl }?.id?.takeIf { it > 0L }
+      val updated = _savedGifsFlow.value.filterNot { normalizeGifUrl(it.url) == cleanUrl }
       _savedGifsFlow.value = updated
       writeSavedToDisk(updated)
       return removedId
+    }
+  }
+
+  private fun buildSaveRequest(item: GifItem): SaveGifRequest {
+    val typeStr = if (item.isVideo) "video" else "image"
+    val fmt = item.format.ifBlank { inferExtension(item.url, "", item.isVideo) }.lowercase(Locale.ROOT)
+    val mimeStr =
+      item.mime.ifBlank {
+        if (item.isVideo) "video/${if (fmt == "mov") "quicktime" else fmt}" else "image/gif"
+      }
+    val fname = item.filename.ifBlank { null }
+    val sizeVal = item.sizeBytes.takeIf { it > 0L }
+    val durVal = item.durationSec.takeIf { it > 0 }?.toDouble()
+    return SaveGifRequest(
+      url = item.url,
+      mediaUrl = item.url,
+      type = typeStr,
+      mediaType = typeStr,
+      filename = fname,
+      mediaFilename = fname,
+      format = fmt,
+      mediaFormat = fmt,
+      mime = mimeStr,
+      mediaMime = mimeStr,
+      sizeBytes = sizeVal,
+      mediaSizeBytes = sizeVal,
+      durationSec = durVal,
+      isVideo = item.isVideo,
+    )
+  }
+
+  private suspend fun pushGifToServerInternal(repo: CardinalRepository, saved: GifItem) {
+    val req = buildSaveRequest(saved)
+    when (val res = repo.saveGifToServer(req)) {
+      is ApiResult.Success -> {
+        val serverDto = res.data.gif
+        val mapped = serverDto?.toGifItem()
+        synchronized(lock) {
+          ensureDiskHydratedLocked()
+          pendingSaves.remove(saved.url)
+          if (saved.url in pendingDeletes) return@synchronized
+          val resolvedItem = mapped ?: saved
+          val updated =
+            (listOf(resolvedItem) +
+                _savedGifsFlow.value.filterNot { normalizeGifUrl(it.url) == resolvedItem.url })
+              .take(MAX_SAVED_GIFS)
+          _savedGifsFlow.value = updated
+          writeSavedToDisk(updated)
+        }
+      }
+      else -> Unit
     }
   }
 
@@ -118,16 +211,70 @@ class CardinalGifRepository(context: Context) {
     _isSyncingFlow.value = true
     try {
       withContext(Dispatchers.IO) {
+        synchronized(lock) { ensureDiskHydratedLocked() }
         when (val res = repo.listSavedGifs()) {
           is ApiResult.Success -> {
+            val rawDtos = res.data.gifs
             val serverItems =
-              res.data.gifs
+              rawDtos
                 .mapNotNull { it.toGifItem() }
                 .distinctBy { it.url }
                 .take(MAX_SAVED_GIFS)
+
+            // Defensive guard: never wipe local GIFs if backend returned rows that failed field mapping
+            if (rawDtos.isNotEmpty() && serverItems.isEmpty()) {
+              return@withContext
+            }
+
+            val unsyncedToPush = ArrayList<GifItem>()
             synchronized(lock) {
-              _savedGifsFlow.value = serverItems
-              writeSavedToDisk(serverItems)
+              ensureDiskHydratedLocked()
+              val now = System.currentTimeMillis()
+              val serverUrls = serverItems.mapTo(HashSet(serverItems.size)) { it.url }
+              val localPending = ArrayList<GifItem>()
+              val seen = HashSet<String>()
+
+              // Keep in-flight pending saves at the top
+              for (pending in pendingSaves.values) {
+                val url = normalizeGifUrl(pending.url)
+                if (url.isNotBlank() && url !in pendingDeletes && seen.add(url)) {
+                  localPending.add(pending.copy(url = url))
+                }
+              }
+
+              // Keep recently saved local items (id == 0L) that haven't appeared on server yet
+              for (local in _savedGifsFlow.value) {
+                val url = normalizeGifUrl(local.url)
+                if (url.isBlank() || url in pendingDeletes) continue
+                if (local.id == 0L && url !in serverUrls) {
+                  if (seen.add(url)) {
+                    val normalizedLocal = local.copy(url = url)
+                    localPending.add(normalizedLocal)
+                    unsyncedToPush.add(normalizedLocal)
+                  } else if (now - local.savedAt < 60_000L && unsyncedToPush.none { it.url == url }) {
+                    unsyncedToPush.add(local.copy(url = url))
+                  }
+                }
+              }
+
+              val merged = ArrayList<GifItem>(localPending.size + serverItems.size)
+              merged.addAll(localPending)
+              for (srv in serverItems) {
+                if (srv.url !in pendingDeletes && seen.add(srv.url)) {
+                  merged.add(srv)
+                }
+              }
+
+              val finalItems = merged.take(MAX_SAVED_GIFS)
+              _savedGifsFlow.value = finalItems
+              writeSavedToDisk(finalItems)
+            }
+
+            // Opportunistically re-push local unsynced items in the background
+            for (item in unsyncedToPush.take(6)) {
+              repoScope.launch {
+                runCatching { pushGifToServerInternal(repo, item) }
+              }
             }
           }
           else -> Unit
@@ -142,70 +289,49 @@ class CardinalGifRepository(context: Context) {
   fun saveGifAndSync(
     repo: CardinalRepository,
     item: GifItem,
-    scope: CoroutineScope,
+    @Suppress("UNUSED_PARAMETER") scope: CoroutineScope? = null,
   ) {
     val saved = saveGifLocal(item) ?: return
-    scope.launch(Dispatchers.IO) {
-      val req =
-        SaveGifRequest(
-          mediaUrl = saved.url,
-          mediaFilename = saved.filename.ifBlank { null },
-          mediaFormat = saved.format.ifBlank { null },
-          mediaMime = saved.mime.ifBlank { null },
-          mediaSizeBytes = saved.sizeBytes.takeIf { it > 0L },
-          durationSec = saved.durationSec.takeIf { it > 0 },
-          isVideo = saved.isVideo,
-        )
-      when (val res = repo.saveGifToServer(req)) {
-        is ApiResult.Success -> {
-          val serverDto = res.data.gif
-          if (serverDto != null && serverDto.mediaUrl.isNotBlank()) {
-            val mapped = serverDto.toGifItem()
-            if (mapped != null) {
-              synchronized(lock) {
-                val updated =
-                  (listOf(mapped) + _savedGifsFlow.value.filterNot { it.url == mapped.url })
-                    .take(MAX_SAVED_GIFS)
-                _savedGifsFlow.value = updated
-                writeSavedToDisk(updated)
-              }
-            }
-          }
-        }
-        else -> Unit
-      }
+    pendingSaves[saved.url] = saved
+    // Always launch on application-lifetime repoScope so dismissing menus/lightboxes never cancels POST /gifs
+    repoScope.launch {
+      pushGifToServerInternal(repo, saved)
     }
   }
 
   fun removeGifAndSync(
     repo: CardinalRepository,
     url: String,
-    scope: CoroutineScope,
+    @Suppress("UNUSED_PARAMETER") scope: CoroutineScope? = null,
   ) {
-    val cleanUrl = url.trim()
+    val cleanUrl = normalizeGifUrl(url)
     if (cleanUrl.isBlank()) return
+    pendingDeletes.add(cleanUrl)
     val removedId = removeSavedGifLocal(cleanUrl)
-    scope.launch(Dispatchers.IO) {
-      runCatching {
-        repo.deleteSavedGifFromServer(id = removedId, mediaUrl = cleanUrl)
+    repoScope.launch {
+      when (repo.deleteSavedGifFromServer(id = removedId, mediaUrl = cleanUrl)) {
+        is ApiResult.Success -> pendingDeletes.remove(cleanUrl)
+        else -> Unit
       }
     }
   }
 
   private fun SavedGifDto.toGifItem(): GifItem? {
-    val cleanUrl = mediaUrl.trim()
+    val cleanUrl = normalizeGifUrl(effectiveUrl)
     if (cleanUrl.isBlank()) return null
-    val ext = inferExtension(cleanUrl, mediaFormat.orEmpty(), isVideo)
+    val rawFmt = effectiveFormat.orEmpty()
+    val rawMime = effectiveMime.orEmpty()
+    val ext = inferExtension(cleanUrl, rawFmt, effectiveIsVideo)
     val videoFlag =
-      isVideo || ext in VIDEO_EXTENSIONS || mediaMime.orEmpty().startsWith("video/", ignoreCase = true)
+      effectiveIsVideo || ext in VIDEO_EXTENSIONS || rawMime.startsWith("video/", ignoreCase = true)
     return GifItem(
       id = id,
       url = cleanUrl,
-      filename = mediaFilename.orEmpty().ifBlank { cleanUrl.substringAfterLast('/').substringBefore('?').ifBlank { "gif.$ext" } },
-      format = mediaFormat.orEmpty().ifBlank { ext }.lowercase(Locale.ROOT),
-      mime = mediaMime.orEmpty().ifBlank { if (videoFlag) "video/${if (ext == "mov") "quicktime" else ext}" else "image/gif" },
-      sizeBytes = mediaSizeBytes ?: 0L,
-      durationSec = durationSec ?: 0,
+      filename = effectiveFilename.orEmpty().ifBlank { cleanUrl.substringAfterLast('/').substringBefore('?').ifBlank { "gif.$ext" } },
+      format = rawFmt.ifBlank { ext }.lowercase(Locale.ROOT),
+      mime = rawMime.ifBlank { if (videoFlag) "video/${if (ext == "mov") "quicktime" else ext}" else "image/gif" },
+      sizeBytes = effectiveSizeBytes ?: 0L,
+      durationSec = effectiveDurationSec,
       isVideo = videoFlag,
       savedAt = System.currentTimeMillis(),
     )
@@ -218,7 +344,7 @@ class CardinalGifRepository(context: Context) {
       val result = ArrayList<GifItem>(arr.length())
       for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
-        val url = obj.optString("url").trim()
+        val url = normalizeGifUrl(obj.optString("url"))
         if (url.isBlank()) continue
         val isVid = obj.optBoolean("isVideo", false)
         val fmt = obj.optString("format", inferExtension(url, "", isVid)).ifBlank { "gif" }
@@ -287,10 +413,13 @@ object GifStreamCache {
     "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
   private val downloadMutex = Mutex()
+  private val prefetchSemaphore = Semaphore(permits = 2)
   private val httpClient: OkHttpClient by lazy {
     OkHttpClient.Builder()
-      .connectTimeout(25L, TimeUnit.SECONDS)
-      .readTimeout(25L, TimeUnit.SECONDS)
+      .dns(Ipv4FirstDns)
+      .protocols(listOf(Protocol.HTTP_1_1))
+      .connectTimeout(45L, TimeUnit.SECONDS)
+      .readTimeout(60L, TimeUnit.SECONDS)
       .followRedirects(true)
       .followSslRedirects(true)
       .retryOnConnectionFailure(true)
@@ -310,15 +439,20 @@ object GifStreamCache {
   }
 
   fun peekCachedGifFile(context: Context, url: String): File? {
-    val cleanUrl = url.trim()
+    val cleanUrl = (Formatters.resolveMediaUrl(url) ?: url).trim()
     if (cleanUrl.isBlank()) return null
     val f = targetFile(context, cleanUrl)
     return if (f.exists() && f.length() > 128L) f else null
   }
 
+  suspend fun prefetchCachedGifFile(context: Context, url: String): File? =
+    prefetchSemaphore.withPermit {
+      resolveCachedGifFile(context, url)
+    }
+
   suspend fun resolveCachedGifFile(context: Context, url: String): File? =
     withContext(Dispatchers.IO) {
-      val cleanUrl = url.trim()
+      val cleanUrl = (Formatters.resolveMediaUrl(url) ?: url).trim()
       if (cleanUrl.isBlank()) return@withContext null
       if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
         val local = File(cleanUrl)

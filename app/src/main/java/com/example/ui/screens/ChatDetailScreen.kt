@@ -241,7 +241,7 @@ fun ChatDetailScreen(
       prefetchStrategy =
         remember {
           LazyListPrefetchStrategy(
-            nestedPrefetchItemCount = if (com.example.CardinalApplication.isLowRamProfile) 0 else 2
+            nestedPrefetchItemCount = if (com.example.CardinalApplication.effectiveLowRam) 0 else 2
           )
         }
     )
@@ -1034,8 +1034,20 @@ fun ChatDetailScreen(
         remember(yellowRaw, yellowExpiry) {
           Formatters.isYellowBadgeActive(yellowRaw, yellowExpiry)
         }
+      val redRaw =
+        chat?.type == "private" &&
+          !isSaved &&
+          !isSupportBot &&
+          (liveChatBadge?.isPremiumRed
+            ?: (chat.isPremiumRed || chat.peer?.isPremiumRed == true || chat.peer?.canAccessAnimeHome == true))
+      val redExpiry =
+        liveChatBadge?.redBadgeExpiresAt ?: chat?.peer?.redBadgeExpiresAt ?: chat?.redBadgeExpiresAt
+      val isPremiumRed =
+        remember(redRaw, redExpiry) {
+          Formatters.isRedBadgeActive(redRaw, redExpiry)
+        }
       val peerHasVip =
-        isVerifiedBlue || isPremiumYellow || (chat?.peer?.hasVipOrOfficialBadge() == true)
+        isVerifiedBlue || isPremiumYellow || isPremiumRed || (chat?.peer?.hasVipOrOfficialBadge() == true)
       val peerStatusEmoji =
         if (peerHasVip && !isSaved) (liveChatBadge?.statusEmoji ?: chat?.peer?.statusEmoji)?.takeIf { it.isNotBlank() } else null
       val typingDisplayText = headerSlice.typingDisplayText
@@ -1073,7 +1085,14 @@ fun ChatDetailScreen(
         Column(modifier = Modifier.statusBarsPadding()) {
           AnimatedContent(
             targetState = isSelectionMode,
-            transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+            transitionSpec = {
+              if (com.example.CardinalApplication.effectiveUltraLowEnd) {
+                androidx.compose.animation.EnterTransition.None togetherWith
+                  androidx.compose.animation.ExitTransition.None
+              } else {
+                fadeIn(tween(150)) togetherWith fadeOut(tween(120))
+              }
+            },
             label = "chatTopBarMode",
           ) { selectionActive ->
             if (selectionActive) {
@@ -1255,6 +1274,7 @@ fun ChatDetailScreen(
                           isVerifiedBlue = isVerifiedBlue,
                           isPremiumYellow = isPremiumYellow,
                           badgeSize = 15.dp,
+                          isPremiumRed = isPremiumRed,
                         )
                         if (peerStatusEmoji != null) {
                           Text(text = peerStatusEmoji, fontSize = 14.sp)
@@ -1894,7 +1914,17 @@ fun ChatDetailScreen(
             }
           }
         } else if (canSendMessage) {
-          AnimatedVisibility(visible = state.replyTo != null || state.editingMessage != null) {
+          AnimatedVisibility(
+            visible = state.replyTo != null || state.editingMessage != null,
+            enter =
+              if (com.example.CardinalApplication.effectiveUltraLowEnd)
+                androidx.compose.animation.EnterTransition.None
+              else androidx.compose.animation.expandVertically() + fadeIn(),
+            exit =
+              if (com.example.CardinalApplication.effectiveUltraLowEnd)
+                androidx.compose.animation.ExitTransition.None
+              else androidx.compose.animation.shrinkVertically() + fadeOut(),
+          ) {
             Column(modifier = Modifier.fillMaxWidth().background(extColors.topBarBackground)) {
               HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
               Row(
@@ -2209,6 +2239,15 @@ fun ChatDetailScreen(
               (mainState.meBadges?.isPremiumYellow == true),
             mainState.meBadges?.yellowBadgeExpiresAt
               ?: mainState.currentUser?.yellowBadgeExpiresAt,
+          )
+        val hoistedCurrentUserIsPremiumRed =
+          Formatters.isRedBadgeActive(
+            (mainState.currentUser?.isPremiumRed == true) ||
+              (mainState.currentUser?.canAccessAnimeHome == true) ||
+              (mainState.meBadges?.isPremiumRed == true) ||
+              (mainState.meBadges?.canAccessAnimeHome == true),
+            mainState.meBadges?.redBadgeExpiresAt
+              ?: mainState.currentUser?.redBadgeExpiresAt,
           )
         val hoistedHighlightUsername =
           if (chat?.type == "group") mainState.currentUser?.username else null
@@ -2644,29 +2683,105 @@ fun ChatDetailScreen(
             items = displayedMessages,
             key = { _, msg -> msg.id },
             contentType = { _, msg ->
-              when (msg.messageType) {
-                "system", "deleted" -> 0
-                "text" -> 1
-                "image", "image_link", "video", "video_link", "gif_link" -> 2
-                "audio", "voice", "voice_link" -> 3
-                "poll" -> 4
-                else -> 5
+              when {
+                msg.messageType == "system" -> 0
+                msg.isDeleted || msg.messageType == "deleted" -> 1
+                msg.messageType == "text" && msg.isMine -> 2
+                msg.messageType == "text" -> 3
+                msg.messageType == "image" || msg.messageType == "image_link" -> 4
+                msg.messageType == "video" || msg.messageType == "video_link" -> 5
+                msg.messageType == "gif_link" -> 6
+                msg.messageType == "audio" || msg.messageType == "voice" || msg.messageType == "voice_link" -> 7
+                msg.messageType == "poll" -> 8
+                msg.messageType == "contact" -> 9
+                else -> 10
               }
             },
           ) { index, msg ->
             val dayLabel = dayHeadersByIndex.getOrElse(index) { "" }
             val isFirstInGroup = firstInGroupByIndex.getOrElse(index) { true }
             val isLastInGroup = lastInGroupByIndex.getOrElse(index) { true }
+            val showUnreadDivider = unreadDividerMessageId == msg.id && state.sessionUnreadCount > 0
+            val needsHeaderWrapper = dayLabel.isNotEmpty() || showUnreadDivider
+            val itemTopPad = if (dayLabel.isNotEmpty()) 0.dp else if (isFirstInGroup) 10.dp else 3.dp
             val liveReactions =
               remember(mainState.activeChatReactions[msg.id], msg.reactions) {
                 val raw = mainState.activeChatReactions[msg.id] ?: msg.reactions
                 if (raw.isNullOrEmpty()) ImmutableReactions.Empty else ImmutableReactions(raw)
               }
+            val msgSenderId = msg.senderId ?: msg.sender?.id
+            val liveSenderBadge =
+              msgSenderId?.let { id ->
+                mainState.activeChatSenderBadges[id] ?: state.senderBadges[id]
+              }
+            val liveViews = mainState.activeChatViews[msg.id] ?: msg.viewsCount
+            val livePoll = mainState.activeChatPolls[msg.id] ?: msg.poll
+            val effectiveMsg =
+              remember(msg, liveViews, livePoll) {
+                if (liveViews != msg.viewsCount || livePoll != msg.poll) {
+                  msg.copy(viewsCount = liveViews, poll = livePoll)
+                } else {
+                  msg
+                }
+              }
+            val canClosePoll =
+              msg.isMine ||
+                chat?.myRole == "owner" ||
+                chat?.myRole == "admin"
+            val curUser = mainState.currentUser
 
+            val bubbleContent: @Composable (Modifier) -> Unit = { bubbleMod ->
+              MessageBubbleItem(
+                message = effectiveMsg,
+                reactions = liveReactions,
+                chatType = chat?.type ?: "private",
+                themeKey = activeThemeKey,
+                outgoingBrush = hoistedOutgoingBrush,
+                outgoingTextColor = hoistedOutgoingTextColor,
+                outgoingMetaColor = hoistedOutgoingMetaColor,
+                messageFontSizeSp = messageFontSize,
+                signMessages = chat?.signMessages == true,
+                allowGlassMessages = chat?.allowGlassMessages == true,
+                protectContent = chat?.protectContent == true,
+                canReply = canSendMessage && !isSupportBot && msg.id > 0L,
+                canClosePoll = canClosePoll,
+                canQuickReact = !state.isPreview && msg.id > 0L && !msg.isDeleted && quickReactEmoji != null,
+                canQuickForward = !state.isPreview && chat?.type == "channel" && !msg.isDeleted && chat.protectContent != true && msg.id > 0L,
+                isFirstInGroup = isFirstInGroup,
+                isLastInGroup = isLastInGroup,
+                maxBubbleWidth = bubbleMaxWidth,
+                liveSenderBadge = liveSenderBadge,
+                currentUserName = curUser?.fullName,
+                currentUserAvatarUrl = curUser?.avatarUrl,
+                currentUserAvatarColor = curUser?.avatarColor,
+                currentUserAvatarIsHeavy = curUser?.avatarIsHeavy == true,
+                currentUserIsSupportBot = curUser?.isSupportBot == true,
+                currentUserIsVerifiedBlue = hoistedCurrentUserIsVerifiedBlue,
+                currentUserIsPremiumYellow = hoistedCurrentUserIsPremiumYellow,
+                currentUserIsPremiumRed = hoistedCurrentUserIsPremiumRed,
+                peerMaxReadId = peerMaxReadId,
+                peerMaxDeliveredId = peerMaxDeliveredId,
+                isSelectionMode = isSelectionMode,
+                isSelected = msg.id in selectedMessageIds,
+                isHighlighted = highlightedMessageId == msg.id,
+                highlightUsername = hoistedHighlightUsername,
+                swipeReplyState = swipeReplyState,
+                swipeTriggerPx = swipeTriggerPx,
+                pendingUpload = pendingUploads[msg.id],
+                downloadedRecordOverride = null,
+                downloadTaskStateOverride = null,
+                isGifSavedOverride = null,
+                downloadPrefsOverride = screenDownloadPrefs,
+                actions = bubbleActions,
+                modifier = bubbleMod,
+              )
+            }
+
+            if (!needsHeaderWrapper) {
+              bubbleContent(Modifier.padding(top = itemTopPad))
+            } else {
             Column(
-              modifier =
-                Modifier.fillMaxWidth()
-                  .padding(top = if (dayLabel.isNotEmpty()) 0.dp else if (isFirstInGroup) 10.dp else 3.dp)
+              modifier = Modifier.fillMaxWidth().padding(top = itemTopPad)
             ) {
               if (dayLabel.isNotEmpty()) {
                 Box(
@@ -2719,72 +2834,8 @@ fun ChatDetailScreen(
                   )
                 }
               }
-              val msgSenderId = msg.senderId ?: msg.sender?.id
-              val liveSenderBadge =
-                msgSenderId?.let { id ->
-                  mainState.activeChatSenderBadges[id] ?: state.senderBadges[id]
-                }
-              val liveViews = mainState.activeChatViews[msg.id] ?: msg.viewsCount
-              val livePoll = mainState.activeChatPolls[msg.id] ?: msg.poll
-              val effectiveMsg =
-                remember(msg, liveViews, livePoll) {
-                  if (liveViews != msg.viewsCount || livePoll != msg.poll) {
-                    msg.copy(viewsCount = liveViews, poll = livePoll)
-                  } else {
-                    msg
-                  }
-                }
-              val canClosePoll =
-                msg.isMine ||
-                  chat?.myRole == "owner" ||
-                  chat?.myRole == "admin"
-              val resolvedMediaUrl =
-                remember(msg.media?.url) {
-                  msg.media?.url?.let { raw -> Formatters.resolveMediaUrl(raw) ?: raw }
-                }
-              val curUser = mainState.currentUser
-              MessageBubbleItem(
-                message = effectiveMsg,
-                reactions = liveReactions,
-                chatType = chat?.type ?: "private",
-                themeKey = activeThemeKey,
-                outgoingBrush = hoistedOutgoingBrush,
-                outgoingTextColor = hoistedOutgoingTextColor,
-                outgoingMetaColor = hoistedOutgoingMetaColor,
-                messageFontSizeSp = messageFontSize,
-                signMessages = chat?.signMessages == true,
-                allowGlassMessages = chat?.allowGlassMessages == true,
-                protectContent = chat?.protectContent == true,
-                canReply = canSendMessage && !isSupportBot && msg.id > 0L,
-                canClosePoll = canClosePoll,
-                canQuickReact = !state.isPreview && msg.id > 0L && !msg.isDeleted && quickReactEmoji != null,
-                canQuickForward = !state.isPreview && chat?.type == "channel" && !msg.isDeleted && chat.protectContent != true && msg.id > 0L,
-                isFirstInGroup = isFirstInGroup,
-                isLastInGroup = isLastInGroup,
-                maxBubbleWidth = bubbleMaxWidth,
-                liveSenderBadge = liveSenderBadge,
-                currentUserName = curUser?.fullName,
-                currentUserAvatarUrl = curUser?.avatarUrl,
-                currentUserAvatarColor = curUser?.avatarColor,
-                currentUserAvatarIsHeavy = curUser?.avatarIsHeavy == true,
-                currentUserIsSupportBot = curUser?.isSupportBot == true,
-                currentUserIsVerifiedBlue = hoistedCurrentUserIsVerifiedBlue,
-                currentUserIsPremiumYellow = hoistedCurrentUserIsPremiumYellow,
-                peerMaxReadId = peerMaxReadId,
-                peerMaxDeliveredId = peerMaxDeliveredId,
-                isSelectionMode = isSelectionMode,
-                isSelected = msg.id in selectedMessageIds,
-                isHighlighted = highlightedMessageId == msg.id,
-                highlightUsername = hoistedHighlightUsername,
-                swipeReplyState = swipeReplyState,
-                swipeTriggerPx = swipeTriggerPx,
-                pendingUpload = pendingUploads[msg.id],
-                downloadedRecordOverride = null,
-                downloadTaskStateOverride = null,
-                isGifSavedOverride = null,
-                downloadPrefsOverride = screenDownloadPrefs,
-                actions = bubbleActions,
-              )
+              bubbleContent(Modifier)
+            }
             }
           }
           if (state.isLoadingOlder) {
@@ -2866,6 +2917,17 @@ fun ChatDetailScreen(
       remember(previewYellowRaw, previewYellowExpiry) {
         Formatters.isYellowBadgeActive(previewYellowRaw, previewYellowExpiry)
       }
+    val previewRedRaw =
+      chat.type == "private" &&
+        !isSaved &&
+        !isSupportBot &&
+        (previewBadge?.isPremiumRed ?: (chat.isPremiumRed || chat.peer?.isPremiumRed == true || chat.peer?.canAccessAnimeHome == true))
+    val previewRedExpiry =
+      previewBadge?.redBadgeExpiresAt ?: chat.peer?.redBadgeExpiresAt ?: chat.redBadgeExpiresAt
+    val isPremiumRed =
+      remember(previewRedRaw, previewRedExpiry) {
+        Formatters.isRedBadgeActive(previewRedRaw, previewRedExpiry)
+      }
     val previewSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
       onDismissRequest = { showPreviewInfoSheet = false },
@@ -2909,6 +2971,7 @@ fun ChatDetailScreen(
             isVerifiedBlue = isVerifiedBlue,
             isPremiumYellow = isPremiumYellow,
             badgeSize = 18.dp,
+            isPremiumRed = isPremiumRed,
           )
         }
         val publicUsername = chat.channelUsername?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }
@@ -3154,7 +3217,7 @@ fun ChatDetailScreen(
               shape = RoundedCornerShape(999.dp),
               color = extColors.topBarBackground,
               border = BorderStroke(0.5.dp, extColors.divider),
-              shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 8.dp,
+              shadowElevation = if (com.example.CardinalApplication.effectiveLowRam) 0.dp else 8.dp,
               modifier = Modifier.testTag("message_menu_reactions"),
             ) {
               Row(
@@ -3190,7 +3253,7 @@ fun ChatDetailScreen(
             shape = RoundedCornerShape(14.dp),
             color = extColors.topBarBackground,
             border = BorderStroke(0.5.dp, extColors.divider),
-            shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 6.dp,
+            shadowElevation = if (com.example.CardinalApplication.effectiveLowRam) 0.dp else 6.dp,
             modifier = Modifier.widthIn(min = 210.dp, max = 300.dp),
           ) {
             Row(
@@ -3239,7 +3302,7 @@ fun ChatDetailScreen(
             shape = RoundedCornerShape(14.dp),
             color = extColors.topBarBackground,
             border = BorderStroke(0.5.dp, extColors.divider),
-            shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 10.dp,
+            shadowElevation = if (com.example.CardinalApplication.effectiveLowRam) 0.dp else 10.dp,
             modifier = Modifier.width(218.dp).testTag("message_context_menu"),
           ) {
             Column {
@@ -3905,7 +3968,12 @@ fun ChatDetailScreen(
                       ),
                     )
                     Text(voter.fullName, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f, fill = false))
-                    VerifiedBadgesRow(voter.isVerifiedBlue, voter.isPremiumYellow, badgeSize = 13.dp)
+                    VerifiedBadgesRow(
+                      voter.isVerifiedBlue,
+                      voter.isPremiumYellow,
+                      badgeSize = 13.dp,
+                      isPremiumRed = Formatters.isRedBadgeActive(voter.isPremiumRed, voter.redBadgeExpiresAt),
+                    )
                   }
                 }
               }
@@ -4071,10 +4139,12 @@ private fun ChatBottomFloatingBadges(
     horizontalAlignment = Alignment.CenterHorizontally,
     verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
+    val ultraLiteFabs = com.example.CardinalApplication.effectiveUltraLowEnd
+    val lowRamFabs = com.example.CardinalApplication.effectiveLowRam
     androidx.compose.animation.AnimatedVisibility(
       visible = unreadReactionsCount > 0 && !hasSearchResults && !isPreview,
-      enter = fadeIn(),
-      exit = fadeOut(),
+      enter = if (ultraLiteFabs) androidx.compose.animation.EnterTransition.None else fadeIn(),
+      exit = if (ultraLiteFabs) androidx.compose.animation.ExitTransition.None else fadeOut(),
     ) {
       Box(modifier = Modifier.size(56.dp), contentAlignment = Alignment.BottomCenter) {
         Surface(
@@ -4088,7 +4158,7 @@ private fun ChatBottomFloatingBadges(
           shape = CircleShape,
           color = extColors.topBarBackground,
           border = BorderStroke(0.5.dp, extColors.divider),
-          shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 3.dp,
+          shadowElevation = if (lowRamFabs) 0.dp else 3.dp,
           modifier = Modifier.size(48.dp).testTag("jump_to_reaction_fab"),
         ) {
           Box(contentAlignment = Alignment.Center) {
@@ -4103,7 +4173,7 @@ private fun ChatBottomFloatingBadges(
         Surface(
           color = Color(0xFFE11D48),
           shape = RoundedCornerShape(999.dp),
-          shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 2.dp,
+          shadowElevation = if (lowRamFabs) 0.dp else 2.dp,
           modifier = Modifier.align(Alignment.TopCenter),
         ) {
           Text(
@@ -4120,8 +4190,8 @@ private fun ChatBottomFloatingBadges(
 
     androidx.compose.animation.AnimatedVisibility(
       visible = unreadMentionsCount > 0 && !hasSearchResults && !isPreview,
-      enter = fadeIn(),
-      exit = fadeOut(),
+      enter = if (ultraLiteFabs) androidx.compose.animation.EnterTransition.None else fadeIn(),
+      exit = if (ultraLiteFabs) androidx.compose.animation.ExitTransition.None else fadeOut(),
     ) {
       Box(modifier = Modifier.size(56.dp), contentAlignment = Alignment.BottomCenter) {
         Surface(
@@ -4135,7 +4205,7 @@ private fun ChatBottomFloatingBadges(
           shape = CircleShape,
           color = extColors.topBarBackground,
           border = BorderStroke(0.5.dp, extColors.divider),
-          shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 3.dp,
+          shadowElevation = if (lowRamFabs) 0.dp else 3.dp,
           modifier = Modifier.size(48.dp).testTag("jump_to_mention_fab"),
         ) {
           Box(contentAlignment = Alignment.Center) {
@@ -4150,7 +4220,7 @@ private fun ChatBottomFloatingBadges(
         Surface(
           color = extColors.accent,
           shape = RoundedCornerShape(999.dp),
-          shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 2.dp,
+          shadowElevation = if (lowRamFabs) 0.dp else 2.dp,
           modifier = Modifier.align(Alignment.TopCenter),
         ) {
           Text(
@@ -4167,8 +4237,8 @@ private fun ChatBottomFloatingBadges(
 
     androidx.compose.animation.AnimatedVisibility(
       visible = (showScrollToBottomState.value || pendingNewCount > 0) && !hasSearchResults,
-      enter = fadeIn(),
-      exit = fadeOut(),
+      enter = if (ultraLiteFabs) androidx.compose.animation.EnterTransition.None else fadeIn(),
+      exit = if (ultraLiteFabs) androidx.compose.animation.ExitTransition.None else fadeOut(),
     ) {
       Box(modifier = Modifier.size(56.dp), contentAlignment = Alignment.BottomCenter) {
         Surface(
@@ -4176,7 +4246,7 @@ private fun ChatBottomFloatingBadges(
           shape = CircleShape,
           color = extColors.topBarBackground,
           border = BorderStroke(0.5.dp, extColors.divider),
-          shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 3.dp,
+          shadowElevation = if (lowRamFabs) 0.dp else 3.dp,
           modifier = Modifier.size(48.dp).testTag("scroll_to_bottom_button"),
         ) {
           Box(contentAlignment = Alignment.Center) {
@@ -4191,7 +4261,7 @@ private fun ChatBottomFloatingBadges(
           Surface(
             color = extColors.accent,
             shape = RoundedCornerShape(999.dp),
-            shadowElevation = if (com.example.CardinalApplication.isLowRamProfile) 0.dp else 2.dp,
+            shadowElevation = if (lowRamFabs) 0.dp else 2.dp,
             modifier = Modifier.align(Alignment.TopCenter),
           ) {
             Text(
@@ -4361,6 +4431,7 @@ private fun MessageBubbleItem(
   currentUserIsSupportBot: Boolean = false,
   currentUserIsVerifiedBlue: Boolean = false,
   currentUserIsPremiumYellow: Boolean = false,
+  currentUserIsPremiumRed: Boolean = false,
   peerMaxReadId: Long?,
   peerMaxDeliveredId: Long?,
   isSelectionMode: Boolean = false,
@@ -4375,6 +4446,7 @@ private fun MessageBubbleItem(
   isGifSavedOverride: Boolean? = null,
   downloadPrefsOverride: DownloadPreferences? = null,
   actions: MessageBubbleActions,
+  modifier: Modifier = Modifier,
 ) {
   val extColors = LocalCardinalColors.current
   val bubbleHaptic = LocalHapticFeedback.current
@@ -4464,8 +4536,16 @@ private fun MessageBubbleItem(
   val senderIsPremiumYellow =
     liveSenderBadge?.isPremiumYellow
       ?: if (isMine) currentUserIsPremiumYellow else (message.sender?.isPremiumYellow == true)
+  val senderIsPremiumRed =
+    chatType != "channel" &&
+      Formatters.isRedBadgeActive(
+        liveSenderBadge?.isPremiumRed
+          ?: liveSenderBadge?.canAccessAnimeHome
+          ?: if (isMine) currentUserIsPremiumRed else ((message.sender?.isPremiumRed == true) || (message.sender?.canAccessAnimeHome == true)),
+        liveSenderBadge?.redBadgeExpiresAt ?: message.sender?.redBadgeExpiresAt,
+      )
   val senderHasVip =
-    senderIsVerifiedBlue || senderIsPremiumYellow || (message.sender?.hasVipOrOfficialBadge() == true)
+    senderIsVerifiedBlue || senderIsPremiumYellow || senderIsPremiumRed || (message.sender?.hasVipOrOfficialBadge() == true)
   val senderStatusEmoji =
     if (senderHasVip) (liveSenderBadge?.statusEmoji ?: message.sender?.statusEmoji)?.takeIf { it.isNotBlank() } else null
   val isGroupBubbleWithDualBadge =
@@ -4479,6 +4559,25 @@ private fun MessageBubbleItem(
   val linkColor = if (isMine) {
     if (extColors.isDark) Color(0xFFBAE6FD) else extColors.accentText
   } else extColors.accentText
+  val parsedGlass =
+    remember(message.body, allowGlassMessages, message.isDeleted, message.messageType) {
+      if (allowGlassMessages && !message.isDeleted && message.messageType != "contact" &&
+        !message.body.isNullOrBlank() && message.body.contains("](")
+      ) {
+        GlassButtonParser.parse(message.body)
+      } else null
+    }
+  val inviteCodes =
+    remember(message.body, message.isDeleted, message.messageType) {
+      val b = message.body
+      if (!message.isDeleted && message.messageType != "contact" && !b.isNullOrBlank() &&
+        (b.contains('/') || b.contains(':'))
+      ) {
+        extractInviteCodesFromBody(b)
+      } else {
+        emptyList()
+      }
+    }
   val isJumboEmoji =
     remember(message.body, message.messageType, message.replyTo, message.media, message.poll, message.forwardedFrom) {
       message.messageType == "text" &&
@@ -4495,16 +4594,32 @@ private fun MessageBubbleItem(
     if (showGroupAvatarSlot || showOutgoingGroupAvatarSlot) (maxBubbleWidth - 36.dp).coerceAtLeast(180.dp)
     else maxBubbleWidth
 
+  val onBubbleTap =
+    remember(isSelectionMode, onToggleSelect, onMenuClick) {
+      { if (isSelectionMode) onToggleSelect() else onMenuClick() }
+    }
+  val onBubbleDoubleTap: (() -> Unit)? =
+    remember(isSelectionMode, message.isDeleted, message.id, onQuickReact, bubbleHaptic) {
+      if (!isSelectionMode && !message.isDeleted && message.id > 0L && onQuickReact != null) {
+        {
+          bubbleHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+          heartBurstTrigger++
+          onQuickReact()
+        }
+      } else null
+    }
+
   Box(
     modifier =
-      Modifier.fillMaxWidth()
+      modifier
+        .fillMaxWidth()
         .let { base -> if (rowHighlightBg != Color.Transparent) base.background(rowHighlightBg) else base }
         .let { base ->
           if (isSelectable) {
             base.clickable(
               interactionSource = remember { MutableInteractionSource() },
               indication = null,
-              onClick = { if (isSelectionMode) onToggleSelect() else onMenuClick() },
+              onClick = onBubbleTap,
             )
           } else {
             base
@@ -4664,21 +4779,20 @@ private fun MessageBubbleItem(
         Box(
           modifier =
             Modifier.widthIn(min = if (isJumboEmoji) 56.dp else 72.dp, max = effectiveMaxWidth)
-              .clip(bubbleShape)
               .let { mod ->
                 if (isJumboEmoji) return@let mod
                 val withBg =
-                  if (isMine) mod.background(outgoingBrush)
-                  else mod.background(extColors.incomingBubble)
+                  if (isMine) mod.background(outgoingBrush, bubbleShape)
+                  else mod.background(extColors.incomingBubble, bubbleShape)
                 when {
                   isGroupBubbleWithDualBadge ->
-                    if (com.example.CardinalApplication.isLowRamProfile) {
+                    if (com.example.CardinalApplication.effectiveLowRam) {
                       withBg.border(1.25.dp, Color(0xFFF59E0B), bubbleShape)
                     } else {
                       withBg.border(1.25.dp, DUAL_BADGE_BORDER_BRUSH, bubbleShape)
                     }
                     isGroupBubbleWithGoldBadge ->
-                      if (com.example.CardinalApplication.isLowRamProfile) {
+                      if (com.example.CardinalApplication.effectiveLowRam) {
                         withBg.border(1.25.dp, PremiumGoldStart, bubbleShape)
                       } else {
                         withBg.border(1.25.dp, GOLD_BADGE_BORDER_BRUSH, bubbleShape)
@@ -4689,15 +4803,11 @@ private fun MessageBubbleItem(
                   }
                 }
                 .combinedClickable(
-                  onClick = { if (isSelectionMode) onToggleSelect() else onMenuClick() },
+                  interactionSource = remember { MutableInteractionSource() },
+                  indication = null,
+                  onClick = onBubbleTap,
                   onLongClick = null,
-                  onDoubleClick = {
-                    if (!isSelectionMode && !message.isDeleted && message.id > 0L && onQuickReact != null) {
-                      bubbleHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                      heartBurstTrigger++
-                      onQuickReact()
-                    }
-                  },
+                  onDoubleClick = onBubbleDoubleTap,
                 )
                 .padding(
                   horizontal = if (isJumboEmoji) 4.dp else 11.dp,
@@ -4705,25 +4815,14 @@ private fun MessageBubbleItem(
                 )
           ) {
             val hasFullWidthChild =
-              remember(
-                pendingUpload != null,
-                message.media != null,
-                message.poll != null,
-                message.messageType,
-                message.contact != null,
-                allowGlassMessages,
-                message.body,
-              ) {
-                val rawBody = message.body.orEmpty()
-                pendingUpload != null ||
-                  message.media != null ||
-                  message.poll != null ||
-                  (message.messageType == "contact" && message.contact != null) ||
-                  (allowGlassMessages && rawBody.isNotEmpty() && GlassButtonParser.parse(rawBody).buttons.isNotEmpty()) ||
-                  ((rawBody.contains('/') || rawBody.contains(':')) && extractInviteCodesFromBody(rawBody).isNotEmpty())
-              }
+              pendingUpload != null ||
+                message.media != null ||
+                message.poll != null ||
+                (message.messageType == "contact" && message.contact != null) ||
+                !parsedGlass?.buttons.isNullOrEmpty() ||
+                inviteCodes.isNotEmpty()
             val useIntrinsicReplyWidth =
-              !com.example.CardinalApplication.isLowRamProfile &&
+              !com.example.CardinalApplication.effectiveLowRam &&
                 message.replyTo != null &&
                 !hasFullWidthChild
             Column(
@@ -4761,6 +4860,7 @@ private fun MessageBubbleItem(
                   isVerifiedBlue = senderIsVerifiedBlue,
                   isPremiumYellow = senderIsPremiumYellow,
                   badgeSize = 14.dp,
+                  isPremiumRed = senderIsPremiumRed,
                 )
                 if (senderStatusEmoji != null) {
                   Text(text = senderStatusEmoji, fontSize = 12.5.sp)
@@ -4961,11 +5061,6 @@ private fun MessageBubbleItem(
                 modifier = Modifier.widthIn(min = 210.dp, max = effectiveMaxWidth).padding(bottom = 4.dp),
               )
             } else if (!message.body.isNullOrBlank() && message.messageType != "contact") {
-              val parsedGlass =
-                remember(message.body, allowGlassMessages) {
-                  if (allowGlassMessages) GlassButtonParser.parse(message.body)
-                  else null
-                }
               val bodyTextToRender = parsedGlass?.cleanText ?: message.body
               if (isJumboEmoji && parsedGlass?.buttons.isNullOrEmpty()) {
                 Text(
@@ -4979,26 +5074,6 @@ private fun MessageBubbleItem(
                 val onPermalinkClickRef = remember(actions) { actions::onPermalinkClick }
                 val onInviteCodeClickRef = remember(actions) { actions::onInviteCodeClick }
                 val onUrlClickRef = remember(actions) { actions::onUrlClick }
-                val onPlainTextClickRef =
-                  remember(isSelectionMode, onToggleSelect, onMenuClick) {
-                    { if (isSelectionMode) onToggleSelect() else onMenuClick() }
-                  }
-                val onLongPressRef =
-                  remember(isSelectionMode, onToggleSelect, onEnterSelection) {
-                    { if (isSelectionMode) onToggleSelect() else onEnterSelection() }
-                  }
-                val canDoubleTapReact =
-                  !isSelectionMode && !message.isDeleted && message.id > 0L && onQuickReact != null
-                val onDoubleTapRef: (() -> Unit)? =
-                  remember(canDoubleTapReact, onQuickReact, bubbleHaptic) {
-                    if (canDoubleTapReact) {
-                      {
-                        bubbleHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        heartBurstTrigger++
-                        onQuickReact()
-                      }
-                    } else null
-                  }
                 RichMessageText(
                   text = bodyTextToRender,
                   textColor = textColor,
@@ -5010,20 +5085,12 @@ private fun MessageBubbleItem(
                   onPermalinkClick = onPermalinkClickRef,
                   onInviteCodeClick = onInviteCodeClickRef,
                   onUrlClick = onUrlClickRef,
-                  onPlainTextClick = onPlainTextClickRef,
+                  onPlainTextClick = onBubbleTap,
                   onLongPress = null,
-                  onDoubleTap = onDoubleTapRef,
+                  onDoubleTap = onBubbleDoubleTap,
                 )
               }
 
-              val inviteCodes =
-                remember(message.body) {
-                  if (message.body.contains('/') || message.body.contains(':')) {
-                    extractInviteCodesFromBody(message.body)
-                  } else {
-                    emptyList()
-                  }
-                }
               inviteCodes.forEach { code ->
                 Spacer(modifier = Modifier.height(6.dp))
                 Surface(
@@ -5129,6 +5196,7 @@ private fun MessageBubbleItem(
                   isVerifiedBlue = senderIsVerifiedBlue,
                   isPremiumYellow = senderIsPremiumYellow,
                   badgeSize = 12.dp,
+                  isPremiumRed = senderIsPremiumRed,
                 )
               }
             }
@@ -5220,16 +5288,23 @@ private fun MessageBubbleItem(
                     peerMaxDeliveredId != null && message.id <= peerMaxDeliveredId -> "delivered"
                     else -> message.deliveryStatus ?: "sent"
                   }
-                Box(
-                  modifier =
-                    when {
-                      status == "failed" ->
-                        Modifier.clip(TickClipShape).clickable(onClick = onMenuClick)
-                      chatType == "group" && message.id > 0L ->
-                        Modifier.clip(TickClipShape).clickable(onClick = onSeenByClick)
-                      else -> Modifier
-                    }
-                ) {
+                val tickClick =
+                  when {
+                    status == "failed" -> onMenuClick
+                    chatType == "group" && message.id > 0L -> onSeenByClick
+                    else -> null
+                  }
+                if (tickClick != null) {
+                  Box(modifier = Modifier.clip(TickClipShape).clickable(onClick = tickClick)) {
+                    DeliveryTicks(
+                      status = status,
+                      inOutgoingBubble = true,
+                      isDarkTheme = extColors.isDark,
+                      isSelected = isSelected,
+                      tintDefault = metaColor,
+                    )
+                  }
+                } else {
                   DeliveryTicks(
                     status = status,
                     inOutgoingBubble = true,
@@ -5254,40 +5329,46 @@ private fun MessageBubbleItem(
 
       val reactionItems = reactions.items
       if (reactionItems.isNotEmpty()) {
-        FlowRow(
-          modifier = Modifier.padding(top = 4.dp),
-          horizontalArrangement = Arrangement.spacedBy(5.dp),
-          verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-          reactionItems.forEach { reaction ->
-            val chipBg =
-              if (reaction.reactedByMe) extColors.accentSoft
-              else if (extColors.isDark) Color(0xFF1F2530)
-              else Color.White.copy(alpha = 0.94f)
-            val chipBorderColor =
-              if (reaction.reactedByMe) extColors.accent.copy(alpha = 0.65f)
-              else extColors.divider
-            val chipBorderWidth = if (reaction.reactedByMe) 0.9.dp else 0.5.dp
-            Row(
-              modifier =
-                Modifier
-                  .height(26.dp)
-                  .clip(ReactionChipShape)
-                  .background(chipBg)
-                  .border(chipBorderWidth, chipBorderColor, ReactionChipShape)
-                  .clickable { onReactionToggle(reaction.emoji) }
-                  .padding(horizontal = 8.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-              Text(text = reaction.emoji, fontSize = 13.sp)
-              Text(
-                text = Formatters.formatInt(reaction.count),
-                style = MaterialTheme.typography.labelSmall,
-                color = if (reaction.reactedByMe) extColors.accentText else extColors.textPrimary,
-                fontWeight = FontWeight.SemiBold,
-              )
-            }
+        val renderReactionChip: @Composable (ReactionDto) -> Unit = { reaction ->
+          val chipBg =
+            if (reaction.reactedByMe) extColors.accentSoft
+            else if (extColors.isDark) Color(0xFF1F2530)
+            else Color.White.copy(alpha = 0.94f)
+          val chipBorderColor =
+            if (reaction.reactedByMe) extColors.accent.copy(alpha = 0.65f)
+            else extColors.divider
+          val chipBorderWidth = if (reaction.reactedByMe) 0.9.dp else 0.5.dp
+          Row(
+            modifier =
+              Modifier
+                .height(26.dp)
+                .background(chipBg, ReactionChipShape)
+                .border(chipBorderWidth, chipBorderColor, ReactionChipShape)
+                .clickable { onReactionToggle(reaction.emoji) }
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Text(text = reaction.emoji, fontSize = 13.sp)
+            Text(
+              text = Formatters.formatInt(reaction.count),
+              style = MaterialTheme.typography.labelSmall,
+              color = if (reaction.reactedByMe) extColors.accentText else extColors.textPrimary,
+              fontWeight = FontWeight.SemiBold,
+            )
+          }
+        }
+        if (reactionItems.size == 1) {
+          Row(modifier = Modifier.padding(top = 4.dp)) {
+            renderReactionChip(reactionItems[0])
+          }
+        } else {
+          FlowRow(
+            modifier = Modifier.padding(top = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            reactionItems.forEach { reaction -> renderReactionChip(reaction) }
           }
         }
       }
@@ -5730,35 +5811,45 @@ private fun ChatComposerBar(
   val isVoiceMode = !hasAnyChar && !isEditing && waitSec == 0
   val canTapSend = draftTextSnapshot.isNotBlank() && waitSec == 0
   var isSendPressed by remember { mutableStateOf(false) }
-  val sendScale by
-    animateFloatAsState(
-      targetValue = if (isSendPressed) 0.90f else 1f,
-      animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
-      label = "sendBtnScale",
-    )
-  val sendBgColor by
-    animateColorAsState(
-      targetValue =
-        when {
-          canTapSend || isVoiceMode -> sendFabColor
-          waitSec > 0 -> sendFabColor.copy(alpha = 0.72f)
-          extColors.isDark -> Color(0xFF232B3A)
-          else -> Color(0xFFDCE3EC)
-        },
-      animationSpec = tween(durationMillis = 150),
-      label = "sendBtnBg",
-    )
-  val sendIconTint by
-    animateColorAsState(
-      targetValue =
-        when {
-          canTapSend || isVoiceMode || hasAnyChar -> Color.White
-          extColors.isDark -> Color(0xFFAEB6C4)
-          else -> Color(0xFF5A6577)
-        },
-      animationSpec = tween(durationMillis = 150),
-      label = "sendBtnTint",
-    )
+  val isUltraLiteComposer = CardinalApplication.effectiveUltraLowEnd
+  val targetSendScale = if (isSendPressed) 0.90f else 1f
+  val targetSendBg =
+    when {
+      canTapSend || isVoiceMode -> sendFabColor
+      waitSec > 0 -> sendFabColor.copy(alpha = 0.72f)
+      extColors.isDark -> Color(0xFF232B3A)
+      else -> Color(0xFFDCE3EC)
+    }
+  val targetSendTint =
+    when {
+      canTapSend || isVoiceMode || hasAnyChar -> Color.White
+      extColors.isDark -> Color(0xFFAEB6C4)
+      else -> Color(0xFF5A6577)
+    }
+  val sendScale =
+    if (isUltraLiteComposer) targetSendScale
+    else
+      animateFloatAsState(
+        targetValue = targetSendScale,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
+        label = "sendBtnScale",
+      ).value
+  val sendBgColor =
+    if (isUltraLiteComposer) targetSendBg
+    else
+      animateColorAsState(
+        targetValue = targetSendBg,
+        animationSpec = tween(durationMillis = 150),
+        label = "sendBtnBg",
+      ).value
+  val sendIconTint =
+    if (isUltraLiteComposer) targetSendTint
+    else
+      animateColorAsState(
+        targetValue = targetSendTint,
+        animationSpec = tween(durationMillis = 150),
+        label = "sendBtnTint",
+      ).value
   var holdProgress by remember { mutableFloatStateOf(0f) }
   val latestDraftText by rememberUpdatedState(draftTextSnapshot)
   val latestCanTapSend by rememberUpdatedState(canTapSend)
@@ -5903,9 +5994,13 @@ private fun ChatComposerBar(
               .then(
                 if (waitSec == 0 && (canTapSend || isVoiceMode || hasAnyChar)) {
                   Modifier.background(
-                    Brush.verticalGradient(
-                      colors = listOf(sendFabColor, extColors.outgoingBubbleEnd.takeIf { extColors.isDark } ?: sendFabColor.copy(alpha = 0.88f))
-                    )
+                    if (com.example.CardinalApplication.effectiveUltraLowEnd) {
+                      SolidColor(sendFabColor)
+                    } else {
+                      Brush.verticalGradient(
+                        colors = listOf(sendFabColor, extColors.outgoingBubbleEnd.takeIf { extColors.isDark } ?: sendFabColor.copy(alpha = 0.88f))
+                      )
+                    }
                   )
                 } else {
                   Modifier.background(sendBgColor)
@@ -5924,8 +6019,13 @@ private fun ChatComposerBar(
             AnimatedContent(
               targetState = isVoiceMode,
               transitionSpec = {
-                (fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.72f)) togetherWith
-                  (fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.72f))
+                if (com.example.CardinalApplication.effectiveUltraLowEnd) {
+                  androidx.compose.animation.EnterTransition.None togetherWith
+                    androidx.compose.animation.ExitTransition.None
+                } else {
+                  (fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.72f)) togetherWith
+                    (fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.72f))
+                }
               },
               label = "micSendSwap",
             ) { voiceActive ->
@@ -6336,6 +6436,14 @@ private fun ForwardMessagesBottomSheet(
                     isVerifiedBlue = targetChat.effectiveIsVerifiedBlue(),
                     isPremiumYellow = targetChat.isPremiumYellow || (targetChat.peer?.isPremiumYellow == true),
                     badgeSize = 15.dp,
+                    isPremiumRed =
+                      targetChat.type == "private" &&
+                        !targetChat.isSavedChat() &&
+                        !targetChat.isSupportBotChat() &&
+                        Formatters.isRedBadgeActive(
+                          targetChat.isPremiumRed || (targetChat.peer?.isPremiumRed == true) || (targetChat.peer?.canAccessAnimeHome == true),
+                          targetChat.peer?.redBadgeExpiresAt ?: targetChat.redBadgeExpiresAt,
+                        ),
                   )
                 }
                 Text(

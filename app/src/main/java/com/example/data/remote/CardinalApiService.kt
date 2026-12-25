@@ -523,5 +523,25 @@ interface CardinalApiService {
     @Path("id") callId: Long,
     @Body body: KickCallParticipantRequest,
   ): Response<ApiEnvelope<CallActionResponseDto>>
+
+  // 5.10 «خانه» Anime Hub (Server v3.11.0 — Lightweight Config & Bookmarks Only; 0% Server Scraping)
+  @GET("anime/access")
+  suspend fun getAnimeAccess(): Response<ApiEnvelope<AnimeAccessDto>>
+
+  @GET("anime/sites")
+  suspend fun getAnimeSites(): Response<ApiEnvelope<AnimeSitesResponseDto>>
+
+  @GET("anime/bookmarks")
+  suspend fun getAnimeBookmarks(): Response<ApiEnvelope<AnimeBookmarksResponseDto>>
+
+  @POST("anime/bookmarks")
+  suspend fun toggleAnimeBookmark(
+    @Body body: AnimeBookmarkToggleRequest,
+  ): Response<ApiEnvelope<AnimeBookmarkToggleResponseDto>>
+
+  @DELETE("anime/bookmarks/{id}")
+  suspend fun deleteAnimeBookmark(
+    @Path("id") bookmarkId: Long,
+  ): Response<ApiEnvelope<GenericActionResponseDto>>
 }
 

@@ -134,6 +134,9 @@ import com.example.data.media.GifStreamCache
 import com.example.data.media.HtmlVideoUrlResolver
 import com.example.data.model.MediaDto
 import java.io.File
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -147,8 +150,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
+enum class CardinalBadgeKind { BLUE, YELLOW, RED }
+
 /**
- * Displays Blue Official Verification Badge and/or Yellow Premium Checkmark Badge.
+ * Displays Blue Official Verification Badge, Yellow Premium Checkmark Badge, and/or Red Badge.
  */
 @Composable
 fun VerifiedBadgesRow(
@@ -156,8 +161,9 @@ fun VerifiedBadgesRow(
   isPremiumYellow: Boolean,
   modifier: Modifier = Modifier,
   badgeSize: Dp = 16.dp,
+  isPremiumRed: Boolean = false,
 ) {
-  if (!isVerifiedBlue && !isPremiumYellow) return
+  if (!isVerifiedBlue && !isPremiumYellow && !isPremiumRed) return
   Row(
     modifier = modifier,
     horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -169,13 +175,16 @@ fun VerifiedBadgesRow(
     if (isPremiumYellow) {
       PremiumYellowBadge(size = badgeSize)
     }
+    if (isPremiumRed) {
+      PremiumRedBadge(size = badgeSize)
+    }
   }
 }
 
-private val verifiedBadgeBitmapCache = LruCache<Long, ImageBitmap>(16)
+private val verifiedBadgeBitmapCache = LruCache<Long, ImageBitmap>(24)
 
-private fun renderVerifiedBadgeBitmap(px: Int, isPremium: Boolean): ImageBitmap {
-  val key = (if (isPremium) 1L shl 32 else 0L) or px.toLong()
+private fun renderVerifiedBadgeBitmap(px: Int, kind: CardinalBadgeKind): ImageBitmap {
+  val key = (kind.ordinal.toLong() shl 32) or px.toLong()
   verifiedBadgeBitmapCache.get(key)?.let { return it }
   val safePx = px.coerceAtLeast(1)
   val bitmap = ImageBitmap(safePx, safePx)
@@ -209,16 +218,26 @@ private fun renderVerifiedBadgeBitmap(px: Int, isPremium: Boolean): ImageBitmap 
     canvas = canvas,
     size = drawSize,
   ) {
-    if (isPremium) {
-      val goldBrush =
-        Brush.linearGradient(
-          colors = listOf(PremiumGoldStart, PremiumGoldEnd),
-          start = Offset.Zero,
-          end = Offset(drawSize.width, drawSize.height),
-        )
-      drawPath(path = path, brush = goldBrush)
-    } else {
-      drawPath(path = path, color = VerifiedBlue)
+    when (kind) {
+      CardinalBadgeKind.BLUE -> drawPath(path = path, color = VerifiedBlue)
+      CardinalBadgeKind.YELLOW -> {
+        val goldBrush =
+          Brush.linearGradient(
+            colors = listOf(PremiumGoldStart, PremiumGoldEnd),
+            start = Offset.Zero,
+            end = Offset(drawSize.width, drawSize.height),
+          )
+        drawPath(path = path, brush = goldBrush)
+      }
+      CardinalBadgeKind.RED -> {
+        val redBrush =
+          Brush.linearGradient(
+            colors = listOf(PremiumRedStart, PremiumRedMid, PremiumRedEnd),
+            start = Offset.Zero,
+            end = Offset(drawSize.width, drawSize.height),
+          )
+        drawPath(path = path, brush = redBrush)
+      }
     }
     drawPath(path = checkPath, color = Color.White, style = checkStroke)
   }
@@ -229,7 +248,7 @@ private fun renderVerifiedBadgeBitmap(px: Int, isPremium: Boolean): ImageBitmap 
 @Composable
 fun OfficialBlueBadge(size: Dp = 16.dp) {
   val px = with(LocalDensity.current) { size.roundToPx().coerceAtLeast(1) }
-  val bitmap = remember(px) { renderVerifiedBadgeBitmap(px, isPremium = false) }
+  val bitmap = remember(px) { renderVerifiedBadgeBitmap(px, CardinalBadgeKind.BLUE) }
   Image(
     bitmap = bitmap,
     contentDescription = null,
@@ -240,7 +259,18 @@ fun OfficialBlueBadge(size: Dp = 16.dp) {
 @Composable
 fun PremiumYellowBadge(size: Dp = 16.dp) {
   val px = with(LocalDensity.current) { size.roundToPx().coerceAtLeast(1) }
-  val bitmap = remember(px) { renderVerifiedBadgeBitmap(px, isPremium = true) }
+  val bitmap = remember(px) { renderVerifiedBadgeBitmap(px, CardinalBadgeKind.YELLOW) }
+  Image(
+    bitmap = bitmap,
+    contentDescription = null,
+    modifier = Modifier.size(size),
+  )
+}
+
+@Composable
+fun PremiumRedBadge(size: Dp = 16.dp) {
+  val px = with(LocalDensity.current) { size.roundToPx().coerceAtLeast(1) }
+  val bitmap = remember(px) { renderVerifiedBadgeBitmap(px, CardinalBadgeKind.RED) }
   Image(
     bitmap = bitmap,
     contentDescription = null,
@@ -250,9 +280,22 @@ fun PremiumYellowBadge(size: Dp = 16.dp) {
 
 val LocalIsChatScrolling = staticCompositionLocalOf<() -> Boolean> { { false } }
 
+object ActiveInlineGifController {
+  private val _activeUrl = MutableStateFlow<String?>(null)
+  val activeUrl: StateFlow<String?> = _activeUrl.asStateFlow()
+
+  fun activate(url: String) {
+    _activeUrl.value = url
+  }
+
+  fun deactivate(url: String) {
+    if (_activeUrl.value == url) _activeUrl.value = null
+  }
+}
+
 private object GifVideoPlayerCoordinator {
   private val maxActive: Int
-    get() = if (CardinalApplication.isLowRamProfile) 1 else 3
+    get() = if (CardinalApplication.effectiveLowRam) 1 else 3
   private val activePlayers = LinkedHashMap<Any, () -> Unit>(8, 0.75f, true)
 
   @Synchronized
@@ -278,6 +321,10 @@ private object GifVideoPlayerCoordinator {
 }
 
 private val avatarRingBitmapCache = LruCache<Long, ImageBitmap>(32)
+
+fun clearAvatarRingBitmapCache() {
+  avatarRingBitmapCache.evictAll()
+}
 
 private fun renderAvatarRingBitmap(
   sizePx: Int,
@@ -317,18 +364,36 @@ private fun renderAvatarRingBitmap(
   return bitmap
 }
 
+private fun avatarDataUriCacheMaxKb(): Int =
+  when {
+    CardinalApplication.effectiveUltraLowEnd -> 1024
+    CardinalApplication.effectiveLowRam -> 1536
+    else -> 3 * 1024
+  }
+
+private fun mediaDataUriCacheMaxKb(): Int =
+  when {
+    CardinalApplication.effectiveUltraLowEnd -> 1536
+    CardinalApplication.effectiveLowRam -> 2560
+    else -> 5 * 1024
+  }
+
 private val avatarDataUriBitmapCache =
-  object : LruCache<String, ImageBitmap>(3 * 1024) {
+  object : LruCache<String, ImageBitmap>(avatarDataUriCacheMaxKb()) {
     override fun sizeOf(key: String, value: ImageBitmap): Int {
-      val kb = ((value.width.toLong() * value.height.toLong() * 4L) / 1024L).toInt()
+      val bpp =
+        if (value.config == androidx.compose.ui.graphics.ImageBitmapConfig.Rgb565) 2L else 4L
+      val kb = ((value.width.toLong() * value.height.toLong() * bpp) / 1024L).toInt()
       return kb.coerceAtLeast(1)
     }
   }
 
 private val mediaDataUriBitmapCache =
-  object : LruCache<String, ImageBitmap>(5 * 1024) {
+  object : LruCache<String, ImageBitmap>(mediaDataUriCacheMaxKb()) {
     override fun sizeOf(key: String, value: ImageBitmap): Int {
-      val kb = ((value.width.toLong() * value.height.toLong() * 4L) / 1024L).toInt()
+      val bpp =
+        if (value.config == androidx.compose.ui.graphics.ImageBitmapConfig.Rgb565) 2L else 4L
+      val kb = ((value.width.toLong() * value.height.toLong() * bpp) / 1024L).toInt()
       return kb.coerceAtLeast(1)
     }
   }
@@ -341,18 +406,24 @@ private fun dataUriCacheFor(maxDim: Int): LruCache<String, ImageBitmap> =
 private fun dataUriCacheKey(url: String, maxDim: Int): String =
   if (maxDim == 128 || maxDim == 512) url else "$maxDim:$url"
 
+fun syncDataUriBitmapCacheLimits() {
+  avatarDataUriBitmapCache.resize(avatarDataUriCacheMaxKb())
+  mediaDataUriBitmapCache.resize(mediaDataUriCacheMaxKb())
+}
+
 fun clearDataUriBitmapCache() {
   avatarDataUriBitmapCache.evictAll()
   mediaDataUriBitmapCache.evictAll()
 }
 
 fun trimDataUriBitmapCache(aggressive: Boolean) {
+  syncDataUriBitmapCacheLimits()
   if (aggressive) {
     mediaDataUriBitmapCache.evictAll()
-    avatarDataUriBitmapCache.trimToSize(1024)
+    avatarDataUriBitmapCache.trimToSize(if (CardinalApplication.effectiveUltraLowEnd) 512 else 1024)
   } else {
-    mediaDataUriBitmapCache.trimToSize(2 * 1024)
-    avatarDataUriBitmapCache.trimToSize(1536)
+    mediaDataUriBitmapCache.trimToSize((mediaDataUriCacheMaxKb() / 2).coerceAtLeast(512))
+    avatarDataUriBitmapCache.trimToSize((avatarDataUriCacheMaxKb() / 2).coerceAtLeast(512))
   }
 }
 
@@ -377,12 +448,15 @@ fun decodeDataUriImageBitmap(
       while (bounds.outWidth / (sampleSize * 2) >= safeMax && bounds.outHeight / (sampleSize * 2) >= safeMax) {
         sampleSize *= 2
       }
+      val isOpaqueJpeg =
+        url.startsWith("data:image/jpeg", ignoreCase = true) ||
+          url.startsWith("data:image/jpg", ignoreCase = true)
       val opts =
         BitmapFactory.Options().apply {
           inSampleSize = sampleSize
           inPreferredConfig =
-            if (safeMax <= 160) android.graphics.Bitmap.Config.ARGB_8888
-            else android.graphics.Bitmap.Config.ARGB_8888
+            if (isOpaqueJpeg && CardinalApplication.effectiveLowRam) Bitmap.Config.RGB_565
+            else Bitmap.Config.ARGB_8888
         }
       val rawBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
       val largest = maxOf(rawBitmap.width, rawBitmap.height)
@@ -525,14 +599,20 @@ fun CardinalAvatar(
     if (needsHeavyLookup) LocalOnMarkHeavyAvatarDownloaded.current else null
   val dataBitmap =
     if (!resolvedUrl.isNullOrBlank() && resolvedUrl.startsWith("data:image/", ignoreCase = true)) {
-      rememberDataUriImageBitmap(resolvedUrl, maxDim = 128)
+      val avatarMaxDim =
+        when {
+          CardinalApplication.effectiveUltraLowEnd -> 72
+          CardinalApplication.effectiveLowRam -> 96
+          else -> 128
+        }
+      rememberDataUriImageBitmap(resolvedUrl, maxDim = avatarMaxDim)
     } else {
       null
     }
   var sessionRequestedHeavyLoad by remember(resolvedUrl) { mutableStateOf(false) }
   val userRequestedHeavyLoad = sessionRequestedHeavyLoad || userRequestedHeavyFromGlobal
   val bgColor = remember(avatarColor) { Formatters.parseHexColor(avatarColor, fallback = VerifiedBlue) }
-  val useFlatLowRamBg = compactListMode && CardinalApplication.isLowRamProfile
+  val useFlatLowRamBg = compactListMode && CardinalApplication.effectiveLowRam
   val avatarBrush =
     if (useFlatLowRamBg) {
       remember(bgColor) { SolidColor(bgColor) }
@@ -636,7 +716,7 @@ fun CardinalAvatar(
         }
     } else if (isSavedMessages) {
       Box(
-        modifier = Modifier.fillMaxSize().clip(CircleShape).background(savedBrush),
+        modifier = Modifier.fillMaxSize().background(savedBrush, CircleShape),
         contentAlignment = Alignment.Center,
       ) {
         Icon(
@@ -674,11 +754,9 @@ fun CardinalAvatar(
           Modifier.align(Alignment.BottomEnd)
             .zIndex(2f)
             .size(dotSize)
-            .clip(CircleShape)
-            .background(onlineBorderColor ?: extColors.listBackground)
+            .background(onlineBorderColor ?: extColors.listBackground, CircleShape)
             .padding(2.dp)
-            .clip(CircleShape)
-            .background(OnlineEmerald)
+            .background(OnlineEmerald, CircleShape)
       )
     }
   }
@@ -735,11 +813,13 @@ private fun CardinalAvatarInner(
         modifier = Modifier.fillMaxSize(),
       )
     } else if (shouldLoadImage && resolvedUrl != null) {
-      val lowRamOrCompact = compactListMode || CardinalApplication.isLowRamProfile
+      val lowRamOrCompact = compactListMode || CardinalApplication.effectiveLowRam
+      val ultraLite = CardinalApplication.effectiveUltraLowEnd
       val decodePx = with(LocalDensity.current) { size.roundToPx().coerceAtLeast(32) }
       val targetPx =
         when {
-          lowRamOrCompact -> decodePx.coerceAtMost(if (CardinalApplication.isLowRamProfile) 96 else 144)
+          ultraLite -> decodePx.coerceAtMost(72)
+          lowRamOrCompact -> decodePx.coerceAtMost(if (CardinalApplication.effectiveLowRam) 96 else 144)
           size <= 64.dp -> 144
           else -> decodePx
         }
@@ -1036,6 +1116,31 @@ fun CardinalTypingDots(
   color: Color = MaterialTheme.colorScheme.primary,
   modifier: Modifier = Modifier,
 ) {
+  if (CardinalApplication.effectiveUltraLowEnd) {
+    var step by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) {
+      while (true) {
+        delay(450L)
+        step = (step + 1) % 3
+      }
+    }
+    Row(
+      modifier = modifier,
+      horizontalArrangement = Arrangement.spacedBy(3.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      repeat(3) { index ->
+        Box(
+          modifier =
+            Modifier.size(5.dp)
+              .clip(CircleShape)
+              .background(if (index == step) color else color.copy(alpha = 0.3f))
+        )
+      }
+    }
+    return
+  }
+
   val transition = rememberInfiniteTransition(label = "typingDots")
   Row(
     modifier = modifier,
@@ -1067,26 +1172,32 @@ fun CardinalTypingDots(
 
 @Composable
 fun ShimmerChatListPlaceholder(count: Int = 6) {
-  val transition = rememberInfiniteTransition(label = "shimmer")
-  val alpha by
-    transition.animateFloat(
-      initialValue = 0.25f,
-      targetValue = 0.65f,
-      animationSpec =
-        infiniteRepeatable(
-          animation = tween(durationMillis = 850, easing = FastOutSlowInEasing),
-          repeatMode = RepeatMode.Reverse,
-        ),
-      label = "shimmerAlpha",
-    )
+  val ultraLite = CardinalApplication.effectiveUltraLowEnd
   val shimmerColor = MaterialTheme.colorScheme.surfaceVariant
-
-  Column(
-    modifier =
+  val containerModifier =
+    if (ultraLite) {
+      Modifier.fillMaxWidth()
+        .padding(horizontal = 16.dp, vertical = 8.dp)
+        .graphicsLayer { this.alpha = 0.45f }
+    } else {
+      val transition = rememberInfiniteTransition(label = "shimmer")
+      val alpha by
+        transition.animateFloat(
+          initialValue = 0.25f,
+          targetValue = 0.65f,
+          animationSpec =
+            infiniteRepeatable(
+              animation = tween(durationMillis = 850, easing = FastOutSlowInEasing),
+              repeatMode = RepeatMode.Reverse,
+            ),
+          label = "shimmerAlpha",
+        )
       Modifier.fillMaxWidth()
         .padding(horizontal = 16.dp, vertical = 8.dp)
         .graphicsLayer { this.alpha = alpha }
-  ) {
+    }
+
+  Column(modifier = containerModifier) {
     repeat(count) {
       Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
@@ -1631,65 +1742,49 @@ fun LinkMediaCard(
   val isVideo = !isFileMode && !isGif && isVideoFile
   val category = remember(media) { CardinalDownloadManager.resolveCategory(media) }
 
-  val downloadedRecord: DownloadedFileRecord?
-  val taskState: DownloadState?
-  val downloadPrefs: DownloadPreferences
-  val isGifSavedState: Boolean
-
-  if (useHoistedState) {
-    val perCardTask by
+  val taskState by
+    if (downloadTaskStateOverride != null) {
+      remember(downloadTaskStateOverride) { mutableStateOf<DownloadState?>(downloadTaskStateOverride) }
+    } else {
       remember(safeMediaUrl, downloadManager) {
         downloadManager.activeTasksFlow.map { it[safeMediaUrl] }.distinctUntilChanged()
-      }.collectAsStateWithLifecycle(initialValue = null)
-    val perCardRecord by
-      remember(safeMediaUrl, downloadManager, downloadedRecordOverride) {
-        if (downloadedRecordOverride != null) {
-          kotlinx.coroutines.flow.flowOf(downloadedRecordOverride)
-        } else {
-          downloadManager.observeRecord(safeMediaUrl)
-        }
-      }.collectAsStateWithLifecycle(
-        initialValue = downloadedRecordOverride ?: downloadManager.getDownloadedRecord(safeMediaUrl)
-      )
-    val perCardGifSaved by
-      remember(safeMediaUrl, app.gifRepository, isGif, isGifSavedOverride) {
-        if (!isGif || isGifSavedOverride != null) {
-          kotlinx.coroutines.flow.flowOf(isGifSavedOverride == true)
-        } else {
-          app.gifRepository.savedGifsFlow
-            .map { list -> list.any { it.url == safeMediaUrl } }
-            .distinctUntilChanged()
-        }
-      }.collectAsStateWithLifecycle(initialValue = isGifSavedOverride == true)
-    downloadedRecord = downloadedRecordOverride ?: perCardRecord
-    taskState = downloadTaskStateOverride ?: perCardTask
-    downloadPrefs = downloadPrefsOverride ?: DownloadPreferences()
-    isGifSavedState = isGifSavedOverride ?: perCardGifSaved
-  } else {
-    val perCardTask by
-      remember(safeMediaUrl, downloadManager) {
-        downloadManager.activeTasksFlow.map { it[safeMediaUrl] }.distinctUntilChanged()
-      }.collectAsStateWithLifecycle(initialValue = null)
-    val perCardRecord by
+      }.collectAsStateWithLifecycle(initialValue = downloadManager.activeTasksFlow.value[safeMediaUrl])
+    }
+  val downloadedRecordState by
+    if (downloadedRecordOverride != null) {
+      remember(downloadedRecordOverride) { mutableStateOf<DownloadedFileRecord?>(downloadedRecordOverride) }
+    } else {
       remember(safeMediaUrl, downloadManager) {
         downloadManager.observeRecord(safeMediaUrl)
       }.collectAsStateWithLifecycle(initialValue = downloadManager.getDownloadedRecord(safeMediaUrl))
-    val prefs by
-      app.repository.prefs.downloadPreferencesFlow.collectAsStateWithLifecycle(
-        initialValue = DownloadPreferences()
-      )
-    val perCardGifSaved by
-      remember(safeMediaUrl, app.gifRepository, isGif) {
-        if (!isGif) kotlinx.coroutines.flow.flowOf(false)
-        else app.gifRepository.savedGifsFlow
-          .map { list -> list.any { it.url == safeMediaUrl } }
-          .distinctUntilChanged()
-      }.collectAsStateWithLifecycle(initialValue = false)
-    downloadedRecord = perCardRecord
-    taskState = perCardTask
-    downloadPrefs = prefs
-    isGifSavedState = perCardGifSaved
-  }
+    }
+  val downloadedRecord = downloadedRecordState
+  val downloadPrefs: DownloadPreferences =
+    if (useHoistedState) {
+      downloadPrefsOverride ?: DownloadPreferences()
+    } else {
+      val prefs by
+        app.repository.prefs.downloadPreferencesFlow.collectAsStateWithLifecycle(
+          initialValue = DownloadPreferences()
+        )
+      prefs
+    }
+  val isGifSavedState: Boolean =
+    if (!isGif) {
+      false
+    } else if (isGifSavedOverride != null) {
+      isGifSavedOverride
+    } else {
+      val saved by
+        remember(safeMediaUrl, app.gifRepository) {
+          app.gifRepository.savedGifsFlow
+            .map { list -> list.any { it.url == safeMediaUrl } }
+            .distinctUntilChanged()
+        }.collectAsStateWithLifecycle(
+          initialValue = app.gifRepository.savedGifsFlow.value.any { it.url == safeMediaUrl }
+        )
+      saved
+    }
 
   val isDownloading = taskState is DownloadState.Downloading
   val downloadingInfo = taskState as? DownloadState.Downloading
@@ -1701,13 +1796,11 @@ fun LinkMediaCard(
         (isImage && (downloadPrefs.autoDownloadImagesWifi || downloadPrefs.autoDownloadMobileData))
     )
   }
-  LaunchedEffect(
-    downloadedRecord?.id,
-    downloadPrefs.autoDownloadImagesWifi,
-    downloadPrefs.autoDownloadMobileData,
-  ) {
-    if (downloadedRecord != null && (isImage || isGif)) isRevealed = true
-    else if (isImage && (downloadPrefs.autoDownloadImagesWifi || downloadPrefs.autoDownloadMobileData)) {
+  if (isImage || isGif) {
+    val shouldAutoReveal =
+      downloadedRecord != null ||
+        (isImage && (downloadPrefs.autoDownloadImagesWifi || downloadPrefs.autoDownloadMobileData))
+    if (shouldAutoReveal && !isRevealed) {
       isRevealed = true
     }
   }
@@ -1756,7 +1849,24 @@ fun LinkMediaCard(
 
     val downloadedGifFile = localFile
     val isDownloaded = downloadedGifFile != null
-    val shouldPlayInline = downloadedGifFile != null && (downloadPrefs.autoPlayGifs || userTappedToPlayGif)
+    val isUltraLite = CardinalApplication.effectiveUltraLowEnd
+    val isLowRam = CardinalApplication.effectiveLowRam
+    val activeInlineGifUrl: String? =
+      if (!isDownloaded || !isLowRam) {
+        null
+      } else {
+        val observed by ActiveInlineGifController.activeUrl.collectAsStateWithLifecycle()
+        observed
+      }
+    val allowedByCoordinator = !isDownloaded || !isLowRam || activeInlineGifUrl == safeMediaUrl
+    val shouldPlayInline =
+      downloadedGifFile != null &&
+        allowedByCoordinator &&
+        if (isUltraLite) {
+          userTappedToPlayGif
+        } else {
+          (downloadPrefs.autoPlayGifs || userTappedToPlayGif)
+        }
 
     Box(
       modifier =
@@ -1770,7 +1880,10 @@ fun LinkMediaCard(
             when {
               isDownloading -> downloadManager.cancelDownload(safeMediaUrl)
               !isDownloaded -> startDownloadAndMaybeOpen(false)
-              !shouldPlayInline -> userTappedToPlayGif = true
+              !shouldPlayInline -> {
+                userTappedToPlayGif = true
+                ActiveInlineGifController.activate(safeMediaUrl)
+              }
               else -> showLightbox = true
             }
           }
@@ -1847,14 +1960,16 @@ fun LinkMediaCard(
             modifier = Modifier.fillMaxWidth().height(190.dp).background(Color(0xFF1A2230)),
             contentAlignment = Alignment.Center,
           ) {
+            val gifPreviewDim = if (CardinalApplication.effectiveUltraLowEnd) 280 else 420
             val frameReq =
-              remember(downloadedGifFile.absolutePath, isVideoGif, context) {
+              remember(downloadedGifFile.absolutePath, isVideoGif, context, gifPreviewDim) {
                 ImageRequest.Builder(context)
                   .data(downloadedGifFile)
                   .apply {
                     if (isVideoGif) videoFrameMillis(0L) else repeatCount(0)
+                    if (CardinalApplication.effectiveLowRam) bitmapConfig(Bitmap.Config.RGB_565)
                   }
-                  .size(coil.size.Size(420, 420))
+                  .size(coil.size.Size(gifPreviewDim, gifPreviewDim))
                   .precision(Precision.INEXACT)
                   .allowHardware(false)
                   .crossfade(false)
@@ -1894,6 +2009,14 @@ fun LinkMediaCard(
         // STATE 3: Downloaded AND (autoPlayGifs || userTappedToPlayGif) — Play inline respecting scroll
         else -> {
           if (isVideoGif) {
+            LaunchedEffect(safeMediaUrl, isLowRam) {
+              if (!isLowRam || activeInlineGifUrl == null) {
+                ActiveInlineGifController.activate(safeMediaUrl)
+              }
+            }
+            DisposableEffect(safeMediaUrl) {
+              onDispose { ActiveInlineGifController.deactivate(safeMediaUrl) }
+            }
             LoopingGifVideoBox(
               sourceUrl = safeMediaUrl,
               localFile = downloadedGifFile,
@@ -2029,7 +2152,13 @@ fun LinkMediaCard(
       var imgLoading by remember(safeMediaUrl) { mutableStateOf(true) }
       var imgError by remember(safeMediaUrl) { mutableStateOf(false) }
       var retryKey by remember(safeMediaUrl) { mutableIntStateOf(0) }
-      val dataBitmap = rememberDataUriImageBitmap(safeMediaUrl, maxDim = 768)
+      val mediaDataMaxDim =
+        when {
+          CardinalApplication.effectiveUltraLowEnd -> 360
+          CardinalApplication.effectiveLowRam -> 512
+          else -> 768
+        }
+      val dataBitmap = rememberDataUriImageBitmap(safeMediaUrl, maxDim = mediaDataMaxDim)
       val density = LocalDensity.current
       var naturalRatio by remember(safeMediaUrl) { mutableFloatStateOf(0f) }
       val resolvedRatio =
@@ -2065,9 +2194,16 @@ fun LinkMediaCard(
             }
           }
         }
-      val mediaCapPx = if (CardinalApplication.isLowRamProfile) 540 else 720
-      val maxWpx = remember(density, mediaCapPx) { with(density) { 264.dp.roundToPx() }.coerceIn(320, mediaCapPx) }
-      val maxHpx = remember(density, mediaCapPx) { with(density) { 310.dp.roundToPx() }.coerceIn(320, mediaCapPx) }
+      val isUltraLiteImg = CardinalApplication.effectiveUltraLowEnd
+      val isLowRamImg = CardinalApplication.effectiveLowRam
+      val mediaCapPx =
+        when {
+          isUltraLiteImg -> 360
+          isLowRamImg -> 540
+          else -> 720
+        }
+      val maxWpx = remember(density, mediaCapPx) { with(density) { 264.dp.roundToPx() }.coerceIn(240, mediaCapPx) }
+      val maxHpx = remember(density, mediaCapPx) { with(density) { 310.dp.roundToPx() }.coerceIn(240, mediaCapPx) }
 
       Box(
         modifier =
@@ -2089,15 +2225,20 @@ fun LinkMediaCard(
         } else {
           val modelData: Any = localFile ?: safeMediaUrl
           val mediaReq =
-            remember(modelData, retryKey, context, maxWpx, maxHpx) {
+            remember(modelData, retryKey, context, maxWpx, maxHpx, isLowRamImg) {
               ImageRequest.Builder(context)
                 .data(modelData)
+                .memoryCacheKey("${modelData}_${maxWpx}x${maxHpx}")
                 .size(coil.size.Size(maxWpx, maxHpx))
                 .scale(coil.size.Scale.FIT)
                 .precision(Precision.INEXACT)
                 .apply {
-                  if (CardinalApplication.isLowRamProfile) crossfade(false)
-                  else crossfade(100)
+                  if (isLowRamImg) {
+                    bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
+                    crossfade(false)
+                  } else {
+                    crossfade(100)
+                  }
                 }
                 .setParameter("retry_key", retryKey)
                 .build()
@@ -2300,16 +2441,32 @@ fun LinkMediaCard(
     // Telegram-style inline video preview frame with VideoFrameDecoder thumbnail & play/download button
     val sizeLabel = Formatters.formatBytes(media.sizeBytes).ifBlank { null }
     val extLabel = media.format?.uppercase()?.takeIf { it.isNotBlank() } ?: "MP4"
-    val skipRemoteVideoThumb = localFile == null && CardinalApplication.isLowRamProfile
+    val ultraLiteVideo = CardinalApplication.effectiveUltraLowEnd
+    val lowRamVideo = CardinalApplication.effectiveLowRam
+    val skipRemoteVideoThumb = localFile == null && lowRamVideo
     val thumbData: Any = localFile ?: safeMediaUrl
     val thumbReq =
-      remember(thumbData, context, skipRemoteVideoThumb) {
+      remember(thumbData, context, skipRemoteVideoThumb, ultraLiteVideo, lowRamVideo) {
         if (skipRemoteVideoThumb) null
         else {
+          val thumbW =
+            when {
+              ultraLiteVideo -> 320
+              lowRamVideo -> 420
+              else -> 560
+            }
+          val thumbH =
+            when {
+              ultraLiteVideo -> 240
+              lowRamVideo -> 320
+              else -> 420
+            }
           ImageRequest.Builder(context)
             .data(thumbData)
             .videoFrameMillis(800L)
+            .size(coil.size.Size(thumbW, thumbH))
             .precision(Precision.INEXACT)
+            .bitmapConfig(if (lowRamVideo) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
             .crossfade(false)
             .build()
         }
@@ -2323,11 +2480,17 @@ fun LinkMediaCard(
           .fillMaxWidth()
           .height(206.dp)
           .clip(RoundedCornerShape(14.dp))
-          .background(
-            Brush.linearGradient(
-              listOf(Color(0xFF141B29), Color(0xFF233044), Color(0xFF111827))
-            )
-          )
+          .let { baseMod ->
+            if (ultraLiteVideo) {
+              baseMod.background(Color(0xFF1A2230))
+            } else {
+              baseMod.background(
+                Brush.linearGradient(
+                  listOf(Color(0xFF141B29), Color(0xFF233044), Color(0xFF111827))
+                )
+              )
+            }
+          }
           .clickable {
             val validLocal = localFile?.takeIf { it.exists() && it.length() > 1024L }
             if (downloadedRecord != null && validLocal == null) {
@@ -2950,13 +3113,17 @@ fun LoopingGifVideoBox(
   ) {
     if (targetFile != null && targetFile.exists() && !loadFailed) {
       if (!mountPlayer) {
+        val gifThumbDim = if (CardinalApplication.effectiveUltraLowEnd) 280 else 420
         val thumbReq =
-          remember(targetFile.absolutePath, context) {
+          remember(targetFile.absolutePath, context, gifThumbDim) {
             ImageRequest.Builder(context)
               .data(targetFile)
               .videoFrameMillis(0L)
-              .size(coil.size.Size(420, 420))
+              .size(coil.size.Size(gifThumbDim, gifThumbDim))
               .precision(Precision.INEXACT)
+              .apply {
+                if (CardinalApplication.effectiveLowRam) bitmapConfig(Bitmap.Config.RGB_565)
+              }
               .crossfade(false)
               .build()
           }
@@ -3142,12 +3309,21 @@ fun CardinalVideoPlayerDialog(
       if (isResolvingLink) {
         null
       } else {
-        val lowRam = CardinalApplication.isLowRamProfile
+        val ultraLitePlayer = CardinalApplication.effectiveUltraLowEnd
+        val lowRam = CardinalApplication.effectiveLowRam
         val loadControl =
           DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-              if (lowRam) 12_000 else 15_000,
-              if (lowRam) 30_000 else 60_000,
+              when {
+                ultraLitePlayer -> 8_000
+                lowRam -> 12_000
+                else -> 15_000
+              },
+              when {
+                ultraLitePlayer -> 20_000
+                lowRam -> 30_000
+                else -> 60_000
+              },
               1_200,
               2_500,
             )
@@ -3690,17 +3866,27 @@ fun MediaLightboxDialog(
             localFile ?: localFilePath?.let { File(it) }?.takeIf { it.exists() }
           }
           val modelData: Any = resolvedLocal ?: url
+          val ultraLiteLb = CardinalApplication.effectiveUltraLowEnd
+          val lowRamLb = CardinalApplication.effectiveLowRam
           val lightboxReq =
-            remember(modelData, isGif, context) {
+            remember(modelData, isGif, context, ultraLiteLb, lowRamLb) {
               ImageRequest.Builder(context)
                 .data(modelData)
                 .apply {
                   if (isGif) {
                     allowHardware(false)
-                    repeatCount(-1)
+                    repeatCount(if (ultraLiteLb) 0 else -1)
+                  }
+                  if (ultraLiteLb) {
+                    size(coil.size.Size(1080, 1080))
+                    precision(Precision.INEXACT)
+                    bitmapConfig(Bitmap.Config.RGB_565)
+                  } else if (lowRamLb) {
+                    size(coil.size.Size(1440, 1440))
+                    precision(Precision.INEXACT)
                   }
                 }
-                .crossfade(if (isGif) 0 else 200)
+                .crossfade(if (isGif || lowRamLb) 0 else 200)
                 .build()
             }
           AsyncImage(
@@ -4122,11 +4308,12 @@ private fun RichTextParagraph(
     }
   val latestAnnotated by rememberUpdatedState(annotated)
 
+  val onTextLayoutCallback = remember(layoutHolder) { { res: TextLayoutResult -> layoutHolder.value = res } }
   val hasDoubleTap = onDoubleTap != null
   Text(
     text = annotated,
     style = baseStyle,
-    onTextLayout = { layoutHolder.value = it },
+    onTextLayout = onTextLayoutCallback,
     modifier =
       // Keyed on text too: an edited message must not keep the old layout/spoiler state.
       modifier.pointerInput(text, hasDoubleTap) {
@@ -4233,6 +4420,10 @@ private data class RichTextCacheKey(
 
 private val RICH_MESSAGE_CACHE = android.util.LruCache<RichTextCacheKey, AnnotatedString>(400)
 
+private val BOLD_SPAN_STYLE = SpanStyle(fontWeight = FontWeight.Bold)
+private val STRIKE_SPAN_STYLE = SpanStyle(textDecoration = TextDecoration.LineThrough)
+private val QUOTE_SKEW_TRANSFORM = TextGeometricTransform(skewX = -0.18f)
+
 private fun buildRichMessageAnnotatedString(
   raw: String,
   revealedSpoilers: Set<Int>,
@@ -4255,11 +4446,17 @@ private fun buildRichMessageAnnotatedString(
   if (cacheKey != null) {
     RICH_MESSAGE_CACHE.get(cacheKey)?.let { return it }
   }
+  val codeSpanStyle = SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg, fontSize = 13.sp)
+  val linkSpanStyle = SpanStyle(color = linkColor, fontWeight = FontWeight.Medium)
+  val linkUnderlineSpanStyle = SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)
   val built = buildAnnotatedString {
-  val lines = if (!raw.contains('\n')) listOf(raw) else raw.split('\n')
+  val hasNewline = raw.indexOf('\n') >= 0
+  val lineCount = if (!hasNewline) 1 else raw.count { it == '\n' } + 1
+  val lines = if (!hasNewline) null else raw.split('\n')
   var spoilerCounter = 0
 
-  lines.forEachIndexed { lineIdx, lineRaw ->
+  for (lineIdx in 0 until lineCount) {
+    val lineRaw = if (lines != null) lines[lineIdx] else raw
     val isQuote = lineRaw.trimStart().startsWith("> ")
     val lineText = if (isQuote) "▎ " + lineRaw.trimStart().removePrefix("> ") else lineRaw
     val quoteStart = length
@@ -4285,30 +4482,18 @@ private fun buildRichMessageAnnotatedString(
         codeBlockInner != null -> {
           val start = length
           append(codeBlockInner.trimEnd('\n'))
-          addStyle(
-            SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg, fontSize = 13.sp),
-            start,
-            length,
-          )
+          addStyle(codeSpanStyle, start, length)
         }
         inlineCodeInner != null -> {
           val start = length
           append(inlineCodeInner)
-          addStyle(
-            SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg, fontSize = 13.sp),
-            start,
-            length,
-          )
+          addStyle(codeSpanStyle, start, length)
         }
         bareInviteCode != null -> {
           val cleanCode = AdTargetParser.trimTrailingPunctuation(bareInviteCode)
           val start = length
           append(Formatters.ltrIsolate(token))
-          addStyle(
-            SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline),
-            start,
-            length,
-          )
+          addStyle(linkUnderlineSpanStyle, start, length)
           addStringAnnotation("INVITE", cleanCode, start, length)
         }
         token.startsWith("http://", ignoreCase = true) ||
@@ -4320,11 +4505,7 @@ private fun buildRichMessageAnnotatedString(
           val trailing = token.removePrefix(cleanUrl)
           val start = length
           append(cleanUrl)
-          addStyle(
-            SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline),
-            start,
-            length,
-          )
+          addStyle(linkUnderlineSpanStyle, start, length)
           val normalizedUrl =
             if (cleanUrl.startsWith("http://", ignoreCase = true) || cleanUrl.startsWith("https://", ignoreCase = true)) {
               cleanUrl
@@ -4367,7 +4548,7 @@ private fun buildRichMessageAnnotatedString(
         boldInner != null -> {
           val start = length
           append(boldInner)
-          addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, length)
+          addStyle(BOLD_SPAN_STYLE, start, length)
         }
         starItalicInner != null -> {
           val start = length
@@ -4382,7 +4563,7 @@ private fun buildRichMessageAnnotatedString(
         strikeInner != null -> {
           val start = length
           append(strikeInner)
-          addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), start, length)
+          addStyle(STRIKE_SPAN_STYLE, start, length)
         }
         mentionUsername != null -> {
           val start = length
@@ -4397,7 +4578,7 @@ private fun buildRichMessageAnnotatedString(
                 background = linkColor.copy(alpha = 0.72f),
               )
             } else {
-              SpanStyle(color = linkColor, fontWeight = FontWeight.Medium)
+              linkSpanStyle
             },
             start,
             length,
@@ -4411,7 +4592,7 @@ private fun buildRichMessageAnnotatedString(
             if (ASCII_ONLY_REGEX.matches(cleanedTag)) Formatters.ltrIsolate("#$cleanedTag")
             else "#$cleanedTag"
           append(display)
-          addStyle(SpanStyle(color = linkColor, fontWeight = FontWeight.Medium), start, length)
+          addStyle(linkSpanStyle, start, length)
           addStringAnnotation("HASHTAG", "#$cleanedTag", start, length)
         }
         else -> append(token)
@@ -4425,14 +4606,14 @@ private fun buildRichMessageAnnotatedString(
       addStyle(
         SpanStyle(
           fontStyle = FontStyle.Italic,
-          textGeometricTransform = TextGeometricTransform(skewX = -0.18f),
+          textGeometricTransform = QUOTE_SKEW_TRANSFORM,
           color = baseColor.copy(alpha = 0.85f),
         ),
         quoteStart,
         length,
       )
     }
-    if (lineIdx < lines.lastIndex) append('\n')
+    if (lineIdx < lineCount - 1) append('\n')
   }
   }
   if (cacheKey != null) {

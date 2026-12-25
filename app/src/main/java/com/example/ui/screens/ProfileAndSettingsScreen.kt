@@ -78,12 +78,14 @@ fun ProfileAndSettingsScreen(
   mainViewModel: MainViewModel,
   onBack: () -> Unit,
   onOpenStarred: () -> Unit = {},
+  onOpenAnimeHome: () -> Unit = {},
 ) {
   val meState by mainViewModel.currentUserFlow.collectAsStateWithLifecycle()
   val me = meState
   val meLiveBadgeState by mainViewModel.meBadgesFlow.collectAsStateWithLifecycle()
   val ownedQuota by mainViewModel.ownedQuotaFlow.collectAsStateWithLifecycle()
   val themeMode by mainViewModel.themeMode.collectAsStateWithLifecycle()
+  val ultraLiteMode by mainViewModel.ultraLiteMode.collectAsStateWithLifecycle()
   val wallpaperKey by mainViewModel.wallpaper.collectAsStateWithLifecycle()
   val messageFontSize by mainViewModel.messageFontSize.collectAsStateWithLifecycle()
   val backgroundSyncEnabled by mainViewModel.backgroundSyncEnabled.collectAsStateWithLifecycle()
@@ -225,7 +227,10 @@ fun ProfileAndSettingsScreen(
       if (!statusMessage.isNullOrBlank()) {
         Surface(
           color = extColors.accentSoft,
-          modifier = Modifier.fillMaxWidth().animateContentSize(),
+          modifier =
+            Modifier.fillMaxWidth().let {
+              if (CardinalApplication.effectiveUltraLowEnd) it else it.animateContentSize()
+            },
         ) {
           Row(
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
@@ -246,7 +251,14 @@ fun ProfileAndSettingsScreen(
 
       AnimatedContent(
         targetState = currentPage,
-        transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(110)) },
+        transitionSpec = {
+          if (CardinalApplication.effectiveUltraLowEnd) {
+            androidx.compose.animation.EnterTransition.None togetherWith
+              androidx.compose.animation.ExitTransition.None
+          } else {
+            fadeIn(tween(140)) togetherWith fadeOut(tween(110))
+          }
+        },
         label = "settingsSubPageTransition",
         modifier = Modifier.fillMaxSize(),
       ) { page ->
@@ -302,8 +314,18 @@ fun ProfileAndSettingsScreen(
                       remember(meIsPremiumYellowRaw, meYellowExpiry) {
                         Formatters.isYellowBadgeActive(meIsPremiumYellowRaw, meYellowExpiry)
                       }
+                    val meRedExpiry = meLiveBadge?.redBadgeExpiresAt ?: me.redBadgeExpiresAt
+                    val meIsPremiumRedRaw =
+                      me.isPremiumRed ||
+                        me.canAccessAnimeHome ||
+                        (meLiveBadge?.isPremiumRed == true) ||
+                        (meLiveBadge?.canAccessAnimeHome == true)
+                    val meIsPremiumRed =
+                      remember(meIsPremiumRedRaw, meRedExpiry) {
+                        Formatters.isRedBadgeActive(meIsPremiumRedRaw, meRedExpiry)
+                      }
                     val meHasVip =
-                      meIsVerifiedBlue || meIsPremiumYellow || me.hasVipOrOfficialBadge()
+                      meIsVerifiedBlue || meIsPremiumYellow || meIsPremiumRed || me.hasVipOrOfficialBadge()
                     val meStatusEmoji =
                       if (meHasVip) (meLiveBadge?.statusEmoji ?: me.statusEmoji)?.takeIf { it.isNotBlank() }
                       else null
@@ -420,6 +442,7 @@ fun ProfileAndSettingsScreen(
                         isVerifiedBlue = meIsVerifiedBlue,
                         isPremiumYellow = meIsPremiumYellow,
                         badgeSize = 18.dp,
+                        isPremiumRed = meIsPremiumRed,
                       )
                       if (meStatusEmoji != null) {
                         Text(
@@ -456,6 +479,77 @@ fun ProfileAndSettingsScreen(
                             color = if (extColors.isDark) PremiumGoldStart else Color(0xFFB45309),
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                          )
+                        }
+                      }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    val redDays =
+                      remember(meRedExpiry, me.redBadgeRemainingSeconds, meLiveBadge?.redBadgeRemainingSeconds) {
+                        Formatters.formatRemainingDays(meRedExpiry)
+                          ?: ((meLiveBadge?.redBadgeRemainingSeconds ?: me.redBadgeRemainingSeconds)
+                            .takeIf { it > 0L }
+                            ?.let { ((it + 86399L) / 86400L).toInt() })
+                      }
+                    Surface(
+                      modifier = Modifier.fillMaxWidth().testTag("profile_red_badge_card"),
+                      shape = RoundedCornerShape(16.dp),
+                      color =
+                        if (meIsPremiumRed) PremiumRedMid.copy(alpha = if (extColors.isDark) 0.18f else 0.10f)
+                        else extColors.groupedBackground.copy(alpha = if (extColors.isDark) 0.55f else 0.85f),
+                      border =
+                        BorderStroke(
+                          1.dp,
+                          if (meIsPremiumRed) PremiumRedStart.copy(alpha = 0.45f)
+                          else extColors.cardBorder.copy(alpha = 0.6f),
+                        ),
+                    ) {
+                      Column(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                      ) {
+                        Row(
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                          PremiumRedBadge(size = 28.dp)
+                          Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                              text = "اشتراک تیک قرمز کاردینال",
+                              style = MaterialTheme.typography.titleSmall,
+                              fontWeight = FontWeight.Bold,
+                              color = extColors.textPrimary,
+                            )
+                            Text(
+                              text =
+                                when {
+                                  meIsPremiumRed && redDays != null && redDays > 0 ->
+                                    "فعال • ${Formatters.formatInt(redDays)} روز باقی‌مانده"
+                                  meIsPremiumRed -> "فعال • دسترسی نامحدود به بخش خانه"
+                                  else -> "برای دسترسی به بخش خانه (انیمه) فعال نیست"
+                                },
+                              style = MaterialTheme.typography.labelSmall,
+                              color =
+                                if (meIsPremiumRed) {
+                                  if (extColors.isDark) PremiumRedStart else PremiumRedEnd
+                                } else extColors.textSecondary,
+                            )
+                          }
+                        }
+                        Button(
+                          onClick = onOpenAnimeHome,
+                          shape = RoundedCornerShape(12.dp),
+                          colors =
+                            ButtonDefaults.buttonColors(
+                              containerColor = PremiumRedMid,
+                              contentColor = Color.White,
+                            ),
+                          modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("profile_open_anime_home_button"),
+                        ) {
+                          Text(
+                            text = "ورود به بخش خانه",
+                            fontWeight = FontWeight.Bold,
                           )
                         }
                       }
@@ -1034,6 +1128,40 @@ fun ProfileAndSettingsScreen(
                             )
                           }
                         }
+                      }
+                    }
+
+                    HorizontalDivider(color = extColors.cardBorder.copy(alpha = 0.45f))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Text(
+                        text = "حالت فوق‌سبک (مخصوص گوشی‌های ضعیف)",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = extColors.textPrimary,
+                      )
+                      Text(
+                        text = "حذف انیمیشن‌ها و الگوهای سنگین، کاهش مصرف رم و روان‌تر شدن اسکرول در گوشی‌های ضعیف.",
+                        fontSize = 11.5.sp,
+                        color = extColors.textSecondary,
+                      )
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                      ) {
+                        listOf(
+                            "auto" to "خودکار",
+                            "on" to "روشن",
+                            "off" to "خاموش",
+                          )
+                          .forEach { (modeKey, label) ->
+                            SegmentedOptionChip(
+                              label = label,
+                              selected = ultraLiteMode == modeKey,
+                              onClick = { mainViewModel.setUltraLiteMode(modeKey) },
+                              modifier = Modifier.weight(1f).testTag("ultra_lite_mode_$modeKey"),
+                            )
+                          }
                       }
                     }
 

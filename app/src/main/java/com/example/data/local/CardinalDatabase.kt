@@ -36,6 +36,7 @@ abstract class CardinalDatabase : RoomDatabase() {
                 CardinalDatabase::class.java,
                 "cardinal_cache.db",
               )
+              .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
               .fallbackToDestructiveMigration(dropAllTables = true)
               .build()
               .also { instance = it }

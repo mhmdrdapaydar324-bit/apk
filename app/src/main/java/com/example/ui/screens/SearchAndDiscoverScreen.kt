@@ -328,6 +328,7 @@ fun SearchAndDiscoverScreen(
                     isVerifiedBlue = user.isVerifiedBlue,
                     isPremiumYellow = user.isPremiumYellow,
                     badgeSize = 15.dp,
+                    isPremiumRed = Formatters.isRedBadgeActive(user.isPremiumRed || user.canAccessAnimeHome, user.redBadgeExpiresAt),
                   )
                 }
                 Text(
