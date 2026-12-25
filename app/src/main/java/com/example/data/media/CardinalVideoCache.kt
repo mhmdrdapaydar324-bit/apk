@@ -18,13 +18,42 @@ import com.example.CardinalApplication
 import java.io.EOFException
 import java.io.File
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+import okhttp3.ConnectionPool
+import okhttp3.Dns
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.internal.http2.StreamResetException
 
 /**
- * Shared Media3 LRU stream cache backed by OkHttp so remote videos start instantly
- * and support HTTP Range seeking without waiting for a full download.
+ * Prefers IPv4 addresses before IPv6 so mobile networks with broken AAAA routes
+ * connect immediately instead of stalling 20-30s on unreachable IPv6 addresses.
+ * IPv6 addresses are retained at the end so IPv6-only networks continue to work.
+ */
+object Ipv4FirstDns : Dns {
+  override fun lookup(hostname: String): List<InetAddress> {
+    val addresses = Dns.SYSTEM.lookup(hostname)
+    if (addresses.size <= 1) return addresses
+    val v4 = ArrayList<InetAddress>(addresses.size)
+    val v6 = ArrayList<InetAddress>(addresses.size)
+    for (addr in addresses) {
+      if (addr is Inet4Address) v4.add(addr) else v6.add(addr)
+    }
+    if (v4.isEmpty() || v6.isEmpty()) return addresses
+    v4.addAll(v6)
+    return v4
+  }
+}
+
+/**
+ * Shared Media3 LRU stream cache backed by a hardened HTTP/1.1 + IPv4-first OkHttp client
+ * so remote videos start cleanly and survive slow CDNs without HTTP/2 PROTOCOL_ERROR stalls.
  */
 @OptIn(UnstableApi::class)
 object CardinalVideoCache {
@@ -38,7 +67,6 @@ object CardinalVideoCache {
     mapOf(
       "Accept" to "*/*",
       "Accept-Encoding" to "identity",
-      "Connection" to "keep-alive",
     )
 
   private val lock = Any()
@@ -55,9 +83,12 @@ object CardinalVideoCache {
       val built =
         baseClient
           .newBuilder()
-          .connectTimeout(75, TimeUnit.SECONDS)
-          .readTimeout(120, TimeUnit.SECONDS)
-          .writeTimeout(60, TimeUnit.SECONDS)
+          .dns(Ipv4FirstDns)
+          .protocols(listOf(Protocol.HTTP_1_1))
+          .connectionPool(ConnectionPool(4, 90, TimeUnit.SECONDS))
+          .connectTimeout(90, TimeUnit.SECONDS)
+          .readTimeout(180, TimeUnit.SECONDS)
+          .writeTimeout(90, TimeUnit.SECONDS)
           .callTimeout(0, TimeUnit.SECONDS)
           .retryOnConnectionFailure(true)
           .followRedirects(true)
@@ -66,6 +97,12 @@ object CardinalVideoCache {
       streamOkHttpClient = built
       return built
     }
+  }
+
+  fun getVideoOkHttpClient(context: Context): OkHttpClient {
+    streamOkHttpClient?.let { return it }
+    val app = context.applicationContext as CardinalApplication
+    return createVideoStreamHttpClient(app.sharedOkHttpClient)
   }
 
   fun getCache(context: Context): SimpleCache {
@@ -86,14 +123,23 @@ object CardinalVideoCache {
   private fun buildOkHttpUpstream(
     okHttpClient: OkHttpClient,
     referer: String? = null,
+    includeOrigin: Boolean = true,
+    stripAcceptEncoding: Boolean = false,
   ): OkHttpDataSource.Factory {
     val headers =
-      if (referer.isNullOrBlank()) {
+      if (referer.isNullOrBlank() && !stripAcceptEncoding) {
         STREAM_HEADERS
       } else {
         val mutable = STREAM_HEADERS.toMutableMap()
-        mutable["Referer"] = referer
-        HtmlVideoUrlResolver.originForUrl(referer)?.let { mutable["Origin"] = it }
+        if (stripAcceptEncoding) {
+          mutable.remove("Accept-Encoding")
+        }
+        if (!referer.isNullOrBlank()) {
+          mutable["Referer"] = referer
+          if (includeOrigin) {
+            HtmlVideoUrlResolver.originForUrl(referer)?.let { mutable["Origin"] = it }
+          }
+        }
         mutable
       }
     return OkHttpDataSource.Factory(createVideoStreamHttpClient(okHttpClient))
@@ -105,10 +151,19 @@ object CardinalVideoCache {
     context: Context,
     okHttpClient: OkHttpClient,
     referer: String? = null,
+    includeOrigin: Boolean = true,
+    stripAcceptEncoding: Boolean = false,
   ): DataSource.Factory {
     return CacheDataSource.Factory()
       .setCache(getCache(context))
-      .setUpstreamDataSourceFactory(buildOkHttpUpstream(okHttpClient, referer))
+      .setUpstreamDataSourceFactory(
+        buildOkHttpUpstream(
+          okHttpClient = okHttpClient,
+          referer = referer,
+          includeOrigin = includeOrigin,
+          stripAcceptEncoding = stripAcceptEncoding,
+        )
+      )
       .setCacheReadDataSourceFactory(FileDataSource.Factory())
       .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
   }
@@ -116,36 +171,45 @@ object CardinalVideoCache {
   fun createDirectDataSourceFactory(
     okHttpClient: OkHttpClient,
     referer: String? = null,
+    includeOrigin: Boolean = true,
+    stripAcceptEncoding: Boolean = false,
   ): DataSource.Factory =
-    buildOkHttpUpstream(okHttpClient, referer)
+    buildOkHttpUpstream(
+      okHttpClient = okHttpClient,
+      referer = referer,
+      includeOrigin = includeOrigin,
+      stripAcceptEncoding = stripAcceptEncoding,
+    )
 
-  class SlowServerLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(10) {
+  class SlowServerLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(12) {
     override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
       val ex = loadErrorInfo.exception
       val errorCount = loadErrorInfo.errorCount
       if (ex is HttpDataSource.InvalidResponseCodeException) {
         return when (ex.responseCode) {
-          401, 403, 404, 410 -> {
-            if (errorCount >= 2) C.TIME_UNSET else minOf(2000L, 1000L * errorCount)
-          }
+          401, 403, 404, 410 -> C.TIME_UNSET
           408, 429, 500, 502, 503, 504 -> {
-            if (errorCount > 10) C.TIME_UNSET else minOf(6500L, 1200L * errorCount)
+            if (errorCount > 12) C.TIME_UNSET else minOf(8_000L, 800L * errorCount)
           }
           else -> super.getRetryDelayMsFor(loadErrorInfo)
         }
       }
       if (
         ex is SocketTimeoutException ||
+          ex is ConnectException ||
+          ex is UnknownHostException ||
           ex is EOFException ||
+          ex is InterruptedIOException ||
+          ex is StreamResetException ||
           ex is HttpDataSource.HttpDataSourceException ||
           ex is IOException
       ) {
-        return if (errorCount > 10) C.TIME_UNSET else minOf(6500L, 1200L * errorCount)
+        return if (errorCount > 12) C.TIME_UNSET else minOf(8_000L, 800L * errorCount)
       }
       return super.getRetryDelayMsFor(loadErrorInfo)
     }
 
-    override fun getMinimumLoadableRetryCount(dataType: Int): Int = 10
+    override fun getMinimumLoadableRetryCount(dataType: Int): Int = 12
   }
 
   fun streamCacheSizeBytes(context: Context): Long {

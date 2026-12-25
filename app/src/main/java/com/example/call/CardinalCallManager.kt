@@ -60,6 +60,7 @@ import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoCodecInfo
 import org.webrtc.VideoDecoder
 import org.webrtc.VideoDecoderFactory
+import org.webrtc.VideoDecoderFallback
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 
@@ -122,6 +123,9 @@ class CardinalCallManager(
 
   private val _state = MutableStateFlow(ActiveCallUiState())
   val state: StateFlow<ActiveCallUiState> = _state.asStateFlow()
+
+  private val _durationSec = MutableStateFlow(0L)
+  val durationSec: StateFlow<Long> = _durationSec.asStateFlow()
 
   private var eglBaseInstance: EglBase? = null
   private var factory: PeerConnectionFactory? = null
@@ -362,6 +366,7 @@ class CardinalCallManager(
     }
     cleanupWebRtcAndAudio()
     CardinalCallService.stop(appContext)
+    _durationSec.value = 0L
     _state.update {
       ActiveCallUiState(
         phase = CallPhase.IDLE,
@@ -502,6 +507,7 @@ class CardinalCallManager(
     stopRingtone()
     cleanupWebRtcAndAudio()
     CardinalCallService.stop(appContext)
+    _durationSec.value = 0L
     _state.update {
       ActiveCallUiState(
         phase = CallPhase.IDLE,
@@ -675,22 +681,39 @@ class CardinalCallManager(
         _state.update { it.copy(localVideoTrackVersion = it.localVideoTrackVersion + 1) }
       }
       if (!isVideoCapturing) {
-        cameraCapturer?.startCapture(640, 480, 24)
+        if (com.example.CardinalApplication.isLowRamProfile) {
+          cameraCapturer?.startCapture(480, 360, 20)
+        } else {
+          cameraCapturer?.startCapture(640, 480, 24)
+        }
         isVideoCapturing = true
       }
       localVideoTrack?.setEnabled(true)
       // Attach to existing peer connections (upgrade RECV_ONLY video transceiver when present)
       val vTrack = localVideoTrack
       if (vTrack != null) {
-        peerConnections.values.forEach { pc ->
+        var remoteVideoUpdated = false
+        peerConnections.forEach { (peerId, pc) ->
           val videoTransceiver =
             pc.transceivers.firstOrNull {
               it.mediaType == org.webrtc.MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
             }
           if (videoTransceiver != null) {
             runCatching {
-              videoTransceiver.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
-              videoTransceiver.sender.setTrack(vTrack, false)
+              val receiverTrack = videoTransceiver.receiver.track()
+              if (receiverTrack is VideoTrack) {
+                receiverTrack.setEnabled(true)
+                if (remoteVideoTracks[peerId] !== receiverTrack) {
+                  remoteVideoTracks[peerId] = receiverTrack
+                  remoteVideoUpdated = true
+                }
+              }
+              if (videoTransceiver.sender.track() !== vTrack) {
+                videoTransceiver.sender.setTrack(vTrack, false)
+              }
+              if (videoTransceiver.direction != RtpTransceiver.RtpTransceiverDirection.SEND_RECV) {
+                videoTransceiver.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
+              }
             }
           } else {
             val alreadyHasVideo = pc.senders.any { it.track()?.kind() == "video" }
@@ -698,6 +721,9 @@ class CardinalCallManager(
               pc.addTrack(vTrack, listOf("ARDAMS"))
             }
           }
+        }
+        if (remoteVideoUpdated) {
+          _state.update { it.copy(remoteVideoTracksVersion = it.remoteVideoTracksVersion + 1) }
         }
       }
     }.onFailure { t ->
@@ -735,6 +761,7 @@ class CardinalCallManager(
                 timerJob = null
                 cleanupWebRtcAndAudio()
                 CardinalCallService.stop(appContext)
+                _durationSec.value = 0L
                 _state.update {
                   ActiveCallUiState(
                     phase = CallPhase.IDLE,
@@ -1044,21 +1071,33 @@ class CardinalCallManager(
       val mediaType = runCatching { tr.mediaType }.getOrNull() ?: continue
       if (mediaType == org.webrtc.MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO) {
         if (receiveOnly) {
-          runCatching { tr.direction = RtpTransceiver.RtpTransceiverDirection.RECV_ONLY }
+          if (tr.direction != RtpTransceiver.RtpTransceiverDirection.RECV_ONLY) {
+            runCatching { tr.direction = RtpTransceiver.RtpTransceiverDirection.RECV_ONLY }
+          }
         } else {
           val aTrack = localAudioTrack
           if (aTrack != null) {
-            runCatching { tr.sender.setTrack(aTrack, false) }
-            runCatching { tr.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV }
+            if (tr.sender.track() !== aTrack) {
+              runCatching { tr.sender.setTrack(aTrack, false) }
+            }
+            if (tr.direction != RtpTransceiver.RtpTransceiverDirection.SEND_RECV) {
+              runCatching { tr.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV }
+            }
           }
         }
       } else if (mediaType == org.webrtc.MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO) {
         val vTrack = localVideoTrack
         if (!receiveOnly && _state.value.isVideoOn && vTrack != null) {
-          runCatching { tr.sender.setTrack(vTrack, false) }
-          runCatching { tr.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV }
+          if (tr.sender.track() !== vTrack) {
+            runCatching { tr.sender.setTrack(vTrack, false) }
+          }
+          if (tr.direction != RtpTransceiver.RtpTransceiverDirection.SEND_RECV) {
+            runCatching { tr.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV }
+          }
         } else {
-          runCatching { tr.direction = RtpTransceiver.RtpTransceiverDirection.RECV_ONLY }
+          if (tr.direction != RtpTransceiver.RtpTransceiverDirection.RECV_ONLY) {
+            runCatching { tr.direction = RtpTransceiver.RtpTransceiverDirection.RECV_ONLY }
+          }
         }
       }
     }
@@ -1081,19 +1120,20 @@ class CardinalCallManager(
     private val swFactory = SoftwareVideoDecoderFactory()
 
     override fun createDecoder(codecInfo: VideoCodecInfo): VideoDecoder? {
-      // Prefer libvpx software VP8 decoder first to avoid OEM HW VP8 surface black-frame flickering
-      if (codecInfo.name.equals("VP8", ignoreCase = true)) {
-        val sw = runCatching { swFactory.createDecoder(codecInfo) }.getOrNull()
-        if (sw != null) return sw
-        return runCatching { hwFactory.createDecoder(codecInfo) }.getOrNull()
-      }
       if (codecInfo.name.equals("H264", ignoreCase = true) && isH264HighProfile(codecInfo)) {
-        val sw = runCatching { swFactory.createDecoder(codecInfo) }.getOrNull()
-        if (sw != null) return sw
+        return runCatching { swFactory.createDecoder(codecInfo) }.getOrNull()
       }
       val hw = runCatching { hwFactory.createDecoder(codecInfo) }.getOrNull()
-      if (hw != null) return hw
-      return runCatching { swFactory.createDecoder(codecInfo) }.getOrNull()
+      val sw = runCatching { swFactory.createDecoder(codecInfo) }.getOrNull()
+      if (
+        hw != null &&
+          sw != null &&
+          (codecInfo.name.equals("VP8", ignoreCase = true) ||
+            codecInfo.name.equals("H264", ignoreCase = true))
+      ) {
+        return VideoDecoderFallback(sw, hw)
+      }
+      return hw ?: sw
     }
 
     override fun getSupportedCodecs(): Array<VideoCodecInfo> {
@@ -1106,11 +1146,12 @@ class CardinalCallManager(
         val key = "${codec.name.uppercase()}:${codec.params["profile-level-id"] ?: ""}"
         if (seen.add(key)) combined.add(codec)
       }
-      swCodecs.filter { it.name.equals("VP8", ignoreCase = true) }.forEach(::addFiltered)
       hwCodecs.filter { it.name.equals("VP8", ignoreCase = true) }.forEach(::addFiltered)
+      swCodecs.filter { it.name.equals("VP8", ignoreCase = true) }.forEach(::addFiltered)
       hwCodecs.filter { it.name.equals("H264", ignoreCase = true) }.forEach(::addFiltered)
-      swCodecs.filter { !it.name.equals("VP8", ignoreCase = true) }.forEach(::addFiltered)
+      swCodecs.filter { it.name.equals("H264", ignoreCase = true) }.forEach(::addFiltered)
       hwCodecs.forEach(::addFiltered)
+      swCodecs.forEach(::addFiltered)
       return combined.toTypedArray()
     }
 
@@ -1296,6 +1337,20 @@ class CardinalCallManager(
           object : SimpleSdpObserver() {
             override fun onSetSuccess() {
               drainPendingIce(peerId, pc)
+              var remoteVideoUpdated = false
+              runCatching { pc.transceivers }.getOrDefault(emptyList()).forEach { tr ->
+                val receiverTrack = runCatching { tr.receiver.track() }.getOrNull()
+                if (receiverTrack is VideoTrack) {
+                  runCatching { receiverTrack.setEnabled(true) }
+                  if (remoteVideoTracks[peerId] !== receiverTrack) {
+                    remoteVideoTracks[peerId] = receiverTrack
+                    remoteVideoUpdated = true
+                  }
+                }
+              }
+              if (remoteVideoUpdated) {
+                _state.update { it.copy(remoteVideoTracksVersion = it.remoteVideoTracksVersion + 1) }
+              }
             }
           },
           remoteDesc,
@@ -1362,12 +1417,13 @@ class CardinalCallManager(
 
   private fun startDurationTimer() {
     timerJob?.cancel()
+    _durationSec.value = 0L
     timerJob =
       scope.launch {
         while (isActive && _state.value.isInCall) {
           delay(1000L)
           if (_state.value.phase == CallPhase.ACTIVE) {
-            _state.update { it.copy(durationSec = it.durationSec + 1L) }
+            _durationSec.value += 1L
           }
         }
       }

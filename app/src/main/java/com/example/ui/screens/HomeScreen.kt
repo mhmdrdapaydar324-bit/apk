@@ -1049,7 +1049,7 @@ fun HomeScreen(
                 val chatListState = rememberLazyListState(
                   prefetchStrategy = remember {
                     LazyListPrefetchStrategy(
-                      nestedPrefetchItemCount = if (CardinalApplication.isLowRamProfile) 1 else 2
+                      nestedPrefetchItemCount = if (CardinalApplication.isLowRamProfile) 0 else 2
                     )
                   }
                 )
@@ -1076,10 +1076,10 @@ fun HomeScreen(
                     }
                   }
 
-                  items(
+                    items(
                     items = pageChats,
                     key = { "${pageItem.stableId}_${it.id}" },
-                    contentType = { it.type },
+                    contentType = { "chat_row" },
                   ) { chat ->
                     val typing = rowMeta.typingByChat[chat.id] ?: chat.typingUsers.orEmpty()
                     val peerOnline =

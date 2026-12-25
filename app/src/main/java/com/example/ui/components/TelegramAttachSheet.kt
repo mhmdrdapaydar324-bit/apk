@@ -120,6 +120,8 @@ fun TelegramStyleAttachSheet(
 
   // Camera capture temp URI
   var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+  var editingPhotoUri by remember { mutableStateOf<Uri?>(null) }
+  var sendAfterEdit by remember { mutableStateOf(false) }
 
   // File tab state
   var selectedFileInfo by remember { mutableStateOf<SelectedLocalFileInfo?>(null) }
@@ -187,7 +189,11 @@ fun TelegramStyleAttachSheet(
             val existingIds = galleryItems.mapTo(HashSet(galleryItems.size + page.items.size)) { it.id }
             val fresh = page.items.filter { it.id !in existingIds }
             if (fresh.isNotEmpty()) {
-              galleryItems = galleryItems + fresh
+              galleryItems =
+                (galleryItems + fresh).sortedWith(
+                  compareByDescending<DeviceVisualMediaItem> { it.dateAddedSec }
+                    .thenByDescending { it.id }
+                )
             }
             nextImageOffset = page.nextImageOffset
             nextVideoOffset = page.nextVideoOffset
@@ -222,8 +228,9 @@ fun TelegramStyleAttachSheet(
       val captured = pendingCameraUri
       pendingCameraUri = null
       if (saved && captured != null) {
-        onDismiss()
-        onEnqueueUploads(listOf(captured), "", false, false, isSilent)
+        selectedGalleryUris = listOf(captured)
+        sendAfterEdit = true
+        editingPhotoUri = captured
       }
     }
 
@@ -1085,13 +1092,36 @@ fun TelegramStyleAttachSheet(
             sendGalleryAsGif = false
           }
         }
+        val firstSelectedImageUri =
+          remember(selectedGalleryUris, galleryItems, context) {
+            val byUri = galleryItems.associateBy { it.uri }
+            selectedGalleryUris.firstOrNull { uri ->
+              val item = byUri[uri]
+              if (item != null) {
+                !item.isVideo
+              } else {
+                val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull().orEmpty()
+                mime.startsWith("image/", ignoreCase = true) ||
+                  uri.path?.endsWith(".jpg", ignoreCase = true) == true ||
+                  uri.path?.endsWith(".jpeg", ignoreCase = true) == true ||
+                  uri.path?.endsWith(".png", ignoreCase = true) == true
+              }
+            }
+          }
         GallerySendSelectionBar(
           selectedCount = selectedGalleryUris.size,
           caption = galleryCaption,
           isSilent = isSilent,
           sendAsFile = sendGalleryAsFile,
+          canEditPhoto = !sendGalleryAsFile && firstSelectedImageUri != null,
           canSendAsGif = canSendSelectionAsGif,
           sendAsGif = sendGalleryAsGif && canSendSelectionAsGif,
+          onEditPhotoClick = {
+            if (firstSelectedImageUri != null) {
+              sendAfterEdit = false
+              editingPhotoUri = firstSelectedImageUri
+            }
+          },
           onToggleSilent = { isSilent = !isSilent },
           onToggleSendAsFile = {
             val next = !sendGalleryAsFile
@@ -1134,6 +1164,28 @@ fun TelegramStyleAttachSheet(
           },
         )
       }
+      editingPhotoUri?.let { targetUri ->
+        CardinalPhotoEditorDialog(
+          imageUri = targetUri,
+          saveButtonLabel = if (sendAfterEdit) "ارسال" else "ذخیره",
+          onDismiss = {
+            editingPhotoUri = null
+            sendAfterEdit = false
+          },
+          onSaveEdited = { editedUri ->
+            val shouldSendNow = sendAfterEdit
+            editingPhotoUri = null
+            sendAfterEdit = false
+            if (shouldSendNow) {
+              onDismiss()
+              onEnqueueUploads(listOf(editedUri), "", false, false, isSilent)
+            } else {
+              selectedGalleryUris =
+                selectedGalleryUris.map { if (it == targetUri) editedUri else it }
+            }
+          },
+        )
+      }
     }
   }
 }
@@ -1144,8 +1196,10 @@ private fun GallerySendSelectionBar(
   caption: String,
   isSilent: Boolean,
   sendAsFile: Boolean,
+  canEditPhoto: Boolean,
   canSendAsGif: Boolean,
   sendAsGif: Boolean,
+  onEditPhotoClick: () -> Unit,
   onToggleSilent: () -> Unit,
   onToggleSendAsFile: () -> Unit,
   onToggleSendAsGif: () -> Unit,
@@ -1164,6 +1218,21 @@ private fun GallerySendSelectionBar(
       horizontalArrangement = Arrangement.spacedBy(8.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
+      if (canEditPhoto) {
+        FilterChip(
+          selected = false,
+          onClick = onEditPhotoClick,
+          label = { Text("ویرایش عکس", fontSize = 11.sp) },
+          leadingIcon = {
+            Icon(
+              imageVector = Icons.Rounded.Edit,
+              contentDescription = null,
+              modifier = Modifier.size(15.dp),
+            )
+          },
+          modifier = Modifier.testTag("attach_edit_photo_chip"),
+        )
+      }
       FilterChip(
         selected = sendAsFile,
         onClick = onToggleSendAsFile,

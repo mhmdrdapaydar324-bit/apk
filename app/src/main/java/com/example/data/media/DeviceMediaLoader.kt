@@ -126,6 +126,8 @@ object DeviceMediaLoader {
     var moreImagesInStore = false
     var moreVideosInStore = false
 
+    fun normalizeEpochSec(raw: Long): Long = if (raw > 100_000_000_000L) raw / 1000L else raw
+
     fun queryMediaPageCursor(
       collection: Uri,
       projection: Array<String>,
@@ -165,6 +167,7 @@ object DeviceMediaLoader {
           add(MediaStore.Images.Media.MIME_TYPE)
           add(MediaStore.Images.Media.SIZE)
           add(MediaStore.Images.Media.DATE_ADDED)
+          add(MediaStore.Images.Media.DATE_MODIFIED)
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             add(MediaStore.Images.Media.IS_PENDING)
           }
@@ -182,6 +185,7 @@ object DeviceMediaLoader {
           val mimeCol = cursor.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
           val sizeCol = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
           val dateCol = cursor.getColumnIndex(MediaStore.Images.Media.DATE_ADDED)
+          val modCol = cursor.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
           val pendingCol =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
               cursor.getColumnIndex(MediaStore.Images.Media.IS_PENDING)
@@ -210,6 +214,8 @@ object DeviceMediaLoader {
               val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else "image_$id.jpg"
               val mime = if (mimeCol >= 0) cursor.getString(mimeCol).orEmpty() else "image/jpeg"
               val dateAdded = if (dateCol >= 0) cursor.getLong(dateCol) else 0L
+              val dateMod = if (modCol >= 0) cursor.getLong(modCol) else 0L
+              val effDateSec = normalizeEpochSec(if (dateAdded > 0L) dateAdded else dateMod)
               images.add(
                 DeviceVisualMediaItem(
                   id = id,
@@ -217,7 +223,7 @@ object DeviceMediaLoader {
                   displayName = name.ifBlank { "image_$id.jpg" },
                   mimeType = mime.ifBlank { "image/jpeg" },
                   sizeBytes = size,
-                  dateAddedSec = dateAdded,
+                  dateAddedSec = effDateSec,
                   isVideo = false,
                   durationMs = 0L,
                 )
@@ -236,6 +242,7 @@ object DeviceMediaLoader {
           add(MediaStore.Video.Media.MIME_TYPE)
           add(MediaStore.Video.Media.SIZE)
           add(MediaStore.Video.Media.DATE_ADDED)
+          add(MediaStore.Video.Media.DATE_MODIFIED)
           add(MediaStore.Video.Media.DURATION)
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             add(MediaStore.Video.Media.IS_PENDING)
@@ -254,6 +261,7 @@ object DeviceMediaLoader {
           val mimeCol = cursor.getColumnIndex(MediaStore.Video.Media.MIME_TYPE)
           val sizeCol = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
           val dateCol = cursor.getColumnIndex(MediaStore.Video.Media.DATE_ADDED)
+          val modCol = cursor.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
           val durCol = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
           val pendingCol =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -283,6 +291,8 @@ object DeviceMediaLoader {
               val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else "video_$id.mp4"
               val mime = if (mimeCol >= 0) cursor.getString(mimeCol).orEmpty() else "video/mp4"
               val dateAdded = if (dateCol >= 0) cursor.getLong(dateCol) else 0L
+              val dateMod = if (modCol >= 0) cursor.getLong(modCol) else 0L
+              val effDateSec = normalizeEpochSec(if (dateAdded > 0L) dateAdded else dateMod)
               val duration = if (durCol >= 0) cursor.getLong(durCol) else 0L
               videos.add(
                 DeviceVisualMediaItem(
@@ -291,7 +301,7 @@ object DeviceMediaLoader {
                   displayName = name.ifBlank { "video_$id.mp4" },
                   mimeType = mime.ifBlank { "video/mp4" },
                   sizeBytes = size,
-                  dateAddedSec = dateAdded,
+                  dateAddedSec = effDateSec,
                   isVideo = true,
                   durationMs = duration.coerceAtLeast(0L),
                 )
@@ -301,6 +311,10 @@ object DeviceMediaLoader {
           }
         }
     }
+
+    // Ensure both lists are sorted descending on normalized epoch seconds before interleaving
+    images.sortByDescending { it.dateAddedSec }
+    videos.sortByDescending { it.dateAddedSec }
 
     // Two-way merge sorted by dateAddedSec DESC so next offsets advance strictly by emitted rows
     val merged = ArrayList<DeviceVisualMediaItem>(pageSize)

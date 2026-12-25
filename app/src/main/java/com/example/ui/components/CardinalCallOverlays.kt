@@ -1,10 +1,8 @@
 package com.example.ui.components
 
-import android.graphics.Matrix
-import android.graphics.SurfaceTexture
-import android.os.Handler
-import android.os.Looper
-import android.view.TextureView
+import android.graphics.Outline
+import android.view.View
+import android.view.ViewOutlineProvider
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -58,6 +56,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -69,20 +68,23 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.call.ActiveCallUiState
 import com.example.call.CallPhase
 import com.example.data.model.CallParticipantDto
 import com.example.data.model.CallSummaryDto
+import kotlinx.coroutines.flow.StateFlow
+import android.os.SystemClock
 import org.webrtc.EglBase
-import org.webrtc.EglRenderer
-import org.webrtc.GlRectDrawer
 import org.webrtc.RendererCommon
+import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
 import org.webrtc.VideoTrack
@@ -162,6 +164,7 @@ fun MiniCallBar(
   onExpand: () -> Unit,
   onToggleMute: () -> Unit,
   onHangup: () -> Unit,
+  durationSecFlow: StateFlow<Long>? = null,
   modifier: Modifier = Modifier,
 ) {
   Surface(
@@ -195,12 +198,10 @@ fun MiniCallBar(
             fontWeight = FontWeight.Bold,
             fontSize = 13.sp,
           )
-          Text(
-            text =
-              if (callState.phase == CallPhase.ACTIVE) formatCallDuration(callState.durationSec)
-              else "در حال اتصال...",
-            fontSize = 11.sp,
-            color = Color.White.copy(alpha = 0.85f),
+          MiniCallTimerText(
+            phase = callState.phase,
+            fallbackDurationSec = callState.durationSec,
+            durationSecFlow = durationSecFlow,
           )
         }
       }
@@ -334,122 +335,50 @@ fun ActiveCallScreen(
   onAllowSpeak: (Long, Boolean) -> Unit,
   onKickParticipant: (Long) -> Unit = {},
   onHangup: (Boolean) -> Unit,
+  durationSecFlow: StateFlow<Long>? = null,
 ) {
+  val view = LocalView.current
+  DisposableEffect(view) {
+    val prevKeep = view.keepScreenOn
+    view.keepScreenOn = true
+    onDispose { view.keepScreenOn = prevKeep }
+  }
   var showParticipantsSheet by remember { mutableStateOf(false) }
   var kickConfirmTarget by remember { mutableStateOf<CallParticipantDto?>(null) }
   var remoteVideoFill by remember { mutableStateOf(false) }
+  val hasFullScreenRemoteVideo =
+    !callState.isGroupOrChannel && firstRemoteVideoTrack != null && eglBaseContext != null
 
   Box(
     modifier =
       Modifier
         .fillMaxSize()
-        .background(Brush.verticalGradient(listOf(CallDarkTop, CallDarkBottom)))
+        .then(
+          if (hasFullScreenRemoteVideo) {
+            Modifier.background(Color.Black)
+          } else {
+            Modifier.background(Brush.verticalGradient(listOf(CallDarkTop, CallDarkBottom)))
+          }
+        )
         .statusBarsPadding()
         .navigationBarsPadding()
         .testTag("active_call_screen"),
   ) {
-    // Video surface or participant stage
-    if (!callState.isGroupOrChannel && firstRemoteVideoTrack != null && eglBaseContext != null) {
-      val scalingType =
-        if (remoteVideoFill) RendererCommon.ScalingType.SCALE_ASPECT_FILL
-        else RendererCommon.ScalingType.SCALE_ASPECT_FIT
-      WebRtcVideoView(
-        videoTrack = firstRemoteVideoTrack,
-        eglContext = eglBaseContext,
-        mirror = false,
-        scalingType = scalingType,
-        modifier = Modifier.fillMaxSize(),
-      )
-      IconButton(
-        onClick = { remoteVideoFill = !remoteVideoFill },
-        modifier =
-          Modifier.align(Alignment.BottomStart)
-            .padding(start = 16.dp, bottom = 148.dp)
-            .background(Color.Black.copy(alpha = 0.45f), CircleShape)
-            .testTag("call_video_scale_toggle"),
-      ) {
-        Icon(
-          imageVector =
-            if (remoteVideoFill) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-          contentDescription = if (remoteVideoFill) "نمایش کامل تصویر" else "پر کردن صفحه",
-          tint = Color.White,
-        )
-      }
-    } else if (callState.isGroupOrChannel) {
-      Column(
-        modifier = Modifier.fillMaxSize().padding(top = 72.dp, bottom = 128.dp, start = 12.dp, end = 12.dp),
-      ) {
-        LazyVerticalGrid(
-          columns = GridCells.Adaptive(minSize = 140.dp),
-          horizontalArrangement = Arrangement.spacedBy(10.dp),
-          verticalArrangement = Arrangement.spacedBy(10.dp),
-          modifier = Modifier.fillMaxSize(),
-        ) {
-          items(callState.participants, key = { it.userId }) { p ->
-            val remoteTrack = getRemoteVideoTrack(p.userId)
-            Surface(
-              color = Color.White.copy(alpha = 0.08f),
-              shape = RoundedCornerShape(16.dp),
-              modifier = Modifier.height(172.dp).fillMaxWidth(),
-            ) {
-              Box(contentAlignment = Alignment.Center) {
-                if (remoteTrack != null && p.isVideoOn && eglBaseContext != null) {
-                  WebRtcVideoView(
-                    videoTrack = remoteTrack,
-                    eglContext = eglBaseContext,
-                    mirror = false,
-                    isOverlay = false,
-                    modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(16.dp)),
-                  )
-                } else {
-                  CardinalAvatar(
-                    title = p.fullName.ifBlank { p.username.orEmpty() },
-                    avatarUrl = p.avatarUrl,
-                    avatarColor = null,
-                    size = 64.dp,
-                  )
-                }
-                Row(
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(4.dp),
-                  modifier =
-                    Modifier
-                      .align(Alignment.BottomStart)
-                      .padding(8.dp)
-                      .clip(RoundedCornerShape(8.dp))
-                      .background(Color.Black.copy(alpha = 0.55f))
-                      .padding(horizontal = 8.dp, vertical = 4.dp),
-                ) {
-                  if (p.handRaised) {
-                    Icon(
-                      Icons.Default.PanTool,
-                      contentDescription = "دست بلند",
-                      tint = Color(0xFFFBBF24),
-                      modifier = Modifier.size(13.dp),
-                    )
-                  }
-                  if (p.isMuted || !p.canSpeak) {
-                    Icon(
-                      Icons.Default.MicOff,
-                      contentDescription = "بی‌صدا",
-                      tint = Color(0xFFFCA5A5),
-                      modifier = Modifier.size(13.dp),
-                    )
-                  }
-                  Text(
-                    text = p.fullName.ifBlank { p.username.orEmpty() },
-                    color = Color.White,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                  )
-                }
-              }
-            }
-          }
-        }
-      }
-    } else {
+    // Isolated video stage: does NOT read durationSec so 1-second timer ticks never recompose video surfaces.
+    CallVideoStage(
+      isGroupOrChannel = callState.isGroupOrChannel,
+      firstRemoteVideoTrack = firstRemoteVideoTrack,
+      localVideoTrack = localVideoTrack,
+      eglBaseContext = eglBaseContext,
+      participants = callState.participants,
+      isVideoOn = callState.isVideoOn,
+      isFrontCamera = callState.isFrontCamera,
+      remoteVideoFill = remoteVideoFill,
+      onToggleRemoteVideoFill = { remoteVideoFill = !remoteVideoFill },
+      getRemoteVideoTrack = getRemoteVideoTrack,
+    )
+
+    if (!callState.isGroupOrChannel && (firstRemoteVideoTrack == null || eglBaseContext == null)) {
       Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
@@ -469,37 +398,10 @@ fun ActiveCallScreen(
           fontWeight = FontWeight.Bold,
         )
         Spacer(Modifier.height(6.dp))
-        Text(
-          text =
-            when (callState.phase) {
-              CallPhase.RINGING_OUTGOING -> "در حال زنگ خوردن..."
-              CallPhase.CONNECTING -> "در حال برقراری ارتباط..."
-              CallPhase.ACTIVE -> formatCallDuration(callState.durationSec)
-              else -> ""
-            },
-          color = Color.White.copy(alpha = 0.78f),
-          fontSize = 15.sp,
-        )
-      }
-    }
-
-    // Local camera PiP
-    if (callState.isVideoOn && localVideoTrack != null && eglBaseContext != null) {
-      Surface(
-        shape = RoundedCornerShape(14.dp),
-        shadowElevation = 0.dp,
-        modifier =
-          Modifier
-            .align(Alignment.TopEnd)
-            .padding(top = 74.dp, end = 16.dp)
-            .size(width = 104.dp, height = 144.dp),
-      ) {
-        WebRtcVideoView(
-          videoTrack = localVideoTrack,
-          eglContext = eglBaseContext,
-          mirror = callState.isFrontCamera,
-          isOverlay = true,
-          modifier = Modifier.fillMaxSize(),
+        AudioCallStatusLabel(
+          phase = callState.phase,
+          fallbackDurationSec = callState.durationSec,
+          durationSecFlow = durationSecFlow,
         )
       }
     }
@@ -530,15 +432,10 @@ fun ActiveCallScreen(
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
-        Text(
-          text =
-            if (callState.phase == CallPhase.ACTIVE) {
-              "${formatCallDuration(callState.durationSec)} • P2P"
-            } else {
-              "در حال اتصال..."
-            },
-          color = Color.White.copy(alpha = 0.75f),
-          fontSize = 12.sp,
+        CallTimerLabel(
+          phase = callState.phase,
+          fallbackDurationSec = callState.durationSec,
+          durationSecFlow = durationSecFlow,
         )
       }
       if (callState.isGroupOrChannel) {
@@ -805,130 +702,291 @@ private fun CallRoundActionButton(
   }
 }
 
-private class CardinalVideoTextureView(
-  context: android.content.Context,
-  private val eglContext: EglBase.Context,
-  initialMirror: Boolean,
-  initialScalingType: RendererCommon.ScalingType,
-) : TextureView(context), TextureView.SurfaceTextureListener, VideoSink {
-  private val eglRenderer = EglRenderer("CardinalTexVideo")
-  private val mainHandler = Handler(Looper.getMainLooper())
-  private var initialized = false
-  private var mirror = initialMirror
-  private var scalingType = initialScalingType
-  @Volatile private var frameWidth = 0
-  @Volatile private var frameHeight = 0
+@Composable
+private fun MiniCallTimerText(
+  phase: CallPhase,
+  fallbackDurationSec: Long,
+  durationSecFlow: StateFlow<Long>?,
+) {
+  val sec =
+    if (durationSecFlow != null) durationSecFlow.collectAsStateWithLifecycle().value
+    else fallbackDurationSec
+  Text(
+    text = if (phase == CallPhase.ACTIVE) formatCallDuration(sec) else "در حال اتصال...",
+    fontSize = 11.sp,
+    color = Color.White.copy(alpha = 0.85f),
+    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+  )
+}
 
-  init {
-    isOpaque = true
-    surfaceTextureListener = this
-    runCatching {
-      eglRenderer.init(eglContext, EglBase.CONFIG_PLAIN, GlRectDrawer())
-      eglRenderer.setMirror(mirror)
-      eglRenderer.setLayoutAspectRatio(0f)
-      initialized = true
+@Composable
+private fun CallTimerLabel(
+  phase: CallPhase,
+  fallbackDurationSec: Long,
+  durationSecFlow: StateFlow<Long>?,
+) {
+  val sec =
+    if (durationSecFlow != null) durationSecFlow.collectAsStateWithLifecycle().value
+    else fallbackDurationSec
+  Text(
+    text =
+      if (phase == CallPhase.ACTIVE) {
+        "${formatCallDuration(sec)} • P2P"
+      } else {
+        "در حال اتصال..."
+      },
+    color = Color.White.copy(alpha = 0.75f),
+    fontSize = 12.sp,
+    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+  )
+}
+
+@Composable
+private fun AudioCallStatusLabel(
+  phase: CallPhase,
+  fallbackDurationSec: Long,
+  durationSecFlow: StateFlow<Long>?,
+) {
+  val sec =
+    if (durationSecFlow != null) durationSecFlow.collectAsStateWithLifecycle().value
+    else fallbackDurationSec
+  Text(
+    text =
+      when (phase) {
+        CallPhase.RINGING_OUTGOING -> "در حال زنگ خوردن..."
+        CallPhase.CONNECTING -> "در حال برقراری ارتباط..."
+        CallPhase.ACTIVE -> formatCallDuration(sec)
+        else -> ""
+      },
+    color = Color.White.copy(alpha = 0.78f),
+    fontSize = 15.sp,
+    style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+  )
+}
+
+@Composable
+private fun CallVideoStage(
+  isGroupOrChannel: Boolean,
+  firstRemoteVideoTrack: VideoTrack?,
+  localVideoTrack: VideoTrack?,
+  eglBaseContext: EglBase.Context?,
+  participants: List<CallParticipantDto>,
+  isVideoOn: Boolean,
+  isFrontCamera: Boolean,
+  remoteVideoFill: Boolean,
+  onToggleRemoteVideoFill: () -> Unit,
+  getRemoteVideoTrack: (Long) -> VideoTrack?,
+) {
+  Box(modifier = Modifier.fillMaxSize()) {
+    if (!isGroupOrChannel && firstRemoteVideoTrack != null && eglBaseContext != null) {
+      val scalingType =
+        if (remoteVideoFill) RendererCommon.ScalingType.SCALE_ASPECT_FILL
+        else RendererCommon.ScalingType.SCALE_ASPECT_FIT
+      key("remote_video_stage") {
+        WebRtcVideoView(
+          videoTrack = firstRemoteVideoTrack,
+          eglContext = eglBaseContext,
+          mirror = false,
+          isOverlay = false,
+          scalingType = scalingType,
+          modifier = Modifier.fillMaxSize(),
+        )
+      }
+      IconButton(
+        onClick = onToggleRemoteVideoFill,
+        modifier =
+          Modifier.align(Alignment.BottomStart)
+            .padding(start = 16.dp, bottom = 148.dp)
+            .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+            .testTag("call_video_scale_toggle"),
+      ) {
+        Icon(
+          imageVector =
+            if (remoteVideoFill) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+          contentDescription = if (remoteVideoFill) "نمایش کامل تصویر" else "پر کردن صفحه",
+          tint = Color.White,
+        )
+      }
+    } else if (isGroupOrChannel) {
+      Column(
+        modifier = Modifier.fillMaxSize().padding(top = 72.dp, bottom = 128.dp, start = 12.dp, end = 12.dp),
+      ) {
+        LazyVerticalGrid(
+          columns = GridCells.Adaptive(minSize = 140.dp),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+          modifier = Modifier.fillMaxSize(),
+        ) {
+          items(participants, key = { it.userId }) { p ->
+            val remoteTrack = getRemoteVideoTrack(p.userId)
+            Surface(
+              color = Color.White.copy(alpha = 0.08f),
+              shape = RoundedCornerShape(16.dp),
+              modifier = Modifier.height(172.dp).fillMaxWidth(),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                if (remoteTrack != null && p.isVideoOn && eglBaseContext != null) {
+                  key(p.userId, eglBaseContext) {
+                    WebRtcVideoView(
+                      videoTrack = remoteTrack,
+                      eglContext = eglBaseContext,
+                      mirror = false,
+                      isOverlay = false,
+                      modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(16.dp)),
+                    )
+                  }
+                } else {
+                  CardinalAvatar(
+                    title = p.fullName.ifBlank { p.username.orEmpty() },
+                    avatarUrl = p.avatarUrl,
+                    avatarColor = null,
+                    size = 64.dp,
+                  )
+                }
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(4.dp),
+                  modifier =
+                    Modifier
+                      .align(Alignment.BottomStart)
+                      .padding(8.dp)
+                      .clip(RoundedCornerShape(8.dp))
+                      .background(Color.Black.copy(alpha = 0.55f))
+                      .padding(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                  if (p.handRaised) {
+                    Icon(
+                      Icons.Default.PanTool,
+                      contentDescription = "دست بلند",
+                      tint = Color(0xFFFBBF24),
+                      modifier = Modifier.size(13.dp),
+                    )
+                  }
+                  if (p.isMuted || !p.canSpeak) {
+                    Icon(
+                      Icons.Default.MicOff,
+                      contentDescription = "بی‌صدا",
+                      tint = Color(0xFFFCA5A5),
+                      modifier = Modifier.size(13.dp),
+                    )
+                  }
+                  Text(
+                    text = p.fullName.ifBlank { p.username.orEmpty() },
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
     }
-    if (isAvailable) {
-      surfaceTexture?.let { st ->
-        runCatching { eglRenderer.createEglSurface(st) }
+
+    // Local camera PiP — use a plain transparent Box (no opaque Surface/Compose clip) so SurfaceViewRenderer
+    // handles rounded clipping natively via ViewOutlineProvider without fighting Compose graphics layers.
+    if (isVideoOn && localVideoTrack != null && eglBaseContext != null) {
+      Box(
+        modifier =
+          Modifier
+            .align(Alignment.TopEnd)
+            .padding(top = 74.dp, end = 16.dp)
+            .size(width = 104.dp, height = 144.dp),
+      ) {
+        WebRtcVideoView(
+          videoTrack = localVideoTrack,
+          eglContext = eglBaseContext,
+          mirror = isFrontCamera,
+          isOverlay = true,
+          modifier = Modifier.fillMaxSize(),
+        )
       }
     }
   }
+}
 
-  fun updateMirror(nextMirror: Boolean) {
-    if (mirror == nextMirror) return
-    mirror = nextMirror
-    if (initialized) {
-      runCatching { eglRenderer.setMirror(mirror) }
-    }
-  }
+private class HoldLastFrameSink(private val delegate: VideoSink) : VideoSink {
+  @Volatile private var hasValidFrame = false
+  @Volatile private var lastValidFrameTimeMs = 0L
 
-  fun updateScalingType(nextScalingType: RendererCommon.ScalingType) {
-    if (scalingType == nextScalingType) return
-    scalingType = nextScalingType
-    applyTransform()
-  }
+  override fun onFrame(frame: VideoFrame?) {
+    if (frame == null) return
+    val buffer = frame.buffer ?: return
+    val width = buffer.width
+    val height = buffer.height
+    if (width < 16 || height < 16) return
 
-  override fun onFrame(frame: VideoFrame) {
-    if (!initialized) return
-    val w = frame.rotatedWidth
-    val h = frame.rotatedHeight
-    if (w > 0 && h > 0 && (w != frameWidth || h != frameHeight)) {
-      frameWidth = w
-      frameHeight = h
-      mainHandler.post { applyTransform() }
-    }
-    eglRenderer.onFrame(frame)
-  }
-
-  override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-    super.onSizeChanged(w, h, oldw, oldh)
-    applyTransform()
-  }
-
-  private fun applyTransform() {
-    val vw = width.toFloat()
-    val vh = height.toFloat()
-    val fw = frameWidth.toFloat()
-    val fh = frameHeight.toFloat()
-    if (vw <= 0f || vh <= 0f || fw <= 0f || fh <= 0f) return
-    val viewAspect = vw / vh
-    val frameAspect = fw / fh
-    val scaleX: Float
-    val scaleY: Float
-    if (scalingType == RendererCommon.ScalingType.SCALE_ASPECT_FILL) {
-      if (frameAspect > viewAspect) {
-        scaleX = frameAspect / viewAspect
-        scaleY = 1f
-      } else {
-        scaleX = 1f
-        scaleY = viewAspect / frameAspect
+    val now = SystemClock.elapsedRealtime()
+    if (buffer is VideoFrame.I420Buffer && isLikelyBlankBlackFrame(buffer, width, height)) {
+      if (hasValidFrame && (now - lastValidFrameTimeMs) < 2500L) {
+        // Hold the last valid frame on screen instead of flashing a flushed/black decoder buffer.
+        return
       }
     } else {
-      if (frameAspect > viewAspect) {
-        scaleX = 1f
-        scaleY = viewAspect / frameAspect
-      } else {
-        scaleX = frameAspect / viewAspect
-        scaleY = 1f
+      hasValidFrame = true
+      lastValidFrameTimeMs = now
+    }
+    runCatching { delegate.onFrame(frame) }
+  }
+
+  private fun isLikelyBlankBlackFrame(
+    buffer: VideoFrame.I420Buffer,
+    width: Int,
+    height: Int,
+  ): Boolean {
+    val yData = buffer.dataY ?: return false
+    val stride = buffer.strideY
+    val limit = yData.limit()
+    if (stride <= 0 || limit <= 0) return false
+    val rowSteps = 4
+    val colSteps = 4
+    for (r in 0 until rowSteps) {
+      val y = ((r + 1) * height) / (rowSteps + 1)
+      val rowOffset = y * stride
+      for (c in 0 until colSteps) {
+        val x = ((c + 1) * width) / (colSteps + 1)
+        val idx = rowOffset + x
+        if (idx < 0 || idx >= limit) return false
+        val luma = yData.get(idx).toInt() and 0xFF
+        if (luma > 18) return false
       }
-    }
-    val matrix = Matrix()
-    matrix.setScale(scaleX, scaleY, vw / 2f, vh / 2f)
-    setTransform(matrix)
-  }
-
-  override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-    if (initialized) {
-      runCatching { eglRenderer.createEglSurface(surface) }
-    }
-    applyTransform()
-  }
-
-  override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
-    applyTransform()
-  }
-
-  override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-    if (initialized) {
-      runCatching { eglRenderer.releaseEglSurface {} }
     }
     return true
   }
+}
 
-  override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
-
-  fun releaseRenderer() {
-    if (!initialized) return
-    initialized = false
-    mainHandler.removeCallbacksAndMessages(null)
-    runCatching { eglRenderer.releaseEglSurface {} }
-    runCatching { eglRenderer.release() }
+private class SurfaceRendererHolder(
+  var renderer: SurfaceViewRenderer? = null,
+  var sink: HoldLastFrameSink? = null,
+  var attachedTrack: VideoTrack? = null,
+  var lastMirror: Boolean? = null,
+  var lastScalingType: RendererCommon.ScalingType? = null,
+  var released: Boolean = false,
+) {
+  fun releaseOnce() {
+    if (released) return
+    released = true
+    val r = renderer
+    val s = sink
+    val prev = attachedTrack
+    if (prev != null && s != null) {
+      runCatching { prev.removeSink(s) }
+    }
+    attachedTrack = null
+    sink = null
+    if (r != null) {
+      runCatching { r.release() }
+    }
+    renderer = null
+    lastMirror = null
+    lastScalingType = null
   }
 }
 
 @Composable
-private fun WebRtcVideoView(
+fun WebRtcVideoView(
   videoTrack: VideoTrack,
   eglContext: EglBase.Context,
   mirror: Boolean,
@@ -936,39 +994,72 @@ private fun WebRtcVideoView(
   scalingType: RendererCommon.ScalingType = RendererCommon.ScalingType.SCALE_ASPECT_FILL,
   modifier: Modifier = Modifier,
 ) {
-  key(eglContext) {
-    val attachedTrackHolder = remember { arrayOfNulls<VideoTrack>(1) }
+  key(eglContext, isOverlay) {
+    val holder = remember(eglContext, isOverlay) { SurfaceRendererHolder() }
+
+    DisposableEffect(eglContext, isOverlay) {
+      onDispose {
+        holder.releaseOnce()
+      }
+    }
+
     AndroidView(
       factory = { ctx ->
-        CardinalVideoTextureView(
-          context = ctx,
-          eglContext = eglContext,
-          initialMirror = mirror,
-          initialScalingType = scalingType,
-        ).apply {
-          attachedTrackHolder[0] = videoTrack
-          runCatching { videoTrack.addSink(this) }
+        SurfaceViewRenderer(ctx).apply {
+          setZOrderMediaOverlay(isOverlay)
+          setZOrderOnTop(false)
+          if (isOverlay) {
+            runCatching {
+              this@apply.getHolder().setFormat(android.graphics.PixelFormat.TRANSLUCENT)
+              val cornerPx = 14f * ctx.resources.displayMetrics.density
+              outlineProvider =
+                object : ViewOutlineProvider() {
+                  override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, cornerPx)
+                  }
+                }
+              clipToOutline = true
+            }
+          }
+          runCatching { init(eglContext, null) }
+          // Keep hardware scaler disabled to avoid SurfaceHolder setFixedSize() reallocations (black flashes)
+          // when adaptive bitrate changes incoming frame resolution.
+          setEnableHardwareScaler(false)
+          setScalingType(scalingType)
+          setMirror(mirror)
+          val frameSink = HoldLastFrameSink(this)
+          holder.renderer = this
+          holder.sink = frameSink
+          holder.lastMirror = mirror
+          holder.lastScalingType = scalingType
+          holder.attachedTrack = videoTrack
+          holder.released = false
+          runCatching { videoTrack.addSink(frameSink) }
         }
       },
-      update = { view ->
-        view.updateMirror(mirror)
-        view.updateScalingType(scalingType)
-        val prev = attachedTrackHolder[0]
+      update = { renderer ->
+        if (holder.released) return@AndroidView
+        if (holder.lastMirror != mirror) {
+          renderer.setMirror(mirror)
+          holder.lastMirror = mirror
+        }
+        if (holder.lastScalingType != scalingType) {
+          renderer.setScalingType(scalingType)
+          holder.lastScalingType = scalingType
+        }
+        val frameSink = holder.sink ?: return@AndroidView
+        val prev = holder.attachedTrack
         if (prev !== videoTrack) {
           if (prev != null) {
-            runCatching { prev.removeSink(view) }
+            runCatching { prev.removeSink(frameSink) }
           }
-          attachedTrackHolder[0] = videoTrack
-          runCatching { videoTrack.addSink(view) }
+          holder.attachedTrack = videoTrack
+          // Do NOT call renderer.clearImage() so the last valid frame stays on screen without a black flash.
+          runCatching { videoTrack.addSink(frameSink) }
         }
       },
-      onRelease = { view ->
-        val prev = attachedTrackHolder[0]
-        if (prev != null) {
-          runCatching { prev.removeSink(view) }
-        }
-        attachedTrackHolder[0] = null
-        view.releaseRenderer()
+      onRelease = {
+        holder.releaseOnce()
       },
       modifier = modifier,
     )

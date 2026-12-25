@@ -332,22 +332,27 @@ class CardinalDownloadManager(
     val downloadClient =
       client
         .newBuilder()
-        .connectTimeout(60, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
+        .dns(Ipv4FirstDns)
+        .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+        .connectionPool(okhttp3.ConnectionPool(4, 90, TimeUnit.SECONDS))
+        .connectTimeout(90, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(90, TimeUnit.SECONDS)
         .callTimeout(0, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
 
-    val maxAttempts = 4
-    val retryDelaysMs = longArrayOf(1200L, 2500L, 4000L)
+    val maxAttempts = 6
+    val retryDelaysMs = longArrayOf(1200L, 2500L, 4000L, 6000L, 8000L)
     var lastErrorMsg = "دانلود ناموفق بود؛ اتصال اینترنت را بررسی کنید."
     var lastHeaderMime: String? = null
     var userCanceled = false
     var currentUrl = resolvedUrl
     var currentReferer: String? = null
+    var triedSelfReferer = false
+    var disableRangeForThisDownload = false
     var htmlHops = 0
     var attempt = 0
 
@@ -358,7 +363,9 @@ class CardinalDownloadManager(
           userCanceled = true
           break
         }
-        val existingLen = if (partFile.exists()) partFile.length().coerceAtLeast(0L) else 0L
+        val existingLen =
+          if (!disableRangeForThisDownload && partFile.exists()) partFile.length().coerceAtLeast(0L)
+          else 0L
         val reqBuilder =
           Request.Builder()
             .url(currentUrl)
@@ -368,7 +375,6 @@ class CardinalDownloadManager(
             )
             .header("Accept", "*/*")
             .header("Accept-Encoding", "identity")
-            .header("Connection", "keep-alive")
         if (!currentReferer.isNullOrBlank()) {
           reqBuilder.header("Referer", currentReferer!!)
           HtmlVideoUrlResolver.originForUrl(currentReferer)?.let { origin ->
@@ -418,9 +424,16 @@ class CardinalDownloadManager(
               shouldRetry = true
               return@use
             }
-            if (code == 416 && existingLen > 0L && attempt < maxAttempts) {
-              // Range mismatch: clear partial file and retry from 0
+            if (code == 403 && currentReferer.isNullOrBlank() && !triedSelfReferer && attempt < maxAttempts) {
+              triedSelfReferer = true
+              currentReferer = HtmlVideoUrlResolver.originForUrl(currentUrl)
+              shouldRetry = !currentReferer.isNullOrBlank()
+              if (shouldRetry) return@use
+            }
+            if (code in setOf(416, 400, 501) && existingLen > 0L && attempt < maxAttempts) {
+              // Range rejected: clear partial file and retry cleanly from byte 0
               runCatching { partFile.delete() }
+              disableRangeForThisDownload = true
               shouldRetry = true
               return@use
             }

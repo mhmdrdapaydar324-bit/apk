@@ -241,7 +241,7 @@ fun ChatDetailScreen(
       prefetchStrategy =
         remember {
           LazyListPrefetchStrategy(
-            nestedPrefetchItemCount = if (com.example.CardinalApplication.isLowRamProfile) 1 else 2
+            nestedPrefetchItemCount = if (com.example.CardinalApplication.isLowRamProfile) 0 else 2
           )
         }
     )
@@ -272,7 +272,7 @@ fun ChatDetailScreen(
   var showBulkDeleteConfirm by remember(chatId) { mutableStateOf(false) }
   val draftTextRef = remember(chatId) { DraftTextRef() }
   var clearDraftSignal by remember(chatId) { mutableIntStateOf(0) }
-  var isExiting by remember(chatId) { mutableStateOf(false) }
+  val isExitingRef = remember(chatId) { MutableBooleanRef(false) }
   var failedMessageActionTarget by remember(chatId) { mutableStateOf<MessageDto?>(null) }
   var searchMatchIndex by remember(chatId) { mutableIntStateOf(0) }
   var showPreviewInfoSheet by remember(chatId) { mutableStateOf(false) }
@@ -542,15 +542,15 @@ fun ChatDetailScreen(
       selectedMessagesList.any { !it.body.isNullOrBlank() || !it.media?.url.isNullOrBlank() }
 
   fun performBack(fromSwipe: Boolean = false) {
-    if (isExiting) return
-    isExiting = true
-    focusManager.clearFocus()
-    keyboardController?.hide()
+    if (isExitingRef.value) return
+    isExitingRef.value = true
     if (fromSwipe && onSwipeBackExit != null) {
       onSwipeBackExit()
     } else {
       onBack()
     }
+    focusManager.clearFocus(force = false)
+    keyboardController?.hide()
   }
 
   fun openMessageMenu(msg: MessageDto) {
@@ -607,7 +607,7 @@ fun ChatDetailScreen(
         !s.hasMoreNewer &&
         listState.firstVisibleItemIndex <= 2
       ) {
-        viewModel.markVisibleUpToRead(newestId, reachedBottomOfChat = true)
+        mainViewModel.markChatReadDeferred(effectiveChatId, newestId, reachedBottomOfChat = true)
       }
       if (effectiveChatId > 0L) {
         mainViewModel.clearActiveChatIdIfMatches(effectiveChatId)
@@ -1354,26 +1354,6 @@ fun ChatDetailScreen(
                           Icon(
                             Icons.Default.Call,
                             contentDescription = "تماس صوتی",
-                            tint = extColors.textSecondary,
-                          )
-                        }
-                        IconButton(
-                          onClick = {
-                            launchCallWithPerms(true) {
-                              callManager.startCall(
-                                chatId = effectiveChatId,
-                                chatTitle = Formatters.chatDisplayTitle(chatObj),
-                                chatType = chatObj.type,
-                                chatAvatarUrl = chatObj.peer?.avatarUrl,
-                                callType = "video",
-                              )
-                            }
-                          },
-                          modifier = Modifier.testTag("chat_video_call_btn"),
-                        ) {
-                          Icon(
-                            Icons.Default.Videocam,
-                            contentDescription = "تماس تصویری",
                             tint = extColors.textSecondary,
                           )
                         }
@@ -2543,7 +2523,7 @@ fun ChatDetailScreen(
                     val delta = change.positionChange()
                     dxAccum += delta.x
                     dyAccum += delta.y
-                    if (abs(dyAccum) > touchSlop && abs(dyAccum) > abs(dxAccum)) break
+                    if (abs(dyAccum) > touchSlop * 0.5f && abs(dyAccum) > abs(dxAccum)) break
                     if (dxAccum > touchSlop && abs(dxAccum) > abs(dyAccum)) break
                     if (dxAccum < -touchSlop && abs(dxAccum) > abs(dyAccum)) {
                       locked = true
@@ -2664,24 +2644,14 @@ fun ChatDetailScreen(
             items = displayedMessages,
             key = { _, msg -> msg.id },
             contentType = { _, msg ->
-              val base =
-                when (msg.messageType) {
-                  "system" -> 0
-                  "text" -> 1
-                  "image", "image_link" -> 2
-                  "video", "video_link" -> 3
-                  "audio", "voice", "voice_link" -> 4
-                  "file", "document", "file_link" -> 5
-                  "poll" -> 6
-                  "contact" -> 7
-                  "sticker" -> 8
-                  "deleted" -> 9
-                  "gif_link" -> 11
-                  else -> 10
-                }
-              val dirOffset = if (msg.isMine) 100 else 0
-              val replyOffset = if (msg.replyTo != null || msg.replyToId != null) 20 else 0
-              dirOffset + replyOffset + base
+              when (msg.messageType) {
+                "system", "deleted" -> 0
+                "text" -> 1
+                "image", "image_link", "video", "video_link", "gif_link" -> 2
+                "audio", "voice", "voice_link" -> 3
+                "poll" -> 4
+                else -> 5
+              }
             },
           ) { index, msg ->
             val dayLabel = dayHeadersByIndex.getOrElse(index) { "" }
@@ -2703,16 +2673,17 @@ fun ChatDetailScreen(
                   modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                   contentAlignment = Alignment.Center,
                 ) {
-                  Surface(
-                    color = extColors.datePillBg,
-                    shape = RoundedCornerShape(999.dp),
+                  Box(
+                    modifier =
+                      Modifier
+                        .background(extColors.datePillBg, PillShape)
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
                   ) {
                     Text(
                       text = dayLabel,
                       style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
                       fontWeight = FontWeight.Medium,
                       color = Color.White,
-                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                     )
                   }
                 }
@@ -3611,7 +3582,7 @@ fun ChatDetailScreen(
             showLeaveChatDialog = false
             viewModel.leaveCurrentChat {
               mainViewModel.refreshChatsSilently()
-              onBack()
+              performBack()
             }
           },
           colors = ButtonDefaults.buttonColors(containerColor = BannedRed),
@@ -5196,43 +5167,41 @@ private fun MessageBubbleItem(
               Text(text = "⏳", fontSize = 10.sp)
             }
             if (isJumboEmoji) {
-              Surface(
-                color = extColors.datePillBg,
-                shape = PillShape,
+              Row(
+                modifier =
+                  Modifier
+                    .background(extColors.datePillBg, PillShape)
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
               ) {
-                Row(
-                  modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                  Text(
-                    text = formattedTime,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color.White,
-                  )
-                  if (message.isMine && chatType != "channel" && chatType != "saved") {
-                    val status =
-                      when {
-                        message.deliveryStatus == "failed" -> "failed"
-                        message.id < 0L -> "sending"
-                        peerMaxReadId != null && message.id <= peerMaxReadId -> "read"
-                        peerMaxDeliveredId != null && message.id <= peerMaxDeliveredId -> "delivered"
-                        else -> message.deliveryStatus ?: "sent"
-                      }
-                    Box(
-                      modifier =
-                        if (status == "failed")
-                          Modifier.clip(TickClipShape).clickable(onClick = onMenuClick)
-                        else Modifier
-                    ) {
-                      DeliveryTicks(
-                        status = status,
-                        inOutgoingBubble = true,
-                        isDarkTheme = true,
-                        isSelected = isSelected,
-                        tintDefault = Color.White.copy(alpha = 0.85f),
-                      )
+                Text(
+                  text = formattedTime,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = Color.White,
+                )
+                if (message.isMine && chatType != "channel" && chatType != "saved") {
+                  val status =
+                    when {
+                      message.deliveryStatus == "failed" -> "failed"
+                      message.id < 0L -> "sending"
+                      peerMaxReadId != null && message.id <= peerMaxReadId -> "read"
+                      peerMaxDeliveredId != null && message.id <= peerMaxDeliveredId -> "delivered"
+                      else -> message.deliveryStatus ?: "sent"
                     }
+                  Box(
+                    modifier =
+                      if (status == "failed")
+                        Modifier.clip(TickClipShape).clickable(onClick = onMenuClick)
+                      else Modifier
+                  ) {
+                    DeliveryTicks(
+                      status = status,
+                      inOutgoingBubble = true,
+                      isDarkTheme = true,
+                      isSelected = isSelected,
+                      tintDefault = Color.White.copy(alpha = 0.85f),
+                    )
                   }
                 }
               }
@@ -5285,39 +5254,39 @@ private fun MessageBubbleItem(
 
       val reactionItems = reactions.items
       if (reactionItems.isNotEmpty()) {
-        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
-          FlowRow(
-            modifier = Modifier.padding(top = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-          ) {
-            reactionItems.forEach { reaction ->
-              Surface(
-                onClick = { onReactionToggle(reaction.emoji) },
-                shape = ReactionChipShape,
-                color =
-                  if (reaction.reactedByMe) extColors.accentSoft
-                  else if (extColors.isDark) Color(0xFF1F2530)
-                  else Color.White.copy(alpha = 0.94f),
-                border =
-                  if (reaction.reactedByMe) BorderStroke(0.9.dp, extColors.accent.copy(alpha = 0.65f))
-                  else BorderStroke(0.5.dp, extColors.divider),
-                modifier = Modifier.height(26.dp),
-              ) {
-                Row(
-                  modifier = Modifier.padding(horizontal = 8.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                  Text(text = reaction.emoji, fontSize = 13.sp)
-                  Text(
-                    text = Formatters.formatInt(reaction.count),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (reaction.reactedByMe) extColors.accentText else extColors.textPrimary,
-                    fontWeight = FontWeight.SemiBold,
-                  )
-                }
-              }
+        FlowRow(
+          modifier = Modifier.padding(top = 4.dp),
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
+          verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          reactionItems.forEach { reaction ->
+            val chipBg =
+              if (reaction.reactedByMe) extColors.accentSoft
+              else if (extColors.isDark) Color(0xFF1F2530)
+              else Color.White.copy(alpha = 0.94f)
+            val chipBorderColor =
+              if (reaction.reactedByMe) extColors.accent.copy(alpha = 0.65f)
+              else extColors.divider
+            val chipBorderWidth = if (reaction.reactedByMe) 0.9.dp else 0.5.dp
+            Row(
+              modifier =
+                Modifier
+                  .height(26.dp)
+                  .clip(ReactionChipShape)
+                  .background(chipBg)
+                  .border(chipBorderWidth, chipBorderColor, ReactionChipShape)
+                  .clickable { onReactionToggle(reaction.emoji) }
+                  .padding(horizontal = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              Text(text = reaction.emoji, fontSize = 13.sp)
+              Text(
+                text = Formatters.formatInt(reaction.count),
+                style = MaterialTheme.typography.labelSmall,
+                color = if (reaction.reactedByMe) extColors.accentText else extColors.textPrimary,
+                fontWeight = FontWeight.SemiBold,
+              )
             }
           }
         }

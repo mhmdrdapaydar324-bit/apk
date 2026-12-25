@@ -812,12 +812,17 @@ object GlassButtonParser {
     return ParsedGlassBody(cleanText = cleanLines, buttons = buttons)
   }
 
+  private val previewCache = android.util.LruCache<String, String>(400)
+
   /** Formats message previews (Chat List & Reply quotes) by replacing `[label](url)` with `🔗 label`. */
   fun formatPreview(raw: String): String {
     if (raw.isEmpty() || !raw.contains("](")) return raw
-    return GLASS_LINK_REGEX.replace(raw) { match ->
+    previewCache.get(raw)?.let { return it }
+    val formatted = GLASS_LINK_REGEX.replace(raw) { match ->
       "🔗 ${match.groupValues[1].trim()}"
     }.replace(MULTI_WHITESPACE_REGEX, " ").trim()
+    previewCache.put(raw, formatted)
+    return formatted
   }
 }
 

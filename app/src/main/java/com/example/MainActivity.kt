@@ -2,6 +2,7 @@ package com.example
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -24,11 +25,13 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AlternateEmail
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -216,9 +219,48 @@ class MainActivity : ComponentActivity() {
           }
 
           // Global User Profile Preview Dialog
+          var pendingPreviewCallAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+          val previewCallPermLauncher =
+            rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+              val hasAudio =
+                results[Manifest.permission.RECORD_AUDIO] == true ||
+                  ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+              if (hasAudio) {
+                pendingPreviewCallAction?.invoke()
+              } else {
+                Toast.makeText(context, "برای برقراری تماس دسترسی به میکروفون لازم است.", Toast.LENGTH_SHORT).show()
+              }
+              pendingPreviewCallAction = null
+            }
+          val launchPreviewCall: (Boolean, () -> Unit) -> Unit = { needVideo, action ->
+            val hasAudio =
+              ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            val hasCam =
+              !needVideo ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                  PackageManager.PERMISSION_GRANTED
+            if (hasAudio && hasCam) {
+              action()
+            } else {
+              pendingPreviewCallAction = action
+              val perms =
+                if (needVideo) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+                else arrayOf(Manifest.permission.RECORD_AUDIO)
+              previewCallPermLauncher.launch(perms)
+            }
+          }
           val profilePreview by mainViewModel.userProfilePreviewFlow.collectAsStateWithLifecycle()
+          val currentUserForPreview by mainViewModel.currentUserFlow.collectAsStateWithLifecycle()
           val currentProfilePreview = profilePreview
           if (currentProfilePreview != null) {
+            val previewChatId = currentProfilePreview.existingChatId ?: 0L
+            val previewUser = currentProfilePreview.user
+            val isPreviewBot =
+              previewUser.isSupportBot || previewUser.username.equals("support", ignoreCase = true)
+            val canCallFromPreview =
+              previewChatId > 0L && !isPreviewBot && previewUser.id != currentUserForPreview?.id
             UserProfilePreviewDialog(
               preview = currentProfilePreview,
               onDismiss = { mainViewModel.dismissUserProfilePreview() },
@@ -231,6 +273,36 @@ class MainActivity : ComponentActivity() {
                   pendingDeepLink.value = "open_pending_peer:${currentProfilePreview.user.id}"
                 }
               },
+              onStartVoiceCall =
+                if (canCallFromPreview) {
+                  {
+                    mainViewModel.dismissUserProfilePreview()
+                    launchPreviewCall(false) {
+                      callManager.startCall(
+                        chatId = previewChatId,
+                        chatTitle = previewUser.fullName,
+                        chatType = "private",
+                        chatAvatarUrl = previewUser.avatarUrl,
+                        callType = "voice",
+                      )
+                    }
+                  }
+                } else null,
+              onStartVideoCall =
+                if (canCallFromPreview) {
+                  {
+                    mainViewModel.dismissUserProfilePreview()
+                    launchPreviewCall(true) {
+                      callManager.startCall(
+                        chatId = previewChatId,
+                        chatTitle = previewUser.fullName,
+                        chatType = "private",
+                        chatAvatarUrl = previewUser.avatarUrl,
+                        callType = "video",
+                      )
+                    }
+                  }
+                } else null,
             )
           }
 
@@ -490,15 +562,15 @@ class MainActivity : ComponentActivity() {
               onDecline = { callManager.declineIncomingCall() },
             )
           } else if (callState.isInCall && !callState.isMinimized) {
+            val remoteTrackGetter = remember(callManager) {
+              { uid: Long -> callManager.getRemoteVideoTrack(uid) }
+            }
             ActiveCallScreen(
               callState = callState,
               eglBaseContext = callManager.getEglBaseContext(),
               localVideoTrack =
                 if (callState.localVideoTrackVersion >= 0) callManager.getLocalVideoTrack() else null,
-              getRemoteVideoTrack = { uid ->
-                if (callState.remoteVideoTracksVersion >= 0) callManager.getRemoteVideoTrack(uid)
-                else null
-              },
+              getRemoteVideoTrack = remoteTrackGetter,
               firstRemoteVideoTrack =
                 if (callState.remoteVideoTracksVersion >= 0) callManager.getFirstRemoteVideoTrack()
                 else null,
@@ -511,6 +583,7 @@ class MainActivity : ComponentActivity() {
               onAllowSpeak = { uid, allow -> callManager.setParticipantCanSpeak(uid, allow) },
               onKickParticipant = { uid -> callManager.kickParticipant(uid) },
               onHangup = { endForAll -> callManager.leaveCall(endForAll = endForAll) },
+              durationSecFlow = callManager.durationSec,
             )
           } else if (callState.isInCall && callState.isMinimized) {
             Box(
@@ -522,6 +595,7 @@ class MainActivity : ComponentActivity() {
                 onExpand = { callManager.setMinimized(false) },
                 onToggleMute = { callManager.toggleMute() },
                 onHangup = { callManager.leaveCall(endForAll = false) },
+                durationSecFlow = callManager.durationSec,
               )
             }
           }
@@ -556,6 +630,8 @@ class MainActivity : ComponentActivity() {
   }
 }
 
+private class PopTransitionFlag(var skip: Boolean = false)
+
 @Composable
 private fun CardinalMainNav(
   repo: CardinalRepository,
@@ -566,7 +642,7 @@ private fun CardinalMainNav(
 ) {
   val navController = rememberNavController()
   val context = LocalContext.current
-  var skipNextPopTransition by remember { mutableStateOf(false) }
+  val popTransitionFlag = remember { PopTransitionFlag() }
 
   LaunchedEffect(deepLink) {
     if (!deepLink.isNullOrBlank()) {
@@ -644,7 +720,7 @@ private fun CardinalMainNav(
       } else {
         slideIntoContainer(
           towards = AnimatedContentTransitionScope.SlideDirection.Start,
-          animationSpec = tween(130, easing = FastOutSlowInEasing),
+          animationSpec = tween(110, easing = FastOutSlowInEasing),
         )
       }
     },
@@ -654,41 +730,38 @@ private fun CardinalMainNav(
       } else {
         slideOutOfContainer(
           towards = AnimatedContentTransitionScope.SlideDirection.Start,
-          animationSpec = tween(130, easing = FastOutSlowInEasing),
+          animationSpec = tween(110, easing = FastOutSlowInEasing),
           targetOffset = { it / 4 },
         )
       }
     },
     popEnterTransition = {
-      if (skipNextPopTransition || CardinalApplication.isLowRamProfile) {
+      if (popTransitionFlag.skip || CardinalApplication.isLowRamProfile) {
         EnterTransition.None
       } else {
         slideIntoContainer(
           towards = AnimatedContentTransitionScope.SlideDirection.End,
-          animationSpec = tween(125, easing = FastOutSlowInEasing),
+          animationSpec = tween(110, easing = FastOutSlowInEasing),
           initialOffset = { it / 4 },
         )
       }
     },
     popExitTransition = {
-      if (skipNextPopTransition || CardinalApplication.isLowRamProfile) {
+      if (popTransitionFlag.skip || CardinalApplication.isLowRamProfile) {
         ExitTransition.None
       } else {
         slideOutOfContainer(
           towards = AnimatedContentTransitionScope.SlideDirection.End,
-          animationSpec = tween(125, easing = FastOutSlowInEasing),
+          animationSpec = tween(110, easing = FastOutSlowInEasing),
         )
       }
     },
   ) {
     composable("home") {
-      LaunchedEffect(skipNextPopTransition) {
-        if (skipNextPopTransition) skipNextPopTransition = false
-      }
       HomeScreen(
         viewModel = mainViewModel,
         onOpenChat = { chatId ->
-          skipNextPopTransition = false
+          popTransitionFlag.skip = false
           navController.navigate("chat/$chatId") { launchSingleTop = true }
         },
         onOpenSearch = { navController.navigate("search") { launchSingleTop = true } },
@@ -696,7 +769,7 @@ private fun CardinalMainNav(
         onOpenSettings = { navController.navigate("settings") { launchSingleTop = true } },
         onOpenStarred = { navController.navigate("starred") { launchSingleTop = true } },
         onPreviewChat = { chatId ->
-          skipNextPopTransition = false
+          popTransitionFlag.skip = false
           navController.navigate("chat/$chatId?isPreview=true") { launchSingleTop = true }
         },
       )
@@ -712,7 +785,7 @@ private fun CardinalMainNav(
         hasVipAccess = hasVip,
         onBack = { navController.popBackStack() },
         onOpenMessage = { chatId, messageId ->
-          skipNextPopTransition = false
+          popTransitionFlag.skip = false
           navController.navigate("chat/$chatId?jumpTo=$messageId") { launchSingleTop = true }
         },
       )
@@ -765,11 +838,11 @@ private fun CardinalMainNav(
         mainViewModel = mainViewModel,
         initialJumpMessageId = jumpTo.takeIf { it > 0L },
         onBack = {
-          skipNextPopTransition = false
+          popTransitionFlag.skip = false
           navController.popBackStack()
         },
         onSwipeBackExit = {
-          skipNextPopTransition = true
+          popTransitionFlag.skip = true
           navController.popBackStack()
         },
         onOpenChatInfo = { id, chatType ->
@@ -824,7 +897,7 @@ private fun CardinalMainNav(
         onBack = { navController.popBackStack() },
         onOpenChat = { chatId -> navController.navigate("chat/$chatId") { launchSingleTop = true } },
         onPreviewChat = { chatId ->
-          skipNextPopTransition = false
+          popTransitionFlag.skip = false
           navController.navigate("chat/$chatId?isPreview=true") { launchSingleTop = true }
         },
       )
@@ -880,6 +953,8 @@ private fun UserProfilePreviewDialog(
   preview: UserProfilePreviewState,
   onDismiss: () -> Unit,
   onSendMessage: () -> Unit,
+  onStartVoiceCall: (() -> Unit)? = null,
+  onStartVideoCall: (() -> Unit)? = null,
 ) {
   val extColors = LocalCardinalColors.current
   val dialogBg = if (extColors.isDark) Color(0xFF1C2130) else Color.White
@@ -1050,6 +1125,35 @@ private fun UserProfilePreviewDialog(
           )
           Spacer(modifier = Modifier.width(8.dp))
           Text("ارسال پیام")
+        }
+        if (onStartVoiceCall != null || onStartVideoCall != null) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            if (onStartVoiceCall != null) {
+              FilledTonalButton(
+                onClick = onStartVoiceCall,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("profile_preview_voice_call_btn"),
+              ) {
+                Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("تماس صوتی", maxLines = 1)
+              }
+            }
+            if (onStartVideoCall != null) {
+              FilledTonalButton(
+                onClick = onStartVideoCall,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("profile_preview_video_call_btn"),
+              ) {
+                Icon(Icons.Default.Videocam, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("تماس تصویری", maxLines = 1)
+              }
+            }
+          }
         }
       }
     },

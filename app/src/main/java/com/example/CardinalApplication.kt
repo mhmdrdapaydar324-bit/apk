@@ -112,7 +112,12 @@ class CardinalApplication : Application(), ImageLoaderFactory {
         val memInfo = ActivityManager.MemoryInfo()
         am.getMemoryInfo(memInfo)
         val totalGb = memInfo.totalMem.toDouble() / (1024.0 * 1024.0 * 1024.0)
-        am.isLowRamDevice || am.memoryClass <= 256 || totalGb in 0.1..4.3
+        val cores = Runtime.getRuntime().availableProcessors()
+        am.isLowRamDevice ||
+          am.memoryClass <= 256 ||
+          totalGb in 0.1..4.3 ||
+          (cores <= 4 && totalGb <= 6.5) ||
+          (Build.VERSION.SDK_INT <= Build.VERSION_CODES.R && totalGb <= 6.2)
       }
     }.getOrDefault(false)
     Coil.setImageLoader(this)

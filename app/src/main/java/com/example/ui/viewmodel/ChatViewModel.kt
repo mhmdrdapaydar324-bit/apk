@@ -120,8 +120,12 @@ class ChatViewModel(
   private var currentChatId: Long = initialChatId
 
   private val prehydratedMessages: List<MessageDto> =
-    if (!initialIsPreview && initialChatId > 0L) repo.getMemoryCachedMessages(initialChatId)
-    else emptyList()
+    if (!initialIsPreview && initialChatId > 0L) {
+      val initialCap = if (com.example.CardinalApplication.isLowRamProfile) 18 else 30
+      repo.getMemoryCachedMessages(initialChatId).take(initialCap)
+    } else {
+      emptyList()
+    }
 
   private val _uiState =
     MutableStateFlow(
@@ -457,7 +461,11 @@ class ChatViewModel(
           withContext(Dispatchers.IO) {
             Triple(
               if (hasInitialChat) null else repo.getCachedChat(uid, targetChatId),
-              if (hasPrehydratedMessages) emptyList() else repo.getLatestCachedMessages(targetChatId, limit = 30),
+              if (hasPrehydratedMessages) emptyList()
+              else repo.getLatestCachedMessages(
+                targetChatId,
+                limit = if (com.example.CardinalApplication.isLowRamProfile) 20 else 30,
+              ),
               repo.getDraftText(targetChatId),
             )
           }

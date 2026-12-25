@@ -58,6 +58,7 @@ import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -276,7 +277,7 @@ private object GifVideoPlayerCoordinator {
   }
 }
 
-private val avatarRingBitmapCache = LruCache<Long, ImageBitmap>(12)
+private val avatarRingBitmapCache = LruCache<Long, ImageBitmap>(32)
 
 private fun renderAvatarRingBitmap(
   sizePx: Int,
@@ -516,9 +517,12 @@ fun CardinalAvatar(
   onClick: (() -> Unit)? = null,
 ) {
   val extColors = LocalCardinalColors.current
-  val downloadedHeavy = LocalDownloadedHeavyAvatars.current
-  val onMarkHeavyDownloaded = LocalOnMarkHeavyAvatarDownloaded.current
   val resolvedUrl = remember(avatarUrl) { Formatters.resolveMediaUrl(avatarUrl) }
+  val needsHeavyLookup = avatarIsHeavy && !resolvedUrl.isNullOrBlank()
+  val userRequestedHeavyFromGlobal =
+    if (needsHeavyLookup) resolvedUrl in LocalDownloadedHeavyAvatars.current else false
+  val onMarkHeavyDownloaded =
+    if (needsHeavyLookup) LocalOnMarkHeavyAvatarDownloaded.current else null
   val dataBitmap =
     if (!resolvedUrl.isNullOrBlank() && resolvedUrl.startsWith("data:image/", ignoreCase = true)) {
       rememberDataUriImageBitmap(resolvedUrl, maxDim = 128)
@@ -526,18 +530,22 @@ fun CardinalAvatar(
       null
     }
   var sessionRequestedHeavyLoad by remember(resolvedUrl) { mutableStateOf(false) }
-  val userRequestedHeavyLoad =
-    sessionRequestedHeavyLoad || (!resolvedUrl.isNullOrBlank() && resolvedUrl in downloadedHeavy)
+  val userRequestedHeavyLoad = sessionRequestedHeavyLoad || userRequestedHeavyFromGlobal
   val bgColor = remember(avatarColor) { Formatters.parseHexColor(avatarColor, fallback = VerifiedBlue) }
+  val useFlatLowRamBg = compactListMode && CardinalApplication.isLowRamProfile
   val avatarBrush =
-    remember(bgColor) {
-      val colorKey = bgColor.value.toLong()
-      avatarBrushCache.get(colorKey)
-        ?: Brush.linearGradient(
-          colors = listOf(bgColor, bgColor.copy(alpha = 0.78f)),
-          start = Offset.Zero,
-          end = Offset(140f, 140f),
-        ).also { avatarBrushCache.put(colorKey, it) }
+    if (useFlatLowRamBg) {
+      remember(bgColor) { SolidColor(bgColor) }
+    } else {
+      remember(bgColor) {
+        val colorKey = bgColor.value.toLong()
+        avatarBrushCache.get(colorKey)
+          ?: Brush.linearGradient(
+            colors = listOf(bgColor, bgColor.copy(alpha = 0.78f)),
+            start = Offset.Zero,
+            end = Offset(140f, 140f),
+          ).also { avatarBrushCache.put(colorKey, it) }
+      }
     }
   val savedBrush = SAVED_AVATAR_BRUSH
   val supportBotBrush = SUPPORT_BOT_BRUSH
@@ -621,7 +629,7 @@ fun CardinalAvatar(
               compactListMode = compactListMode,
               onRequestHeavy = {
                 sessionRequestedHeavyLoad = true
-                if (!resolvedUrl.isNullOrBlank()) onMarkHeavyDownloaded(resolvedUrl)
+                if (!resolvedUrl.isNullOrBlank()) onMarkHeavyDownloaded?.invoke(resolvedUrl)
               },
             )
           }
@@ -651,7 +659,7 @@ fun CardinalAvatar(
         compactListMode = compactListMode,
         onRequestHeavy = {
           sessionRequestedHeavyLoad = true
-          if (!resolvedUrl.isNullOrBlank()) onMarkHeavyDownloaded(resolvedUrl)
+          if (!resolvedUrl.isNullOrBlank()) onMarkHeavyDownloaded?.invoke(resolvedUrl)
         },
       )
     }
@@ -731,8 +739,8 @@ private fun CardinalAvatarInner(
       val decodePx = with(LocalDensity.current) { size.roundToPx().coerceAtLeast(32) }
       val targetPx =
         when {
-          lowRamOrCompact -> decodePx.coerceAtMost(96)
-          size <= 64.dp -> 96
+          lowRamOrCompact -> decodePx.coerceAtMost(if (CardinalApplication.isLowRamProfile) 96 else 144)
+          size <= 64.dp -> 144
           else -> decodePx
         }
       val imageRequest =
@@ -740,7 +748,7 @@ private fun CardinalAvatarInner(
           ImageRequest.Builder(context)
             .data(resolvedUrl)
             .memoryCacheKey("${resolvedUrl}_${targetPx}")
-            .size(targetPx, targetPx)
+            .size(coil.size.Size(targetPx, targetPx))
             .precision(Precision.EXACT)
             .bitmapConfig(if (lowRamOrCompact) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
             .crossfade(false)
@@ -1705,6 +1713,13 @@ fun LinkMediaCard(
   }
   var showLightbox by remember { mutableStateOf(false) }
   var showVideoPlayer by remember { mutableStateOf(false) }
+  var showWebView by remember { mutableStateOf(false) }
+  val canOpenWebView = remember(safeMediaUrl) { isSafeHttpUrl(safeMediaUrl) }
+  val openEyeMode: () -> Unit = {
+    if (!openInChromeCustomTab(context, safeMediaUrl)) {
+      showWebView = true
+    }
+  }
 
   val startDownloadAndMaybeOpen: (Boolean) -> Unit = { autoOpenVideo ->
     scope.launch {
@@ -2050,8 +2065,9 @@ fun LinkMediaCard(
             }
           }
         }
-      val maxWpx = remember(density) { with(density) { 264.dp.roundToPx() }.coerceIn(320, 1080) }
-      val maxHpx = remember(density) { with(density) { 310.dp.roundToPx() }.coerceIn(320, 1280) }
+      val mediaCapPx = if (CardinalApplication.isLowRamProfile) 540 else 720
+      val maxWpx = remember(density, mediaCapPx) { with(density) { 264.dp.roundToPx() }.coerceIn(320, mediaCapPx) }
+      val maxHpx = remember(density, mediaCapPx) { with(density) { 310.dp.roundToPx() }.coerceIn(320, mediaCapPx) }
 
       Box(
         modifier =
@@ -2079,7 +2095,10 @@ fun LinkMediaCard(
                 .size(coil.size.Size(maxWpx, maxHpx))
                 .scale(coil.size.Scale.FIT)
                 .precision(Precision.INEXACT)
-                .crossfade(100)
+                .apply {
+                  if (CardinalApplication.isLowRamProfile) crossfade(false)
+                  else crossfade(100)
+                }
                 .setParameter("retry_key", retryKey)
                 .build()
             }
@@ -2359,75 +2378,120 @@ fun LinkMediaCard(
         }
       }
 
-      Box(
-        modifier =
-          Modifier.size(56.dp)
-            .clip(CircleShape)
-            .background(Color.Black.copy(alpha = 0.62f)),
-        contentAlignment = Alignment.Center,
-      ) {
-        when {
-          isDownloading -> {
-            val prog = downloadingInfo?.progress ?: 0f
+      if (isDownloading) {
+        val prog = downloadingInfo?.progress ?: 0f
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(12.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Box(
+            modifier =
+              Modifier.size(52.dp)
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.68f))
+                .clickable { showVideoPlayer = true }
+                .testTag("video_card_play_during_download_btn"),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.PlayArrow,
+              contentDescription = "پخش آنلاین ویدیو",
+              tint = Color.White,
+              modifier = Modifier.size(30.dp),
+            )
+          }
+          Box(
+            modifier =
+              Modifier.size(52.dp)
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.68f))
+                .clickable { downloadManager.cancelDownload(safeMediaUrl) }
+                .testTag("video_card_cancel_download_btn"),
+            contentAlignment = Alignment.Center,
+          ) {
             if (prog > 0.02f) {
               CircularProgressIndicator(
                 progress = { prog },
                 color = Color.White,
                 strokeWidth = 2.8.dp,
-                modifier = Modifier.size(48.dp),
+                modifier = Modifier.size(46.dp),
               )
             } else {
               CircularProgressIndicator(
                 color = Color.White,
                 strokeWidth = 2.8.dp,
-                modifier = Modifier.size(48.dp),
+                modifier = Modifier.size(46.dp),
               )
             }
             Icon(
               imageVector = Icons.Default.Close,
-              contentDescription = "لغو دانلود",
+              contentDescription = "توقف دانلود",
               tint = Color.White,
               modifier = Modifier.size(22.dp),
             )
           }
-          localFile != null -> {
-            Icon(
-              imageVector = Icons.Rounded.PlayArrow,
-              contentDescription = "پخش ویدیو",
-              tint = Color.White,
-              modifier = Modifier.size(32.dp),
-            )
-          }
-          else -> {
-            Icon(
-              imageVector = Icons.Rounded.PlayArrow,
-              contentDescription = "پخش آنلاین ویدیو",
-              tint = Color.White,
-              modifier = Modifier.size(32.dp),
-            )
-          }
         }
-      }
-
-      if (localFile == null && !isDownloading) {
+      } else {
         Box(
           modifier =
-            Modifier.align(Alignment.BottomEnd)
-              .padding(6.dp)
-              .minimumInteractiveComponentSize()
-              .size(32.dp)
+            Modifier.size(56.dp)
               .clip(CircleShape)
-              .background(Color.Black.copy(alpha = 0.62f))
-              .clickable { startDownloadAndMaybeOpen(false) }
-              .testTag("video_card_download_btn"),
+              .background(Color.Black.copy(alpha = 0.62f)),
           contentAlignment = Alignment.Center,
         ) {
           Icon(
-            imageVector = Icons.Rounded.Download,
-            contentDescription = "دانلود ویدیو",
+            imageVector = Icons.Rounded.PlayArrow,
+            contentDescription = if (localFile != null) "پخش ویدیو" else "پخش آنلاین ویدیو",
             tint = Color.White,
-            modifier = Modifier.size(18.dp),
+            modifier = Modifier.size(32.dp),
           )
+        }
+      }
+
+      if (canOpenWebView || (localFile == null && !isDownloading)) {
+        Row(
+          modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp),
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          if (canOpenWebView) {
+            Box(
+              modifier =
+                Modifier.minimumInteractiveComponentSize()
+                  .size(32.dp)
+                  .clip(CircleShape)
+                  .background(Color.Black.copy(alpha = 0.62f))
+                  .clickable { openEyeMode() }
+                  .testTag("video_card_webview_btn"),
+              contentAlignment = Alignment.Center,
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.OpenInBrowser,
+                contentDescription = "باز کردن در مرورگر",
+                tint = Color.White,
+                modifier = Modifier.size(18.dp),
+              )
+            }
+          }
+          if (localFile == null && !isDownloading) {
+            Box(
+              modifier =
+                Modifier.minimumInteractiveComponentSize()
+                  .size(32.dp)
+                  .clip(CircleShape)
+                  .background(Color.Black.copy(alpha = 0.62f))
+                  .clickable { startDownloadAndMaybeOpen(false) }
+                  .testTag("video_card_download_btn"),
+              contentAlignment = Alignment.Center,
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Download,
+                contentDescription = "دانلود ویدیو",
+                tint = Color.White,
+                modifier = Modifier.size(18.dp),
+              )
+            }
+          }
         }
       }
 
@@ -2605,6 +2669,19 @@ fun LinkMediaCard(
             overflow = TextOverflow.Ellipsis,
           )
         }
+        if (canOpenWebView) {
+          IconButton(
+            onClick = { openEyeMode() },
+            modifier = Modifier.testTag("file_card_webview_btn"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.OpenInBrowser,
+              contentDescription = "باز کردن در مرورگر",
+              tint = subTint,
+              modifier = Modifier.size(19.dp),
+            )
+          }
+        }
         if (downloadedRecord != null) {
           IconButton(
             onClick = {
@@ -2672,10 +2749,29 @@ fun LinkMediaCard(
       onOpenExternal = {
         if (activeRec != null && validLocalFile != null) {
           downloadManager.openDownloadedFile(context, activeRec)
-        } else {
+        } else if (canOpenWebView) {
           runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeMediaUrl))) }
         }
       },
+      onOpenWebView =
+        if (canOpenWebView) {
+          {
+            showVideoPlayer = false
+            openEyeMode()
+          }
+        } else null,
+    )
+  }
+
+  if (showWebView) {
+    CardinalMediaWebViewDialog(
+      url = safeMediaUrl,
+      title = media.filename ?: if (isVideo) "پخش ویدیو" else "مشاهده فایل",
+      onDismiss = { showWebView = false },
+      onStartDownload =
+        if (localFile == null && !isDownloading) {
+          { startDownloadAndMaybeOpen(false) }
+        } else null,
     )
   }
 
@@ -2977,52 +3073,84 @@ fun CardinalVideoPlayerDialog(
   onDismiss: () -> Unit,
   onSaveToGallery: (() -> Unit)? = null,
   onOpenExternal: () -> Unit = {},
+  onOpenWebView: (() -> Unit)? = null,
 ) {
   val context = LocalContext.current
   val app = remember(context) { context.applicationContext as CardinalApplication }
+  val scope = rememberCoroutineScope()
   val speeds = remember { listOf(0.5f, 1.0f, 1.5f, 2.0f) }
   var speedIndex by remember { mutableIntStateOf(1) }
   var isMuted by remember { mutableStateOf(false) }
   var isBuffering by remember { mutableStateOf(true) }
   var errorText by remember { mutableStateOf<String?>(null) }
   var retryNonce by remember { mutableIntStateOf(0) }
-  var useDirectFallback by remember(streamUrl, localFile) { mutableStateOf(false) }
+  var bypassCache by remember(streamUrl, localFile) { mutableStateOf(false) }
+  var useSelfReferer by remember(streamUrl, localFile) { mutableStateOf(false) }
   var autoRetryCount by remember(streamUrl, localFile) { mutableIntStateOf(0) }
-  var pendingDelayedRetry by remember(streamUrl, localFile) { mutableStateOf(false) }
+  var pendingDelayedRetryMs by remember(streamUrl, localFile) { mutableLongStateOf(0L) }
+  var htmlFallbackTried by remember(streamUrl, localFile) { mutableStateOf(false) }
+  var forceHtmlResolve by remember(streamUrl, localFile) { mutableStateOf(false) }
   var resumePositionMs by remember(streamUrl, localFile) { mutableLongStateOf(0L) }
   var showSlowServerHint by remember { mutableStateOf(false) }
 
   val useLocal = localFile != null && localFile.exists() && localFile.length() > 1024L
+  val isDirectLink = remember(streamUrl) { HtmlVideoUrlResolver.isDirectVideoUrl(streamUrl) }
   var resolvedUrl by remember(streamUrl, useLocal, retryNonce) { mutableStateOf(streamUrl) }
   var resolvedReferer by remember(streamUrl, useLocal, retryNonce) { mutableStateOf<String?>(null) }
-  var isResolvingLink by remember(streamUrl, useLocal, retryNonce) { mutableStateOf(!useLocal) }
+  var isResolvingLink by remember(streamUrl, useLocal, retryNonce, forceHtmlResolve) {
+    mutableStateOf(!useLocal && (!isDirectLink || forceHtmlResolve))
+  }
 
-  LaunchedEffect(streamUrl, useLocal, retryNonce) {
+  LaunchedEffect(streamUrl, useLocal, retryNonce, forceHtmlResolve) {
     if (useLocal) {
+      resolvedUrl = streamUrl
+      resolvedReferer = null
+      isResolvingLink = false
+    } else if (isDirectLink && !forceHtmlResolve) {
+      // Zero-delay startup for direct .mp4/.webm/.m3u8 links (skip pre-probe)
       resolvedUrl = streamUrl
       resolvedReferer = null
       isResolvingLink = false
     } else {
       isResolvingLink = true
-      val res = HtmlVideoUrlResolver.resolveIfNeeded(streamUrl, app.sharedOkHttpClient)
+      val videoClient = CardinalVideoCache.getVideoOkHttpClient(context)
+      val res =
+        HtmlVideoUrlResolver.resolveIfNeeded(
+          url = streamUrl,
+          baseClient = videoClient,
+          forceRefresh = forceHtmlResolve,
+        )
       resolvedUrl = res.directUrl
       resolvedReferer = res.referer
       isResolvingLink = false
     }
   }
 
+  val activeReferer =
+    when {
+      useLocal -> null
+      useSelfReferer -> HtmlVideoUrlResolver.originForUrl(resolvedUrl)
+      else -> resolvedReferer
+    }
+
   val playbackUri = remember(useLocal, localFile, resolvedUrl) {
     if (useLocal && localFile != null) Uri.fromFile(localFile) else Uri.parse(resolvedUrl)
   }
 
   val exoPlayer =
-    remember(playbackUri, resolvedReferer, retryNonce, useDirectFallback, isResolvingLink) {
+    remember(playbackUri, activeReferer, retryNonce, bypassCache, isResolvingLink) {
       if (isResolvingLink) {
         null
       } else {
+        val lowRam = CardinalApplication.isLowRamProfile
         val loadControl =
           DefaultLoadControl.Builder()
-            .setBufferDurationsMs(3_000, 45_000, 1_000, 2_000)
+            .setBufferDurationsMs(
+              if (lowRam) 12_000 else 15_000,
+              if (lowRam) 30_000 else 60_000,
+              1_200,
+              2_500,
+            )
             .build()
         ExoPlayer.Builder(context)
           .setLoadControl(loadControl)
@@ -3031,16 +3159,18 @@ fun CardinalVideoPlayerDialog(
             val dataSourceFactory =
               when {
                 useLocal -> DefaultDataSource.Factory(context)
-                useDirectFallback ->
+                bypassCache ->
                   CardinalVideoCache.createDirectDataSourceFactory(
                     app.sharedOkHttpClient,
-                    referer = resolvedReferer,
+                    referer = activeReferer,
+                    includeOrigin = true,
                   )
                 else ->
                   CardinalVideoCache.createDataSourceFactory(
                     context,
                     app.sharedOkHttpClient,
-                    referer = resolvedReferer,
+                    referer = activeReferer,
+                    includeOrigin = true,
                   )
               }
             val mediaSource =
@@ -3068,27 +3198,84 @@ fun CardinalVideoPlayerDialog(
           if (playbackState == Player.STATE_READY) {
             errorText = null
             showSlowServerHint = false
-            pendingDelayedRetry = false
+            pendingDelayedRetryMs = 0L
           }
         }
 
         override fun onPlayerError(error: PlaybackException) {
-          if (!useLocal && autoRetryCount < 2) {
+          val isParseOrFormatError =
+            generateSequence<Throwable>(error) { it.cause }.any { t ->
+              val name = t.javaClass.simpleName
+              name.contains("UnrecognizedInputFormatException") ||
+                name.contains("ParserException") ||
+                (t.message?.contains("html", ignoreCase = true) == true)
+            }
+
+          if (!useLocal && isParseOrFormatError && !htmlFallbackTried) {
+            htmlFallbackTried = true
+            resumePositionMs = 0L
+            isBuffering = true
+            isResolvingLink = true
+            errorText = null
+            scope.launch {
+              val videoClient = CardinalVideoCache.getVideoOkHttpClient(context)
+              val res =
+                HtmlVideoUrlResolver.resolveIfNeeded(
+                  url = streamUrl,
+                  baseClient = videoClient,
+                  forceRefresh = true,
+                )
+              if (res.wasHtmlWrapper || res.directUrl != resolvedUrl || res.referer != resolvedReferer) {
+                resolvedUrl = res.directUrl
+                resolvedReferer = res.referer
+                forceHtmlResolve = true
+                bypassCache = false
+                useSelfReferer = false
+                isResolvingLink = false
+                retryNonce++
+              } else {
+                isResolvingLink = false
+                isBuffering = false
+                errorText = "پخش ویدیو با خطا مواجه شد. اتصال اینترنت یا پخش‌کننده گوشی را بررسی کنید."
+              }
+            }
+            return
+          }
+
+          if (!useLocal && autoRetryCount < 4) {
             resumePositionMs = playerInstance.currentPosition.coerceAtLeast(0L)
             isBuffering = true
             errorText = null
-            if (!useDirectFallback) {
-              autoRetryCount = 1
-              useDirectFallback = true
-            } else {
-              autoRetryCount = 2
-              pendingDelayedRetry = true
+            val nextAttempt = autoRetryCount + 1
+            autoRetryCount = nextAttempt
+            when (nextAttempt) {
+              1 -> {
+                // Stage 1: transient reconnect on current source
+                pendingDelayedRetryMs = 1_200L
+              }
+              2 -> {
+                // Stage 2: bypass SimpleCache Range chunking
+                bypassCache = true
+                pendingDelayedRetryMs = 2_500L
+              }
+              3 -> {
+                // Stage 3: bypass cache + self Referer/Origin for hotlink-protected CDNs
+                bypassCache = true
+                useSelfReferer = true
+                pendingDelayedRetryMs = 4_000L
+              }
+              else -> {
+                // Stage 4: clean direct retry without Referer
+                bypassCache = true
+                useSelfReferer = false
+                pendingDelayedRetryMs = 6_000L
+              }
             }
             return
           }
           isBuffering = false
           showSlowServerHint = false
-          pendingDelayedRetry = false
+          pendingDelayedRetryMs = 0L
           errorText = "پخش ویدیو با خطا مواجه شد. اتصال اینترنت یا پخش‌کننده گوشی را بررسی کنید."
         }
       }
@@ -3099,15 +3286,16 @@ fun CardinalVideoPlayerDialog(
     }
   }
 
-  LaunchedEffect(pendingDelayedRetry) {
-    if (pendingDelayedRetry) {
-      delay(1_500L)
-      pendingDelayedRetry = false
+  LaunchedEffect(pendingDelayedRetryMs) {
+    val waitMs = pendingDelayedRetryMs
+    if (waitMs > 0L) {
+      delay(waitMs)
+      pendingDelayedRetryMs = 0L
       retryNonce++
     }
   }
 
-  LaunchedEffect(isResolvingLink, isBuffering, errorText, retryNonce, useDirectFallback, pendingDelayedRetry) {
+  LaunchedEffect(isResolvingLink, isBuffering, errorText, retryNonce, bypassCache, useSelfReferer, pendingDelayedRetryMs) {
     showSlowServerHint = false
     if ((isResolvingLink || isBuffering) && errorText == null) {
       delay(4_000L)
@@ -3173,7 +3361,7 @@ fun CardinalVideoPlayerDialog(
               shape = RoundedCornerShape(12.dp),
             ) {
               Text(
-                text = "در حال دریافت ویدیو از سرور... لطفاً چند لحظه صبر کنید",
+                text = "اتصال به سرور کند است، در حال بارگذاری ویدیو...",
                 color = Color.White.copy(alpha = 0.92f),
                 style = MaterialTheme.typography.bodySmall,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -3211,9 +3399,12 @@ fun CardinalVideoPlayerDialog(
               Button(
                 onClick = {
                   resumePositionMs = 0L
-                  useDirectFallback = false
+                  bypassCache = false
+                  useSelfReferer = false
                   autoRetryCount = 0
-                  pendingDelayedRetry = false
+                  pendingDelayedRetryMs = 0L
+                  htmlFallbackTried = false
+                  forceHtmlResolve = false
                   errorText = null
                   isBuffering = true
                   retryNonce++
@@ -3228,6 +3419,23 @@ fun CardinalVideoPlayerDialog(
                 border = BorderStroke(1.dp, Color.White.copy(alpha = 0.45f)),
               ) {
                 Text("باز کردن با پخش‌کننده گوشی")
+              }
+            }
+            if (onOpenWebView != null) {
+              OutlinedButton(
+                onClick = onOpenWebView,
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.45f)),
+                modifier = Modifier.testTag("video_player_error_webview_btn"),
+              ) {
+                Icon(
+                  Icons.Rounded.OpenInBrowser,
+                  contentDescription = null,
+                  tint = Color.White,
+                  modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.size(6.dp))
+                Text("باز کردن در مرورگر")
               }
             }
           }
@@ -3283,6 +3491,14 @@ fun CardinalVideoPlayerDialog(
               contentDescription = if (isMuted) "وصل صدا" else "بی‌صدا",
               tint = Color.White,
             )
+          }
+          if (onOpenWebView != null) {
+            IconButton(
+              onClick = onOpenWebView,
+              modifier = Modifier.testTag("video_player_webview_btn"),
+            ) {
+              Icon(Icons.Rounded.OpenInBrowser, contentDescription = "باز کردن در مرورگر", tint = Color.White)
+            }
           }
           if (!isDownloaded) {
             val dl = downloadState as? DownloadState.Downloading
@@ -4007,7 +4223,15 @@ private val ITALIC_SPAN_STYLE =
     textGeometricTransform = TextGeometricTransform(skewX = -0.22f),
   )
 
-private val RICH_MESSAGE_CACHE = android.util.LruCache<String, AnnotatedString>(400)
+private data class RichTextCacheKey(
+  val text: String,
+  val baseColor: Long,
+  val linkColor: Long,
+  val codeBg: Long,
+  val highlightUser: String?,
+)
+
+private val RICH_MESSAGE_CACHE = android.util.LruCache<RichTextCacheKey, AnnotatedString>(400)
 
 private fun buildRichMessageAnnotatedString(
   raw: String,
@@ -4017,11 +4241,20 @@ private fun buildRichMessageAnnotatedString(
   codeBg: Color,
   highlightUsername: String? = null,
 ): AnnotatedString {
-  val spoilerKey =
-    if (revealedSpoilers.isEmpty()) "" else revealedSpoilers.sorted().joinToString(",")
+  val canCache = raw.length <= 2000 && revealedSpoilers.isEmpty()
   val cacheKey =
-    "$raw|$spoilerKey|${baseColor.value}|${linkColor.value}|${codeBg.value}|${highlightUsername.orEmpty()}"
-  RICH_MESSAGE_CACHE.get(cacheKey)?.let { return it }
+    if (canCache) {
+      RichTextCacheKey(
+        text = raw,
+        baseColor = baseColor.value.toLong(),
+        linkColor = linkColor.value.toLong(),
+        codeBg = codeBg.value.toLong(),
+        highlightUser = highlightUsername,
+      )
+    } else null
+  if (cacheKey != null) {
+    RICH_MESSAGE_CACHE.get(cacheKey)?.let { return it }
+  }
   val built = buildAnnotatedString {
   val lines = if (!raw.contains('\n')) listOf(raw) else raw.split('\n')
   var spoilerCounter = 0
@@ -4202,7 +4435,9 @@ private fun buildRichMessageAnnotatedString(
     if (lineIdx < lines.lastIndex) append('\n')
   }
   }
-  RICH_MESSAGE_CACHE.put(cacheKey, built)
+  if (cacheKey != null) {
+    RICH_MESSAGE_CACHE.put(cacheKey, built)
+  }
   return built
 }
 

@@ -1,10 +1,14 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -46,6 +50,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.CardinalApplication
 import com.example.data.media.AvatarUploadHelper
 import com.example.data.media.AvatarUploadState
 import com.example.data.model.*
@@ -86,6 +91,39 @@ fun ChatInfoScreen(
   val scope = rememberCoroutineScope()
   val context = LocalContext.current
   val extColors = LocalCardinalColors.current
+  val callManager = remember(context) { (context.applicationContext as CardinalApplication).callManager }
+  var pendingCallAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+  val callPermLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+      val hasAudio =
+        results[Manifest.permission.RECORD_AUDIO] == true ||
+          ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+      if (hasAudio) {
+        pendingCallAction?.invoke()
+      } else {
+        Toast.makeText(context, "برای برقراری تماس دسترسی به میکروفون لازم است.", Toast.LENGTH_SHORT).show()
+      }
+      pendingCallAction = null
+    }
+  val launchCallWithPerms: (Boolean, () -> Unit) -> Unit = { needVideo, action ->
+    val hasAudio =
+      ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+        PackageManager.PERMISSION_GRANTED
+    val hasCam =
+      !needVideo ||
+        ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+          PackageManager.PERMISSION_GRANTED
+    if (hasAudio && hasCam) {
+      action()
+    } else {
+      pendingCallAction = action
+      val perms =
+        if (needVideo) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+        else arrayOf(Manifest.permission.RECORD_AUDIO)
+      callPermLauncher.launch(perms)
+    }
+  }
   val currentUser by mainViewModel.currentUserFlow.collectAsStateWithLifecycle()
   @Suppress("DEPRECATION")
   val clipboard = LocalClipboardManager.current
@@ -587,6 +625,52 @@ fun ChatInfoScreen(
                   },
                   modifier = Modifier.weight(1f),
                 )
+              }
+            }
+            if (currentChat.type == "private" && !currentChat.isSupportBotChat() && !currentChat.isSavedChat() && chatId > 0L) {
+              Spacer(modifier = Modifier.height(10.dp))
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                FilledTonalButton(
+                  onClick = {
+                    launchCallWithPerms(false) {
+                      callManager.startCall(
+                        chatId = chatId,
+                        chatTitle = displayTitle,
+                        chatType = currentChat.type,
+                        chatAvatarUrl = heroAvatarUrl,
+                        callType = "voice",
+                      )
+                    }
+                  },
+                  shape = RoundedCornerShape(10.dp),
+                  modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("chat_voice_call_btn"),
+                ) {
+                  Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(18.dp))
+                  Spacer(Modifier.width(6.dp))
+                  Text("تماس صوتی", maxLines = 1)
+                }
+                FilledTonalButton(
+                  onClick = {
+                    launchCallWithPerms(true) {
+                      callManager.startCall(
+                        chatId = chatId,
+                        chatTitle = displayTitle,
+                        chatType = currentChat.type,
+                        chatAvatarUrl = heroAvatarUrl,
+                        callType = "video",
+                      )
+                    }
+                  },
+                  shape = RoundedCornerShape(10.dp),
+                  modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("chat_video_call_btn"),
+                ) {
+                  Icon(Icons.Default.Videocam, contentDescription = null, modifier = Modifier.size(18.dp))
+                  Spacer(Modifier.width(6.dp))
+                  Text("تماس تصویری", maxLines = 1)
+                }
               }
             }
             if (!currentChat.isSupportBotChat() && currentChat.canChangeChatSettings()) {

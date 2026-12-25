@@ -18,6 +18,7 @@ import com.example.util.Formatters
 import com.example.util.hasVipOrOfficialBadge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
@@ -889,6 +890,34 @@ class MainViewModel(
 
   fun clearActiveChatIdIfMatches(chatId: Long) {
     syncEngine.clearActiveChatIdIfMatches(chatId)
+  }
+
+  fun markChatReadDeferred(
+    chatId: Long,
+    maxVisibleMessageId: Long,
+    reachedBottomOfChat: Boolean = true,
+  ) {
+    if (chatId <= 0L || maxVisibleMessageId <= 0L) return
+    viewModelScope.launch {
+      delay(120L)
+      val res = repo.markRead(chatId, maxVisibleMessageId)
+      if (res is ApiResult.Success) {
+        val effectiveUnread = if (reachedBottomOfChat) 0 else res.data.unreadCount
+        val effectiveReadId = res.data.lastReadMessageId ?: maxVisibleMessageId
+        _uiState.update { st ->
+          val updatedChats =
+            st.chats.map { c ->
+              if (c.id == chatId) {
+                c.copy(
+                  unreadCount = effectiveUnread,
+                  lastReadMessageId = maxOf(c.lastReadMessageId ?: 0L, effectiveReadId),
+                )
+              } else c
+            }
+          st.copy(chats = updatedChats)
+        }
+      }
+    }
   }
 
   fun selectTab(tab: ChatFilterTab) {
