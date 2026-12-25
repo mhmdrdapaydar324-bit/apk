@@ -264,6 +264,16 @@ object AnimeSiteHelpers {
     return if (kept.isEmpty()) basePart else "$basePart?${kept.joinToString("&")}"
   }
 
+  fun decodeAnimeNinjaRawOrigin(rawUrl: String): String? {
+    val clean = fixDoubleSlash(rawUrl.trim())
+    val m = NINJA_MEDIA_RE.find(clean) ?: return null
+    val decoded = runCatching {
+      String(Base64.decode(m.groupValues[1], Base64.URL_SAFE or Base64.NO_WRAP))
+    }.getOrNull()
+    return decoded?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+      ?.let { fixDoubleSlash(it) }
+  }
+
   fun decodeAnimeNinjaPoster(rawUrl: String, width: Int = 480): String {
     val clean = fixDoubleSlash(rawUrl.trim())
     val m = NINJA_MEDIA_RE.find(clean)
@@ -278,9 +288,26 @@ object AnimeSiteHelpers {
     return wrapPhotonImageUrl(clean, width = width, shard = 0)
   }
 
-  fun posterFallbackChain(url: String): List<String> {
+  fun posterFallbackChain(url: String, width: Int = 480): List<String> {
     val clean = fixDoubleSlash(url.trim())
     if (clean.isBlank()) return emptyList()
+
+    // Anime-Ninja Iranian proxy (/media/...) loads fastest & without VPN in Iran;
+    // keep it FIRST, then Photon shards (for VPN / outages), then raw origin.
+    if (clean.contains("anime-ninja", ignoreCase = true) && clean.contains("/media/", ignoreCase = true)) {
+      val origin = decodeAnimeNinjaRawOrigin(clean)
+      if (!origin.isNullOrBlank()) {
+        return linkedSetOf(
+          clean,
+          wrapPhotonImageUrl(origin, width = width, shard = 0),
+          wrapPhotonImageUrl(origin, width = width, shard = 1),
+          wrapPhotonImageUrl(origin, width = width, shard = 2),
+          origin,
+        ).toList()
+      }
+      return listOf(clean)
+    }
+
     val photonMatch = PHOTON_SHARD_RE.find(clean)
     if (photonMatch != null) {
       val remainder = photonMatch.groupValues[2]
@@ -295,8 +322,9 @@ object AnimeSiteHelpers {
     val host = extractHost(clean)
     if (host != null && host in PHOTON_CDN_HOSTS) {
       return linkedSetOf(
-        wrapPhotonImageUrl(clean, width = 480, shard = 0),
-        wrapPhotonImageUrl(clean, width = 480, shard = 1),
+        wrapPhotonImageUrl(clean, width = width, shard = 0),
+        wrapPhotonImageUrl(clean, width = width, shard = 1),
+        wrapPhotonImageUrl(clean, width = width, shard = 2),
         clean,
       ).toList()
     }
@@ -323,13 +351,16 @@ object AnimeSiteHelpers {
 
   fun refererForPoster(posterUrl: String, siteBaseUrl: String): String? {
     val lower = posterUrl.lowercase()
+    if (lower.contains("anime-ninja") && lower.contains("/media/")) {
+      return "https://www.anime-ninja.com/"
+    }
     if (lower.contains("anilist.co") ||
       lower.contains("anilistcdn") ||
       lower.contains(".wp.com/")
     ) {
       return null
     }
-    return siteBaseUrl.trimEnd('/') + "/"
+    return siteBaseUrl.trimEnd('/').takeIf { it.isNotBlank() }?.let { "$it/" }
   }
 
   fun normalizePersianDigits(input: String): String {
@@ -417,6 +448,19 @@ object AnimeSiteHelpers {
 
   fun extractRating(raw: String): String = RATING_RE.find(normalizePersianDigits(raw))?.groupValues?.get(1).orEmpty()
 
+  private val VALID_RATING_NUM_RE = Regex("""^(\d{1,2}(?:\.\d{1,2})?)$""")
+
+  fun cleanValidRating(raw: String?): String {
+    if (raw.isNullOrBlank()) return ""
+    val normalized = normalizePersianDigits(raw).trim()
+    if (normalized.equals("null", true) || normalized == "[]" || normalized == "{}") return ""
+    val candidate = normalized.substringBefore('/').trim()
+    val match = VALID_RATING_NUM_RE.find(candidate)?.groupValues?.get(1) ?: return ""
+    val value = match.toDoubleOrNull() ?: return ""
+    if (value < 0.1 || value > 10.0) return ""
+    return match
+  }
+
   fun seasonLabel(season: Int): String = "فصل ${toPersianDigits(season.coerceAtLeast(1))}"
 
   fun episodeLabel(episode: Int): String =
@@ -481,5 +525,55 @@ object AnimeSiteHelpers {
         episodes = epBuckets,
       )
     }
+  }
+
+  data class AnimeQualityBatchGroup(
+    val quality: String,
+    val label: String,
+    val urls: List<String>,
+    val count: Int,
+  )
+
+  fun extractQualityGroups(
+    detail: com.example.data.model.AnimeDetailResult,
+    season: Int,
+  ): List<AnimeQualityBatchGroup> {
+    val seasonDirectDownloads = detail.downloads
+      .filter { !it.isDir && it.season == season && it.url.startsWith("http", true) }
+    if (seasonDirectDownloads.isNotEmpty()) {
+      val grouped = linkedMapOf<String, MutableList<AnimeDownloadLink>>()
+      for (dl in seasonDirectDownloads) {
+        val key = dl.quality.trim().ifBlank { "HD" }
+        grouped.getOrPut(key) { mutableListOf() }.add(dl)
+      }
+      return grouped.entries.map { (q, list) ->
+        val sortedUrls = list
+          .sortedWith(compareBy<AnimeDownloadLink> { if (it.episode <= 0) 0 else 1 }.thenBy { it.episode })
+          .map { it.url }
+          .distinct()
+        AnimeQualityBatchGroup(
+          quality = q,
+          label = "همه $q (${toPersianDigits(sortedUrls.size)} قسمت)",
+          urls = sortedUrls,
+          count = sortedUrls.size,
+        )
+      }.filter { it.urls.isNotEmpty() }
+    }
+
+    val seasonStreams = detail.streams
+      .filter { it.season == season && it.url.startsWith("http", true) }
+      .sortedWith(compareBy<AnimeStreamLink> { if (it.episode <= 0) 0 else 1 }.thenBy { it.episode })
+      .map { it.url }
+      .distinct()
+    return if (seasonStreams.isNotEmpty()) {
+      listOf(
+        AnimeQualityBatchGroup(
+          quality = "all",
+          label = "همه قسمت‌ها (${toPersianDigits(seasonStreams.size)} لینک)",
+          urls = seasonStreams,
+          count = seasonStreams.size,
+        )
+      )
+    } else emptyList()
   }
 }

@@ -858,7 +858,9 @@ object GlassButtonParser {
 
   /** Formats message previews (Chat List & Reply quotes) by replacing `[label](url)` with `🔗 label`. */
   fun formatPreview(raw: String): String {
-    if (raw.isEmpty() || !raw.contains("](")) return raw
+    if (raw.isEmpty()) return raw
+    com.example.data.anime.AnimeShareCodec.previewLabel(raw)?.let { return it }
+    if (!raw.contains("](")) return raw
     previewCache.get(raw)?.let { return it }
     val formatted = GLASS_LINK_REGEX.replace(raw) { match ->
       "🔗 ${match.groupValues[1].trim()}"

@@ -864,6 +864,9 @@ private fun CardinalMainNav(
             else "chat/$id?isPreview=$isPreviewTarget"
           navController.navigate(route) { launchSingleTop = true }
         },
+        onOpenAnimeHome = {
+          navController.navigate("anime_home") { launchSingleTop = true }
+        },
       )
     }
 
@@ -934,8 +937,11 @@ private fun CardinalMainNav(
     composable("anime_home") {
       val animeVm: com.example.ui.viewmodel.AnimeHubViewModel =
         viewModel(factory = com.example.ui.viewmodel.AnimeHubViewModel.Factory(repo))
+      val currentChats by mainViewModel.chatsFlow.collectAsStateWithLifecycle()
       com.example.ui.screens.AnimeHomeScreen(
         viewModel = animeVm,
+        repo = repo,
+        initialChats = currentChats,
         onBack = { navController.popBackStack() },
       )
     }

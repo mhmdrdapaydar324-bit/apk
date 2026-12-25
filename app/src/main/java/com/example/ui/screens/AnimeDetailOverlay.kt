@@ -68,6 +68,9 @@ fun AnimeDetailOverlay(
   onExtractDir: (AnimeDownloadLink) -> Unit,
   onPlayNative: (AnimeStreamLink) -> Unit,
   onOpenWebView: (AnimeStreamLink) -> Unit,
+  onShare: (AnimeDetailResult) -> Unit,
+  onExtractAllAndCopy: ((List<String>) -> Unit) -> Unit,
+  onResolveNinjaAction: (AnimeStreamLink, (com.example.data.anime.ResolvedNinjaStream?) -> Unit) -> Unit,
   onShowMessage: (String) -> Unit,
 ) {
   BackHandler(onBack = onBack)
@@ -243,8 +246,9 @@ fun AnimeDetailOverlay(
                   horizontalArrangement = Arrangement.spacedBy(6.dp),
                   verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                  if (!detail?.rating.isNullOrBlank()) {
-                    MetaPill(text = "⭐ ${detail!!.rating}", bg = Color(0x33FCD34D), fg = Color(0xFFFCD34D))
+                  val validRating = remember(detail?.rating) { AnimeSiteHelpers.cleanValidRating(detail?.rating) }
+                  if (validRating.isNotBlank()) {
+                    MetaPill(text = "★ $validRating", bg = Color(0x33FCD34D), fg = Color(0xFFFCD34D))
                   }
                   if (!detail?.year.isNullOrBlank()) {
                     MetaPill(text = detail!!.year, bg = Color(0x28FFFFFF), fg = Color.White)
@@ -306,6 +310,93 @@ fun AnimeDetailOverlay(
                       )
                     }
                   }
+                }
+              }
+            }
+
+            // Quick Action Bar: ▶ Play | 📤 Share | ❤️ Bookmark | ↻ Refresh
+            if (detail != null) {
+              val firstPlayableStream = remember(activeSeasonBucket) {
+                activeSeasonBucket?.episodes?.firstNotNullOfOrNull { ep ->
+                  ep.streams.firstOrNull() ?: ep.downloads.firstOrNull { !it.isDir && it.isPlayableVideo() }?.let { dl ->
+                    AnimeStreamLink(
+                      label = "$heroTitle • ${dl.episodeLabel} (${dl.quality})",
+                      quality = dl.quality,
+                      season = dl.season,
+                      seasonLabel = dl.seasonLabel,
+                      episode = dl.episode,
+                      episodeLabel = dl.episodeLabel,
+                      url = dl.url,
+                      playerType = "video",
+                    )
+                  }
+                }
+              }
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 14.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                if (firstPlayableStream != null) {
+                  Button(
+                    onClick = {
+                      if (firstPlayableStream.playerType == "hexdl_external" ||
+                        firstPlayableStream.url.contains("hexdl.com/player/", ignoreCase = true)
+                      ) {
+                        if (!openInChromeCustomTab(context, firstPlayableStream.url)) {
+                          onOpenWebView(firstPlayableStream)
+                        }
+                      } else if (firstPlayableStream.playerType == "anime_ninja_vod" || firstPlayableStream.isNativeVideo()) {
+                        onPlayNative(firstPlayableStream)
+                      } else {
+                        onOpenWebView(firstPlayableStream)
+                      }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = PremiumRedMid),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("anime_detail_quick_play"),
+                  ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("پخش", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
+                  }
+                }
+                OutlinedButton(
+                  onClick = { onShare(detail) },
+                  border = BorderStroke(1.dp, PremiumRedStart.copy(alpha = 0.65f)),
+                  colors = ButtonDefaults.outlinedButtonColors(containerColor = Color(0x33000000)),
+                  shape = RoundedCornerShape(12.dp),
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                  modifier = Modifier.heightIn(min = 48.dp).testTag("anime_detail_share_button"),
+                ) {
+                  Icon(Icons.Rounded.Share, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                  Spacer(Modifier.width(4.dp))
+                  Text("اشتراک", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
+                }
+                IconButton(
+                  onClick = { onToggleBookmark(detail) },
+                  modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0x44000000)),
+                ) {
+                  Icon(
+                    imageVector = if (detail.isBookmarked) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
+                    contentDescription = "علاقه‌مندی",
+                    tint = if (detail.isBookmarked) PremiumRedStart else Color.White,
+                  )
+                }
+                IconButton(
+                  onClick = onRefresh,
+                  modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0x44000000)),
+                ) {
+                  Icon(Icons.Rounded.Refresh, contentDescription = "تازه‌سازی", tint = Color.White)
                 }
               }
             }
@@ -531,6 +622,102 @@ fun AnimeDetailOverlay(
           }
         }
 
+        // Batch Copy Links Bar (all sites + Animex extract-all)
+        val hasDirsToExtract = detail.downloads.any { it.isDir }
+        val activeSeasonNum = activeSeasonBucket?.season ?: 1
+        val batchGroups = AnimeSiteHelpers.extractQualityGroups(detail, activeSeasonNum)
+        if (batchGroups.isNotEmpty() || hasDirsToExtract) {
+          item(key = "batch_copy_bar") {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Text(
+                text = "کپی دسته‌ای لینک‌ها",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = extColors.textPrimary,
+                modifier = Modifier.padding(horizontal = 12.dp),
+              )
+              LazyRow(
+                contentPadding = PaddingValues(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                items(batchGroups, key = { "batch_${it.quality}" }) { group ->
+                  Surface(
+                    onClick = {
+                      val joined = group.urls.joinToString("\n")
+                      clipboard.setText(AnnotatedString(joined))
+                      onShowMessage("لینک ${AnimeSiteHelpers.toPersianDigits(group.count)} قسمت (${group.quality}) کپی شد.")
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    color = OnlineEmerald.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, OnlineEmerald.copy(alpha = 0.45f)),
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("anime_batch_copy_${group.quality}"),
+                  ) {
+                    Row(
+                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                      Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        tint = OnlineEmerald,
+                        modifier = Modifier.size(16.dp),
+                      )
+                      Text(
+                        text = group.label,
+                        color = OnlineEmerald,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                      )
+                    }
+                  }
+                }
+                if (hasDirsToExtract) {
+                  item(key = "extract_all_and_copy") {
+                    val isBusy = state.extractingDirUrls.isNotEmpty()
+                    Button(
+                      onClick = {
+                        onExtractAllAndCopy { urls ->
+                          if (urls.isNotEmpty()) {
+                            clipboard.setText(AnnotatedString(urls.joinToString("\n")))
+                            onShowMessage("لینک ${AnimeSiteHelpers.toPersianDigits(urls.size)} فایل استخراج و کپی شد.")
+                          } else {
+                            onShowMessage("فایل مستقیمی در پوشه‌ها یافت نشد.")
+                          }
+                        }
+                      },
+                      enabled = !isBusy,
+                      colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0EA5E9)),
+                      shape = RoundedCornerShape(12.dp),
+                      contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                      modifier = Modifier.heightIn(min = 48.dp).testTag("anime_extract_all_copy"),
+                    ) {
+                      if (isBusy) {
+                        CircularProgressIndicator(
+                          color = Color.White,
+                          strokeWidth = 2.dp,
+                          modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("در حال استخراج…", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                      } else {
+                        Text("⚡ استخراج و کپی همه لینک‌ها", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
         // Episode Bucket Cards
         if (visibleEpisodes.isEmpty()) {
           item(key = "no_episodes") {
@@ -604,6 +791,37 @@ fun AnimeDetailOverlay(
                 clipboard.setText(AnnotatedString(url))
                 onShowMessage("لینک کپی شد.")
               },
+              onResolveNinjaAction = { stream ->
+                onResolveNinjaAction(stream) { resolved ->
+                  val directUrl = resolved?.directMp4Url?.takeIf { it.isNotBlank() }
+                    ?: resolved?.m3u8Url?.takeIf { it.isNotBlank() }
+                  if (directUrl.isNullOrBlank()) {
+                    onShowMessage("لینک مستقیم این قسمت دریافت نشد.")
+                  } else {
+                    clipboard.setText(AnnotatedString(directUrl))
+                    if (directUrl.contains(".mp4", ignoreCase = true) && !directUrl.contains(".m3u8", ignoreCase = true)) {
+                      onShowMessage("لینک مستقیم کپی شد و دانلود آغاز شد.")
+                      scope.launch {
+                        val safeTitle = heroTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(50)
+                        val fileName = "${safeTitle}_S${stream.season}_E${stream.episode}.mp4"
+                        val res = downloadManager.download(
+                          url = directUrl,
+                          suggestedFileName = fileName,
+                          category = DownloadCategory.VIDEO,
+                          chatTitle = heroTitle,
+                        )
+                        when (res) {
+                          is DownloadState.Completed -> onShowMessage("دانلود کامل شد.")
+                          is DownloadState.Failed -> onShowMessage(res.message)
+                          else -> Unit
+                        }
+                      }
+                    } else {
+                      onShowMessage("لینک پخش مستقیم (HLS) در کلیپ‌بورد کپی شد.")
+                    }
+                  }
+                }
+              },
             )
           }
         }
@@ -627,6 +845,7 @@ private fun AnimeEpisodeBucketCard(
   onCancelDownload: (String) -> Unit,
   onExportDownload: (DownloadState.Completed) -> Unit,
   onCopyUrl: (String) -> Unit,
+  onResolveNinjaAction: (AnimeStreamLink) -> Unit,
 ) {
   val extColors = LocalCardinalColors.current
   val context = LocalContext.current
@@ -732,16 +951,41 @@ private fun AnimeEpisodeBucketCard(
                   maxLines = 1,
                 )
               }
-              IconButton(
-                onClick = { onCopyUrl(stream.url) },
-                modifier = Modifier.size(48.dp),
-              ) {
-                Icon(
-                  Icons.Rounded.ContentCopy,
-                  contentDescription = "کپی لینک پخش",
-                  tint = extColors.textSecondary,
-                  modifier = Modifier.size(18.dp),
-                )
+              if (stream.playerType == "anime_ninja_vod") {
+                OutlinedButton(
+                  onClick = { onResolveNinjaAction(stream) },
+                  shape = RoundedCornerShape(10.dp),
+                  border = BorderStroke(1.dp, OnlineEmerald.copy(alpha = 0.55f)),
+                  contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                  modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                  Icon(
+                    Icons.Rounded.Download,
+                    contentDescription = null,
+                    tint = OnlineEmerald,
+                    modifier = Modifier.size(16.dp),
+                  )
+                  Spacer(Modifier.width(4.dp))
+                  Text(
+                    text = "دانلود / کپی",
+                    color = OnlineEmerald,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                  )
+                }
+              } else {
+                IconButton(
+                  onClick = { onCopyUrl(stream.url) },
+                  modifier = Modifier.size(48.dp),
+                ) {
+                  Icon(
+                    Icons.Rounded.ContentCopy,
+                    contentDescription = "کپی لینک پخش",
+                    tint = extColors.textSecondary,
+                    modifier = Modifier.size(18.dp),
+                  )
+                }
               }
             }
           }

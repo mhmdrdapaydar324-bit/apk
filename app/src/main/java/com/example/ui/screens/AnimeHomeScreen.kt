@@ -44,11 +44,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.CardinalApplication
 import com.example.ui.components.AnimePosterImage
 import com.example.data.anime.AnimeSiteHelpers
+import com.example.data.anime.SharedAnimeCard
 import com.example.data.model.AnimeBookmarkDto
 import com.example.data.model.AnimeCardItem
 import com.example.data.model.AnimeGenreOption
 import com.example.data.model.AnimeSiteDto
+import com.example.data.model.ChatDto
 import com.example.data.model.isHls
+import com.example.data.repository.CardinalRepository
+import com.example.ui.components.AnimeSharePickerSheet
 import com.example.ui.components.CardinalMediaWebViewDialog
 import com.example.ui.components.PremiumRedBadge
 import com.example.ui.theme.LocalCardinalColors
@@ -83,12 +87,21 @@ private fun genreGradient(key: String): List<Color> = when (key.lowercase()) {
 @Composable
 fun AnimeHomeScreen(
   viewModel: AnimeHubViewModel,
+  repo: CardinalRepository,
+  initialChats: List<ChatDto> = emptyList(),
   onBack: () -> Unit,
 ) {
   val state by viewModel.uiState.collectAsStateWithLifecycle()
   val extColors = LocalCardinalColors.current
   val snackbarHostState = remember { SnackbarHostState() }
   val keyboardController = LocalSoftwareKeyboardController.current
+  var shareTarget by remember { mutableStateOf<SharedAnimeCard?>(null) }
+
+  LaunchedEffect(state.hasAccess) {
+    if (state.hasAccess) {
+      viewModel.consumePendingSharedAnime()
+    }
+  }
 
   LaunchedEffect(state.statusMessage) {
     val msg = state.statusMessage ?: return@LaunchedEffect
@@ -96,8 +109,8 @@ fun AnimeHomeScreen(
     viewModel.clearStatusMessage()
   }
 
-  // Respect backstack order: Player -> WebView -> Detail -> Exit Home
-  BackHandler(enabled = !state.isDetailOpen && state.activePlayerStream == null && state.activeWebViewStream == null) {
+  // Respect backstack order: ShareSheet -> Player -> WebView -> Detail -> Exit Home
+  BackHandler(enabled = shareTarget == null && !state.isDetailOpen && state.activePlayerStream == null && state.activeWebViewStream == null) {
     onBack()
   }
 
@@ -112,12 +125,21 @@ fun AnimeHomeScreen(
       snackbarHost = { SnackbarHost(snackbarHostState) },
       topBar = {
         Surface(
-          color = extColors.topBarBackground,
-          shadowElevation = if (CardinalApplication.effectiveUltraLowEnd) 0.dp else 1.dp,
+          color = Color.Transparent,
+          shadowElevation = if (CardinalApplication.effectiveUltraLowEnd) 0.dp else 2.dp,
         ) {
           Row(
             modifier = Modifier
               .fillMaxWidth()
+              .background(
+                Brush.horizontalGradient(
+                  listOf(
+                    PremiumRedEnd.copy(alpha = 0.24f),
+                    extColors.topBarBackground,
+                    extColors.topBarBackground,
+                  )
+                )
+              )
               .statusBarsPadding()
               .heightIn(min = 58.dp)
               .padding(horizontal = 6.dp, vertical = 4.dp),
@@ -133,23 +155,21 @@ fun AnimeHomeScreen(
             Box(
               contentAlignment = Alignment.Center,
               modifier = Modifier
-                .size(36.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(
-                  Brush.linearGradient(listOf(PremiumRedStart.copy(alpha = 0.22f), PremiumRedEnd.copy(alpha = 0.16f)))
-                ),
+                .size(38.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Brush.linearGradient(listOf(PremiumRedStart, PremiumRedEnd))),
             ) {
               Icon(
-                Icons.Rounded.Home,
+                Icons.Rounded.MovieFilter,
                 contentDescription = null,
-                tint = PremiumRedStart,
+                tint = Color.White,
                 modifier = Modifier.size(22.dp),
               )
             }
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
               Text(
-                text = "خانه • کاردینال انیمه",
+                text = "کاردینال انیمه",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.ExtraBold,
                 color = extColors.textPrimary,
@@ -166,7 +186,7 @@ fun AnimeHomeScreen(
                   border = BorderStroke(0.5.dp, OnlineEmerald.copy(alpha = 0.4f)),
                 ) {
                   Text(
-                    text = "⚡ پردازش روی گوشی شما",
+                    text = "⚡ استخراج مستقیم",
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     color = OnlineEmerald,
@@ -175,13 +195,19 @@ fun AnimeHomeScreen(
                   )
                 }
                 if (state.hasAccess && state.remainingDays > 0) {
-                  Text(
-                    text = "• ${Formatters.formatInt(state.remainingDays)} روز",
-                    fontSize = 10.sp,
-                    color = PremiumRedStart,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                  )
+                  Surface(
+                    color = PremiumRedMid.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(999.dp),
+                  ) {
+                    Text(
+                      text = "تیک قرمز • ${Formatters.formatInt(state.remainingDays)} روز",
+                      fontSize = 10.sp,
+                      color = PremiumRedStart,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1,
+                      modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                    )
+                  }
                 }
               }
             }
@@ -324,7 +350,20 @@ fun AnimeHomeScreen(
                       url = item.url,
                       title = item.title,
                       poster = item.poster,
-                      metaText = item.meta.ifBlank { listOf(item.year, item.rating).filter { it.isNotBlank() }.joinToString(" • ") },
+                      metaText = item.meta.ifBlank { listOf(item.year, AnimeSiteHelpers.cleanValidRating(item.rating)).filter { it.isNotBlank() }.joinToString(" • ") },
+                    )
+                  },
+                  onShareItem = { item ->
+                    shareTarget = SharedAnimeCard(
+                      siteKey = item.siteKey.ifBlank { state.selectedSiteKey },
+                      siteName = item.siteName.ifBlank { activeSite?.name.orEmpty() },
+                      url = item.url,
+                      title = item.title,
+                      poster = item.poster,
+                      year = item.year,
+                      rating = AnimeSiteHelpers.cleanValidRating(item.rating),
+                      genres = emptyList(),
+                      description = item.meta,
                     )
                   },
                   onOpenAll = { genreKey -> viewModel.openGridAll(genreKey) },
@@ -391,6 +430,21 @@ fun AnimeHomeScreen(
         onExtractDir = { dl -> viewModel.extractAnimexDir(dl) },
         onPlayNative = { stream -> viewModel.openNativePlayer(stream) },
         onOpenWebView = { stream -> viewModel.openWebViewPlayer(stream) },
+        onShare = { detail ->
+          shareTarget = SharedAnimeCard(
+            siteKey = detail.siteKey.ifBlank { state.detailSiteKey },
+            siteName = detail.siteName.ifBlank { detailSite?.name.orEmpty() },
+            url = detail.url,
+            title = detail.title,
+            poster = detail.poster,
+            year = detail.year,
+            rating = AnimeSiteHelpers.cleanValidRating(detail.rating),
+            genres = detail.genres,
+            description = detail.description,
+          )
+        },
+        onExtractAllAndCopy = { cb -> viewModel.extractAllAnimexDirsAndCallback(cb) },
+        onResolveNinjaAction = { stream, cb -> viewModel.resolveNinjaStreamForAction(stream, cb) },
         onShowMessage = { viewModel.showStatusMessage(it) },
       )
     }
@@ -407,16 +461,32 @@ fun AnimeHomeScreen(
 
     // Native ExoPlayer (MP4 / HLS + VTT / MKV)
     state.activePlayerStream?.let { stream ->
+      val playerSiteBase = (sitesByKey[state.detailSiteKey] ?: activeSite)?.baseUrl.orEmpty()
       AnimeVideoPlayerDialog(
         streamUrl = stream.url,
         title = stream.label.ifBlank { state.selectedDetail?.title.orEmpty() },
         isHls = stream.isHls(),
         subtitleUrl = stream.subtitleUrl,
+        refererUrl = playerSiteBase,
         onOpenInWebView = {
           viewModel.closeNativePlayer()
           viewModel.openWebViewPlayer(stream)
         },
         onDismiss = { viewModel.closeNativePlayer() },
+      )
+    }
+
+    // Searchable chat share picker sheet
+    shareTarget?.let { cardToShare ->
+      AnimeSharePickerSheet(
+        card = cardToShare,
+        repo = repo,
+        initialChats = initialChats,
+        onSent = { chatTitle ->
+          viewModel.showStatusMessage("«${cardToShare.title}» در «$chatTitle» به اشتراک گذاشته شد.")
+        },
+        onError = { msg -> viewModel.showStatusMessage(msg) },
+        onDismiss = { shareTarget = null },
       )
     }
 
@@ -580,7 +650,7 @@ private fun AnimeHubTabsRow(
     horizontalArrangement = Arrangement.spacedBy(8.dp),
   ) {
     TabPill(
-      label = "🎬 مرور",
+      label = "✨ مرور",
       selected = activeTab == AnimeHubTab.BROWSE,
       onClick = { onSelectTab(AnimeHubTab.BROWSE) },
       modifier = Modifier.weight(1f).testTag("anime_tab_browse"),
@@ -611,11 +681,20 @@ private fun TabPill(
   Surface(
     onClick = onClick,
     shape = RoundedCornerShape(14.dp),
-    color = if (selected) PremiumRedMid else surfaceColor,
+    color = Color.Transparent,
     border = if (selected) null else BorderStroke(0.5.dp, extColors.divider),
     modifier = modifier.heightIn(min = 48.dp),
   ) {
-    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
+    Box(
+      contentAlignment = Alignment.Center,
+      modifier = Modifier
+        .fillMaxSize()
+        .background(
+          if (selected) Brush.horizontalGradient(listOf(PremiumRedStart, PremiumRedEnd))
+          else Brush.horizontalGradient(listOf(surfaceColor, surfaceColor))
+        )
+        .padding(horizontal = 10.dp),
+    ) {
       Text(
         text = label,
         color = if (selected) Color.White else extColors.textPrimary,
@@ -796,6 +875,7 @@ private fun AnimeShowcaseView(
   activeSite: AnimeSiteDto?,
   onOpenItem: (AnimeCardItem) -> Unit,
   onToggleBookmark: (AnimeCardItem) -> Unit,
+  onShareItem: (AnimeCardItem) -> Unit,
   onOpenAll: (String) -> Unit,
   onSelectGenre: (String) -> Unit,
   onRetry: () -> Unit,
@@ -807,19 +887,7 @@ private fun AnimeShowcaseView(
 
   when {
     state.isLoadingItems && state.items.isEmpty() -> {
-      Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Column(
-          horizontalAlignment = Alignment.CenterHorizontally,
-          verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-          CircularProgressIndicator(color = PremiumRedMid)
-          Text(
-            text = "در حال استخراج مستقیم از $siteName…",
-            style = MaterialTheme.typography.bodyMedium,
-            color = extColors.textSecondary,
-          )
-        }
-      }
+      AnimeShowcaseSkeleton(siteName = siteName)
     }
 
     state.errorMessage != null && state.items.isEmpty() -> {
@@ -855,6 +923,7 @@ private fun AnimeShowcaseView(
               item = heroItem,
               siteBaseUrl = siteBaseUrl,
               onOpen = { onOpenItem(heroItem) },
+              onShare = { onShareItem(heroItem) },
               onToggleBookmark = { onToggleBookmark(heroItem) },
             )
           }
@@ -970,6 +1039,7 @@ private fun AnimeHeroSpotlightCard(
   item: AnimeCardItem,
   siteBaseUrl: String,
   onOpen: () -> Unit,
+  onShare: () -> Unit,
   onToggleBookmark: () -> Unit,
 ) {
   Surface(
@@ -1033,10 +1103,11 @@ private fun AnimeHeroSpotlightCard(
                 )
               }
             }
-            if (item.rating.isNotBlank()) {
+            val validHeroRating = remember(item.rating) { AnimeSiteHelpers.cleanValidRating(item.rating) }
+            if (validHeroRating.isNotBlank()) {
               Surface(color = Color(0xCC000000), shape = RoundedCornerShape(6.dp)) {
                 Text(
-                  text = "⭐ ${item.rating}",
+                  text = "★ $validHeroRating",
                   color = Color(0xFFFCD34D),
                   fontSize = 11.sp,
                   fontWeight = FontWeight.Bold,
@@ -1087,11 +1158,26 @@ private fun AnimeHeroSpotlightCard(
               Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
               Spacer(Modifier.width(4.dp))
               Text(
-                text = "مشاهده قسمت‌ها و دانلود",
+                text = "تماشا و دانلود",
                 color = Color.White,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
+              )
+            }
+            IconButton(
+              onClick = onShare,
+              modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(Color(0x80000000))
+                .testTag("anime_hero_share_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Share,
+                contentDescription = "اشتراک‌گذاری در چت",
+                tint = Color.White,
+                modifier = Modifier.size(20.dp),
               )
             }
             IconButton(
@@ -1448,15 +1534,16 @@ private fun AnimePosterCard(
           }
         }
 
-        // Badge / Rating / Site pill
-        if (item.rating.isNotBlank()) {
+        // Valid-only gold rating badge
+        val validRating = remember(item.rating) { AnimeSiteHelpers.cleanValidRating(item.rating) }
+        if (validRating.isNotBlank()) {
           Surface(
             color = Color(0xCC000000),
             shape = RoundedCornerShape(6.dp),
             modifier = Modifier.align(Alignment.TopStart).padding(6.dp),
           ) {
             Text(
-              text = "⭐ ${item.rating}",
+              text = "★ $validRating",
               color = Color(0xFFFCD34D),
               fontSize = 10.sp,
               fontWeight = FontWeight.Bold,
@@ -1595,6 +1682,79 @@ private fun AnimeEmptyState(
         color = extColors.textSecondary,
         textAlign = TextAlign.Center,
       )
+    }
+  }
+}
+
+@Composable
+private fun AnimeShowcaseSkeleton(siteName: String) {
+  val extColors = LocalCardinalColors.current
+  val blockColor = if (CardinalApplication.effectiveUltraLowEnd) {
+    Color(0xFF1F2436)
+  } else {
+    extColors.groupedBackground
+  }
+  Column(
+    modifier = Modifier
+      .fillMaxSize()
+      .verticalScroll(rememberScrollState())
+      .padding(horizontal = 12.dp, vertical = 10.dp),
+    verticalArrangement = Arrangement.spacedBy(16.dp),
+  ) {
+    Surface(
+      shape = RoundedCornerShape(20.dp),
+      color = blockColor,
+      modifier = Modifier
+        .fillMaxWidth()
+        .height(216.dp),
+    ) {
+      Box(contentAlignment = Alignment.Center) {
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          CircularProgressIndicator(color = PremiumRedMid, strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
+          Text(
+            text = "در حال استخراج مستقیم از $siteName…",
+            style = MaterialTheme.typography.bodySmall,
+            color = extColors.textSecondary,
+          )
+        }
+      }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+      repeat(3) {
+        Column(
+          modifier = Modifier.weight(1f),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Box(
+            modifier = Modifier
+              .fillMaxWidth()
+              .aspectRatio(0.67f)
+              .clip(RoundedCornerShape(14.dp))
+              .background(blockColor),
+          )
+          Box(
+            modifier = Modifier
+              .fillMaxWidth(0.8f)
+              .height(10.dp)
+              .clip(RoundedCornerShape(4.dp))
+              .background(blockColor),
+          )
+        }
+      }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+      repeat(3) {
+        Box(
+          modifier = Modifier
+            .weight(1f)
+            .height(64.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(blockColor),
+        )
+      }
     }
   }
 }

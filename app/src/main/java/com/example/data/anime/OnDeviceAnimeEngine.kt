@@ -15,9 +15,12 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
 
+import com.example.data.model.AnimeStreamLink
+
 data class ResolvedNinjaStream(
   val m3u8Url: String,
   val subtitleUrl: String = "",
+  val directMp4Url: String = "",
 )
 
 /**
@@ -182,9 +185,27 @@ object OnDeviceAnimeEngine {
         }
         if (extracted.isNotEmpty()) {
           val combinedDl = (parsed.downloads + extracted).distinctBy { it.url }
+          val existingStreamUrls = parsed.streams.map { it.url }.toHashSet()
+          val extraStreams = extracted
+            .filter { !it.isDir && it.url !in existingStreamUrls }
+            .map { dl ->
+              AnimeStreamLink(
+                label = "${dl.seasonLabel} • ${dl.episodeLabel} — پخش مستقیم (${dl.quality})",
+                quality = dl.quality,
+                season = dl.season,
+                seasonLabel = dl.seasonLabel,
+                episode = dl.episode,
+                episodeLabel = dl.episodeLabel,
+                thumbnail = parsed.poster,
+                url = dl.url,
+                playerType = "video",
+              )
+            }
+          val combinedSt = (parsed.streams + extraStreams).distinctBy { it.url }
           parsed = parsed.copy(
             downloads = combinedDl,
-            seasons = AnimeSiteHelpers.buildSeasonBuckets(combinedDl, parsed.streams),
+            streams = combinedSt,
+            seasons = AnimeSiteHelpers.buildSeasonBuckets(combinedDl, combinedSt),
           )
         }
       }
@@ -211,6 +232,10 @@ object OnDeviceAnimeEngine {
     """https?://[^\s"'<>\\]+?\.m3u8(?:\?[^\s"'<>\\]*)?""",
     RegexOption.IGNORE_CASE,
   )
+  private val DIRECT_MP4_RE = Regex(
+    """https?://[^\s"'<>\\]+?\.(?:mp4|mkv)(?:\?[^\s"'<>\\]*)?""",
+    RegexOption.IGNORE_CASE,
+  )
   private val VTT_SUB_RE = Regex(
     """https?://[^\s"'<>\\]+?\.vtt(?:\?[^\s"'<>\\]*)?""",
     RegexOption.IGNORE_CASE,
@@ -226,17 +251,30 @@ object OnDeviceAnimeEngine {
       if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) "${uri.scheme}://${uri.host}/" else null
     }.getOrNull()
     val html = fetchHtml(cleanUrl, referer = referer).getOrNull() ?: return@withContext null
-    val unescaped = html.replace("\\/", "/")
+    val unescaped = html
+      .replace("\\/", "/")
+      .replace("\\u002F", "/")
+      .replace("\\u002f", "/")
+      .replace("&amp;", "&")
     val m3u8 = NINJA_VOD_M3U8_RE.find(unescaped)?.value
       ?: GENERIC_M3U8_RE.find(unescaped)?.value
-      ?: return@withContext null
+    val directMp4 = DIRECT_MP4_RE.findAll(unescaped)
+      .map { it.value }
+      .firstOrNull { !it.contains("trailer", true) && !it.contains("preview", true) && !it.contains(".apk", true) }
+      .orEmpty()
+    if (m3u8.isNullOrBlank() && directMp4.isBlank()) return@withContext null
     val vtt = VTT_SUB_RE.findAll(unescaped)
       .map { it.value }
-      .firstOrNull { !it.contains("thumb", true) && !it.contains("sprite", true) }
+      .firstOrNull {
+        !it.contains("thumb", true) &&
+          !it.contains("sprite", true) &&
+          !it.contains("storyboard", true)
+      }
       .orEmpty()
     ResolvedNinjaStream(
-      m3u8Url = AnimeSiteHelpers.fixDoubleSlash(m3u8),
+      m3u8Url = m3u8?.let { AnimeSiteHelpers.fixDoubleSlash(it) }.orEmpty(),
       subtitleUrl = if (vtt.isNotBlank()) AnimeSiteHelpers.fixDoubleSlash(vtt) else "",
+      directMp4Url = if (directMp4.isNotBlank()) AnimeSiteHelpers.fixDoubleSlash(directMp4) else "",
     )
   }
 

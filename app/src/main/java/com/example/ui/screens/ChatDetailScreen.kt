@@ -197,6 +197,7 @@ fun ChatDetailScreen(
   onOpenChatInfo: (Long, String) -> Unit,
   onOpenChat: (Long) -> Unit,
   onOpenChatAtMessage: ((chatId: Long, jumpTo: Long, isPreview: Boolean) -> Unit)? = null,
+  onOpenAnimeHome: (() -> Unit)? = null,
   initialJumpMessageId: Long? = null,
 ) {
   val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -261,6 +262,17 @@ fun ChatDetailScreen(
   var showCreatePollDialog by remember { mutableStateOf(false) }
   var showSeenBySheet by remember { mutableStateOf(false) }
   var showPollVotersDialog by remember { mutableStateOf(false) }
+  var lockedSharedAnimeCard by remember { mutableStateOf<com.example.data.anime.SharedAnimeCard?>(null) }
+  val topLevelRedBadgeActive =
+    Formatters.isRedBadgeActive(
+      (mainState.currentUser?.isPremiumRed == true) ||
+        (mainState.currentUser?.canAccessAnimeHome == true) ||
+        (mainState.meBadges?.isPremiumRed == true) ||
+        (mainState.meBadges?.canAccessAnimeHome == true),
+      mainState.meBadges?.redBadgeExpiresAt ?: mainState.currentUser?.redBadgeExpiresAt,
+    )
+  val latestTopLevelRedBadgeActive by rememberUpdatedState(topLevelRedBadgeActive)
+  val latestOnOpenAnimeHome by rememberUpdatedState(onOpenAnimeHome)
   var selectedMessageForMenu by remember { mutableStateOf<MessageDto?>(null) }
   var singleDeleteTarget by remember(chatId) { mutableStateOf<MessageDto?>(null) }
   var forwardMessageIds by remember { mutableStateOf<List<Long>?>(null) }
@@ -2409,6 +2421,15 @@ fun ChatDetailScreen(
             override fun onClosePoll(msgId: Long) {
               if (!latestIsPreview) viewModel.closePoll(msgId)
             }
+            override fun onSharedAnimeClick(card: com.example.data.anime.SharedAnimeCard) {
+              if (latestTopLevelRedBadgeActive) {
+                com.example.data.anime.AnimeShareCodec.pendingSharedAnimeToOpen = card
+                val openFn = latestOnOpenAnimeHome
+                if (openFn != null) openFn() else lockedSharedAnimeCard = card
+              } else {
+                lockedSharedAnimeCard = card
+              }
+            }
           }
         }
 
@@ -3917,6 +3938,13 @@ fun ChatDetailScreen(
     )
   }
 
+  lockedSharedAnimeCard?.let { lockedCard ->
+    com.example.ui.components.LockedSharedAnimePreviewDialog(
+      card = lockedCard,
+      onDismiss = { lockedSharedAnimeCard = null },
+    )
+  }
+
   if (showPollVotersDialog) {
     CardinalAlertDialog(
       onDismissRequest = { showPollVotersDialog = false },
@@ -4033,6 +4061,7 @@ private interface MessageBubbleActions {
   fun onCancelMediaUpload(tempMessageId: Long)
   fun onRetryMediaUpload(tempMessageId: Long)
   fun onDiscardMediaUpload(tempMessageId: Long)
+  fun onSharedAnimeClick(card: com.example.data.anime.SharedAnimeCard)
 }
 
 @Composable
@@ -5061,8 +5090,21 @@ private fun MessageBubbleItem(
                 modifier = Modifier.widthIn(min = 210.dp, max = effectiveMaxWidth).padding(bottom = 4.dp),
               )
             } else if (!message.body.isNullOrBlank() && message.messageType != "contact") {
+              val sharedAnimeCard = remember(message.body) {
+                com.example.data.anime.AnimeShareCodec.decodeOrNull(message.body)
+              }
               val bodyTextToRender = parsedGlass?.cleanText ?: message.body
-              if (isJumboEmoji && parsedGlass?.buttons.isNullOrEmpty()) {
+              if (sharedAnimeCard != null) {
+                com.example.ui.components.SharedAnimeMessageCard(
+                  card = sharedAnimeCard,
+                  hasRedBadge = currentUserIsPremiumRed,
+                  textColor = textColor,
+                  metaColor = metaColor,
+                  isMine = isMine,
+                  onClick = { actions.onSharedAnimeClick(sharedAnimeCard) },
+                  modifier = Modifier.padding(bottom = 2.dp),
+                )
+              } else if (isJumboEmoji && parsedGlass?.buttons.isNullOrEmpty()) {
                 Text(
                   text = bodyTextToRender.trim(),
                   fontSize = 44.sp,

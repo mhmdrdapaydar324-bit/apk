@@ -71,6 +71,7 @@ fun AnimeVideoPlayerDialog(
   title: String,
   isHls: Boolean,
   subtitleUrl: String = "",
+  refererUrl: String = "",
   onOpenInWebView: (() -> Unit)? = null,
   onDismiss: () -> Unit,
 ) {
@@ -90,7 +91,7 @@ fun AnimeVideoPlayerDialog(
   }
 
   // Lazy ExoPlayer created only when dialog opens, released immediately on dispose.
-  val exoPlayer = remember(streamUrl, isHls, subtitleUrl) {
+  val exoPlayer = remember(streamUrl, isHls, subtitleUrl, refererUrl) {
     val lowRam = CardinalApplication.effectiveLowRam
     val loadControl = DefaultLoadControl.Builder()
       .setBufferDurationsMs(
@@ -101,11 +102,27 @@ fun AnimeVideoPlayerDialog(
       )
       .build()
 
+    val effectiveReferer = when {
+      refererUrl.isNotBlank() -> refererUrl.trimEnd('/') + "/"
+      streamUrl.contains("anime-ninja", ignoreCase = true) ||
+        streamUrl.contains("ninjaotaku", ignoreCase = true) -> "https://www.anime-ninja.com/"
+      else -> ""
+    }
+    val effectiveOrigin = if (effectiveReferer.isNotBlank()) effectiveReferer.trimEnd('/') else ""
+    val headers = buildMap<String, String> {
+      put("Accept", "*/*")
+      if (effectiveReferer.isNotBlank()) {
+        put("Referer", effectiveReferer)
+        put("Origin", effectiveOrigin)
+      }
+    }
+
     val httpFactory = DefaultHttpDataSource.Factory()
-      .setUserAgent("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36 Cardinal/4.6")
+      .setUserAgent("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36 Cardinal/4.7")
       .setAllowCrossProtocolRedirects(true)
       .setConnectTimeoutMs(18_000)
       .setReadTimeoutMs(25_000)
+      .setDefaultRequestProperties(headers)
 
     val mediaSourceFactory = DefaultMediaSourceFactory(context)
       .setDataSourceFactory(httpFactory)
@@ -119,6 +136,9 @@ fun AnimeVideoPlayerDialog(
           if (isLocalFile && !streamUrl.startsWith("file://")) Uri.fromFile(File(streamUrl))
           else Uri.parse(streamUrl)
         val itemBuilder = MediaItem.Builder().setUri(uri)
+        if (!isLocalFile && (isHls || streamUrl.lowercase().contains(".m3u8"))) {
+          itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
         if (!isLocalFile && subtitleUrl.isNotBlank() && subtitleUrl.startsWith("http", true)) {
           val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitleUrl))
             .setMimeType(MimeTypes.TEXT_VTT)
@@ -128,13 +148,8 @@ fun AnimeVideoPlayerDialog(
             .build()
           itemBuilder.setSubtitleConfigurations(listOf(subConfig))
         }
-        if (!isLocalFile && (isHls || streamUrl.lowercase().contains(".m3u8"))) {
-          itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-          val hlsSource = HlsMediaSource.Factory(httpFactory).createMediaSource(itemBuilder.build())
-          setMediaSource(hlsSource)
-        } else {
-          setMediaItem(itemBuilder.build())
-        }
+        // Use DefaultMediaSourceFactory.setMediaItem so HLS + external VTT subtitles merge via MergingMediaSource
+        setMediaItem(itemBuilder.build())
         playWhenReady = true
         prepare()
       }
@@ -275,7 +290,7 @@ fun AnimeVideoPlayerDialog(
                   },
                   modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                  Text("مرورگر داخلی", color = Color.White)
+                  Text("🌐 مرورگر داخلی", color = Color.White)
                 }
               }
               Button(
@@ -283,7 +298,7 @@ fun AnimeVideoPlayerDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = PremiumRedMid),
                 modifier = Modifier.heightIn(min = 48.dp),
               ) {
-                Text("پلیر خارجی", color = Color.White)
+                Text("پلیر خارجی (MX / VLC)", color = Color.White)
               }
             }
           }

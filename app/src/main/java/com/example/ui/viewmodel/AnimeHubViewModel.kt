@@ -626,12 +626,29 @@ class AnimeHubViewModel(
         val nextSet = cur.extractingDirUrls - dirLink.url
         val detail = cur.selectedDetail
         if (detail != null && extracted.isNotEmpty()) {
-          val merged = (detail.downloads + extracted).distinctBy { it.url }
-          val rebuilt = AnimeSiteHelpers.buildSeasonBuckets(merged, detail.streams)
+          val mergedDl = (detail.downloads + extracted).distinctBy { it.url }
+          val existingStUrls = detail.streams.map { it.url }.toHashSet()
+          val extraStreams = extracted
+            .filter { !it.isDir && it.url !in existingStUrls }
+            .map { dl ->
+              AnimeStreamLink(
+                label = "${dl.seasonLabel} • ${dl.episodeLabel} — پخش مستقیم (${dl.quality})",
+                quality = dl.quality,
+                season = dl.season,
+                seasonLabel = dl.seasonLabel,
+                episode = dl.episode,
+                episodeLabel = dl.episodeLabel,
+                thumbnail = detail.poster,
+                url = dl.url,
+                playerType = "video",
+              )
+            }
+          val mergedSt = (detail.streams + extraStreams).distinctBy { it.url }
+          val rebuilt = AnimeSiteHelpers.buildSeasonBuckets(mergedDl, mergedSt)
           cur.copy(
             extractingDirUrls = nextSet,
-            selectedDetail = detail.copy(downloads = merged, seasons = rebuilt),
-            statusMessage = "${Formatters.formatInt(extracted.size)} فایل جدید استخراج شد.",
+            selectedDetail = detail.copy(downloads = mergedDl, streams = mergedSt, seasons = rebuilt),
+            statusMessage = "${Formatters.formatInt(extracted.size)} فایل جدید همراه با پخش مستقیم استخراج شد.",
           )
         } else {
           cur.copy(
@@ -640,6 +657,81 @@ class AnimeHubViewModel(
           )
         }
       }
+    }
+  }
+
+  fun extractAllAnimexDirsAndCallback(onExtracted: (List<String>) -> Unit) {
+    val detail = _uiState.value.selectedDetail ?: return
+    val dirs = detail.downloads.filter { it.isDir }
+    if (dirs.isEmpty()) {
+      onExtracted(detail.downloads.filter { !it.isDir }.map { it.url }.distinct())
+      return
+    }
+    viewModelScope.launch {
+      _uiState.update { it.copy(extractingDirUrls = it.extractingDirUrls + dirs.map { d -> d.url }) }
+      val allExtracted = mutableListOf<AnimeDownloadLink>()
+      for (dir in dirs) {
+        allExtracted.addAll(OnDeviceAnimeEngine.fetchAnimexDirectory(dir.url, dir.season, dir.quality))
+      }
+      var urlsToCopy = emptyList<String>()
+      _uiState.update { cur ->
+        val nextSet = cur.extractingDirUrls - dirs.map { it.url }.toSet()
+        val curDetail = cur.selectedDetail
+        if (curDetail != null && allExtracted.isNotEmpty()) {
+          val mergedDl = (curDetail.downloads + allExtracted).distinctBy { it.url }
+          val existingStUrls = curDetail.streams.map { it.url }.toHashSet()
+          val extraStreams = allExtracted
+            .filter { !it.isDir && it.url !in existingStUrls }
+            .map { dl ->
+              AnimeStreamLink(
+                label = "${dl.seasonLabel} • ${dl.episodeLabel} — پخش مستقیم (${dl.quality})",
+                quality = dl.quality,
+                season = dl.season,
+                seasonLabel = dl.seasonLabel,
+                episode = dl.episode,
+                episodeLabel = dl.episodeLabel,
+                thumbnail = curDetail.poster,
+                url = dl.url,
+                playerType = "video",
+              )
+            }
+          val mergedSt = (curDetail.streams + extraStreams).distinctBy { it.url }
+          val rebuilt = AnimeSiteHelpers.buildSeasonBuckets(mergedDl, mergedSt)
+          urlsToCopy = mergedDl.filter { !it.isDir }.map { it.url }.distinct()
+          cur.copy(
+            extractingDirUrls = nextSet,
+            selectedDetail = curDetail.copy(downloads = mergedDl, streams = mergedSt, seasons = rebuilt),
+          )
+        } else {
+          cur.copy(extractingDirUrls = nextSet)
+        }
+      }
+      onExtracted(urlsToCopy)
+    }
+  }
+
+  fun resolveNinjaStreamForAction(
+    stream: AnimeStreamLink,
+    onResult: (com.example.data.anime.ResolvedNinjaStream?) -> Unit,
+  ) {
+    viewModelScope.launch {
+      _uiState.update { it.copy(isResolvingStream = true) }
+      val resolved = OnDeviceAnimeEngine.resolveAnimeNinjaStream(stream.url)
+      _uiState.update { it.copy(isResolvingStream = false) }
+      onResult(resolved)
+    }
+  }
+
+  fun consumePendingSharedAnime() {
+    val pending = com.example.data.anime.AnimeShareCodec.pendingSharedAnimeToOpen ?: return
+    com.example.data.anime.AnimeShareCodec.pendingSharedAnimeToOpen = null
+    if (pending.siteKey.isNotBlank() && pending.url.isNotBlank()) {
+      openDetail(
+        siteKey = pending.siteKey,
+        url = pending.url,
+        fallbackTitle = pending.title,
+        fallbackPoster = pending.poster,
+      )
     }
   }
 
@@ -678,13 +770,15 @@ class AnimeHubViewModel(
       viewModelScope.launch {
         _uiState.update { it.copy(isResolvingStream = true) }
         val resolved = OnDeviceAnimeEngine.resolveAnimeNinjaStream(stream.url)
-        if (resolved != null && resolved.m3u8Url.isNotBlank()) {
+        val playableUrl = resolved?.directMp4Url?.takeIf { it.isNotBlank() }
+          ?: resolved?.m3u8Url?.takeIf { it.isNotBlank() }
+        if (!playableUrl.isNullOrBlank()) {
           _uiState.update {
             it.copy(
               isResolvingStream = false,
               activePlayerStream = stream.copy(
-                url = resolved.m3u8Url,
-                subtitleUrl = resolved.subtitleUrl,
+                url = playableUrl,
+                subtitleUrl = resolved?.subtitleUrl.orEmpty(),
                 playerType = "video",
               ),
             )
