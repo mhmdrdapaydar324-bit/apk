@@ -131,6 +131,7 @@ data class AnimeStreamLink(
   val url: String,
   val playerType: String = "web", // "video" (ExoPlayer/HLS/MP4/MKV) | "web" (WebView) | "anime_ninja_vod"
   val isVip: Boolean = false,
+  val subtitleUrl: String = "",
 )
 
 data class AnimeEpisodeBucket(

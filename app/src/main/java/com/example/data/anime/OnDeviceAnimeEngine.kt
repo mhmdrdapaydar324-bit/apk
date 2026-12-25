@@ -15,6 +15,11 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
 
+data class ResolvedNinjaStream(
+  val m3u8Url: String,
+  val subtitleUrl: String = "",
+)
+
 /**
  * 100% On-Device Anime Extraction Engine.
  * NEVER touches best-zone.ir — all requests go directly from the user's phone IP
@@ -196,6 +201,43 @@ object OnDeviceAnimeEngine {
   ): List<AnimeDownloadLink> = withContext(Dispatchers.IO) {
     val html = fetchHtml(dirUrl).getOrNull() ?: return@withContext emptyList()
     OnDeviceAnimeParsers.parseAnimexDirectory(dirUrl, html, fallbackSeason, fallbackQuality)
+  }
+
+  private val NINJA_VOD_M3U8_RE = Regex(
+    """https?://vod2\.anime-ninja\.org/[^\s"'<>\\]+?\.m3u8(?:\?[^\s"'<>\\]*)?""",
+    RegexOption.IGNORE_CASE,
+  )
+  private val GENERIC_M3U8_RE = Regex(
+    """https?://[^\s"'<>\\]+?\.m3u8(?:\?[^\s"'<>\\]*)?""",
+    RegexOption.IGNORE_CASE,
+  )
+  private val VTT_SUB_RE = Regex(
+    """https?://[^\s"'<>\\]+?\.vtt(?:\?[^\s"'<>\\]*)?""",
+    RegexOption.IGNORE_CASE,
+  )
+
+  suspend fun resolveAnimeNinjaStream(watchUrl: String): ResolvedNinjaStream? = withContext(Dispatchers.IO) {
+    val cleanUrl = watchUrl.trim()
+    if (!cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true)) {
+      return@withContext null
+    }
+    val referer = runCatching {
+      val uri = android.net.Uri.parse(cleanUrl)
+      if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) "${uri.scheme}://${uri.host}/" else null
+    }.getOrNull()
+    val html = fetchHtml(cleanUrl, referer = referer).getOrNull() ?: return@withContext null
+    val unescaped = html.replace("\\/", "/")
+    val m3u8 = NINJA_VOD_M3U8_RE.find(unescaped)?.value
+      ?: GENERIC_M3U8_RE.find(unescaped)?.value
+      ?: return@withContext null
+    val vtt = VTT_SUB_RE.findAll(unescaped)
+      .map { it.value }
+      .firstOrNull { !it.contains("thumb", true) && !it.contains("sprite", true) }
+      .orEmpty()
+    ResolvedNinjaStream(
+      m3u8Url = AnimeSiteHelpers.fixDoubleSlash(m3u8),
+      subtitleUrl = if (vtt.isNotBlank()) AnimeSiteHelpers.fixDoubleSlash(vtt) else "",
+    )
   }
 
   fun clearCache() {

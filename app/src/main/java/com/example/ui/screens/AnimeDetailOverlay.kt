@@ -33,9 +33,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
 import com.example.CardinalApplication
+import com.example.ui.components.AnimePosterImage
 import com.example.data.anime.AnimeSiteHelpers
 import com.example.data.media.DownloadCategory
 import com.example.data.media.DownloadState
@@ -84,18 +83,6 @@ fun AnimeDetailOverlay(
   val detail = state.selectedDetail
   val heroTitle = detail?.title?.ifBlank { null } ?: state.detailFallbackTitle
   val heroPoster = detail?.poster?.ifBlank { null } ?: state.detailFallbackPoster.orEmpty()
-  val heroReferer = remember(heroPoster, siteBaseUrl) {
-    AnimeSiteHelpers.refererForPoster(heroPoster, siteBaseUrl)
-  }
-  val heroPosterReq = remember(heroPoster, heroReferer, lowRam) {
-    ImageRequest.Builder(context)
-      .data(heroPoster.ifBlank { null })
-      .apply { heroReferer?.let { addHeader("Referer", it) } }
-      .size(480, 680)
-      .crossfade(if (lowRam) 0 else 140)
-      .bitmapConfig(if (lowRam) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
-      .build()
-  }
 
   var synopsisExpanded by remember(state.detailUrl) { mutableStateOf(false) }
 
@@ -137,14 +124,28 @@ fun AnimeDetailOverlay(
       // Hero Banner
       item(key = "hero") {
         Box(
-          modifier = Modifier
-            .fillMaxWidth()
-            .background(
-              Brush.verticalGradient(
-                listOf(Color(0xFF1A1020), extColors.listBackground)
-              )
-            ),
+          modifier = Modifier.fillMaxWidth(),
         ) {
+          if (heroPoster.isNotBlank()) {
+            AnimePosterImage(
+              url = heroPoster,
+              siteBaseUrl = siteBaseUrl,
+              contentDescription = null,
+              contentScale = ContentScale.Crop,
+              widthPx = 480,
+              heightPx = 320,
+              modifier = Modifier.matchParentSize(),
+            )
+          }
+          Box(
+            modifier = Modifier
+              .matchParentSize()
+              .background(
+                Brush.verticalGradient(
+                  listOf(Color(0xC8140C1C), Color(0xF014101C), extColors.listBackground)
+                )
+              ),
+          )
           Column(
             modifier = Modifier
               .fillMaxWidth()
@@ -214,21 +215,15 @@ fun AnimeDetailOverlay(
                   .width(126.dp)
                   .height(182.dp),
               ) {
-                if (heroPoster.isNotBlank()) {
-                  AsyncImage(
-                    model = heroPosterReq,
-                    contentDescription = heroTitle,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                  )
-                } else {
-                  Icon(
-                    Icons.Rounded.Movie,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.4f),
-                    modifier = Modifier.padding(32.dp),
-                  )
-                }
+                AnimePosterImage(
+                  url = heroPoster,
+                  siteBaseUrl = siteBaseUrl,
+                  contentDescription = heroTitle,
+                  contentScale = ContentScale.Crop,
+                  widthPx = 480,
+                  heightPx = 680,
+                  modifier = Modifier.fillMaxSize(),
+                )
               }
 
               Column(
@@ -655,22 +650,13 @@ private fun AnimeEpisodeBucketCard(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         if (bucket.thumbnail.isNotBlank()) {
-          val referer = remember(bucket.thumbnail, siteBaseUrl) {
-            AnimeSiteHelpers.refererForPoster(bucket.thumbnail, siteBaseUrl)
-          }
-          val req = remember(bucket.thumbnail, referer, lowRam) {
-            ImageRequest.Builder(context)
-              .data(bucket.thumbnail)
-              .apply { referer?.let { addHeader("Referer", it) } }
-              .size(200, 120)
-              .crossfade(0)
-              .bitmapConfig(if (lowRam) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
-              .build()
-          }
-          AsyncImage(
-            model = req,
+          AnimePosterImage(
+            url = bucket.thumbnail,
+            siteBaseUrl = siteBaseUrl,
             contentDescription = bucket.label,
             contentScale = ContentScale.Crop,
+            widthPx = 360,
+            heightPx = 202,
             modifier = Modifier
               .width(84.dp)
               .height(50.dp)
@@ -711,8 +697,16 @@ private fun AnimeEpisodeBucketCard(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
               Button(
                 onClick = {
-                  if (stream.isNativeVideo()) onPlayNative(stream)
-                  else onOpenWebView(stream)
+                  when {
+                    stream.playerType == "hexdl_external" ||
+                      stream.url.contains("hexdl.com/player/", ignoreCase = true) -> {
+                      if (!openInChromeCustomTab(context, stream.url)) {
+                        onOpenWebView(stream)
+                      }
+                    }
+                    stream.playerType == "anime_ninja_vod" || stream.isNativeVideo() -> onPlayNative(stream)
+                    else -> onOpenWebView(stream)
+                  }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = PremiumRedMid),
                 shape = RoundedCornerShape(10.dp),

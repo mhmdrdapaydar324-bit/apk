@@ -64,6 +64,7 @@ data class AnimeHubUiState(
   val extractingDirUrls: Set<String> = emptySet(),
   val activePlayerStream: AnimeStreamLink? = null,
   val activeWebViewStream: AnimeStreamLink? = null,
+  val isResolvingStream: Boolean = false,
   val statusMessage: String? = null,
 )
 
@@ -671,6 +672,35 @@ class AnimeHubViewModel(
   }
 
   fun openNativePlayer(stream: AnimeStreamLink) {
+    val isNinjaWatch = stream.playerType == "anime_ninja_vod" ||
+      (stream.url.contains("anime-ninja", ignoreCase = true) && stream.url.contains("/watch/", ignoreCase = true))
+    if (isNinjaWatch) {
+      viewModelScope.launch {
+        _uiState.update { it.copy(isResolvingStream = true) }
+        val resolved = OnDeviceAnimeEngine.resolveAnimeNinjaStream(stream.url)
+        if (resolved != null && resolved.m3u8Url.isNotBlank()) {
+          _uiState.update {
+            it.copy(
+              isResolvingStream = false,
+              activePlayerStream = stream.copy(
+                url = resolved.m3u8Url,
+                subtitleUrl = resolved.subtitleUrl,
+                playerType = "video",
+              ),
+            )
+          }
+        } else {
+          _uiState.update {
+            it.copy(
+              isResolvingStream = false,
+              activeWebViewStream = stream,
+              statusMessage = "پخش مستقیم در دسترس نبود؛ در مرورگر داخلی باز شد.",
+            )
+          }
+        }
+      }
+      return
+    }
     _uiState.update { it.copy(activePlayerStream = stream) }
   }
 

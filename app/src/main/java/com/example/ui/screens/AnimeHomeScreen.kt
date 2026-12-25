@@ -41,9 +41,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
 import com.example.CardinalApplication
+import com.example.ui.components.AnimePosterImage
 import com.example.data.anime.AnimeSiteHelpers
 import com.example.data.model.AnimeBookmarkDto
 import com.example.data.model.AnimeCardItem
@@ -406,18 +405,54 @@ fun AnimeHomeScreen(
       )
     }
 
-    // Native ExoPlayer (MP4 / HLS / MKV)
+    // Native ExoPlayer (MP4 / HLS + VTT / MKV)
     state.activePlayerStream?.let { stream ->
       AnimeVideoPlayerDialog(
         streamUrl = stream.url,
         title = stream.label.ifBlank { state.selectedDetail?.title.orEmpty() },
         isHls = stream.isHls(),
+        subtitleUrl = stream.subtitleUrl,
         onOpenInWebView = {
           viewModel.closeNativePlayer()
           viewModel.openWebViewPlayer(stream)
         },
         onDismiss = { viewModel.closeNativePlayer() },
       )
+    }
+
+    // Subtle overlay while resolving Anime-Ninja HLS + VTT stream URL
+    if (state.isResolvingStream) {
+      Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+          .fillMaxSize()
+          .background(Color(0x99000000))
+          .clickable(enabled = true) {},
+      ) {
+        Surface(
+          color = Color(0xEE141824),
+          shape = RoundedCornerShape(16.dp),
+          border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            CircularProgressIndicator(
+              color = PremiumRedStart,
+              strokeWidth = 2.5.dp,
+              modifier = Modifier.size(22.dp),
+            )
+            Text(
+              text = "در حال دریافت استریم مستقیم…",
+              color = Color.White,
+              style = MaterialTheme.typography.bodyMedium,
+              fontWeight = FontWeight.SemiBold,
+            )
+          }
+        }
+      }
     }
   }
 }
@@ -937,21 +972,6 @@ private fun AnimeHeroSpotlightCard(
   onOpen: () -> Unit,
   onToggleBookmark: () -> Unit,
 ) {
-  val context = LocalContext.current
-  val lowRam = CardinalApplication.effectiveLowRam
-  val referer = remember(item.poster, siteBaseUrl) {
-    AnimeSiteHelpers.refererForPoster(item.poster, siteBaseUrl)
-  }
-  val req = remember(item.poster, referer, lowRam) {
-    ImageRequest.Builder(context)
-      .data(item.poster.ifBlank { null })
-      .apply { referer?.let { addHeader("Referer", it) } }
-      .size(640, 400)
-      .crossfade(if (lowRam) 0 else 150)
-      .bitmapConfig(if (lowRam) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
-      .build()
-  }
-
   Surface(
     onClick = onOpen,
     shape = RoundedCornerShape(20.dp),
@@ -963,14 +983,15 @@ private fun AnimeHeroSpotlightCard(
       .testTag("anime_hero_spotlight"),
   ) {
     Box(modifier = Modifier.fillMaxSize()) {
-      if (item.poster.isNotBlank()) {
-        AsyncImage(
-          model = req,
-          contentDescription = item.title,
-          contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxSize(),
-        )
-      }
+      AnimePosterImage(
+        url = item.poster,
+        siteBaseUrl = siteBaseUrl,
+        contentDescription = item.title,
+        contentScale = ContentScale.Crop,
+        widthPx = 640,
+        heightPx = 400,
+        modifier = Modifier.fillMaxSize(),
+      )
       // Scrim gradient for sharp RTL legibility
       Box(
         modifier = Modifier
@@ -1091,24 +1112,18 @@ private fun AnimeHeroSpotlightCard(
         }
         // Crisp mini poster thumbnail
         if (item.poster.isNotBlank()) {
-          val thumbReq = remember(item.poster, referer, lowRam) {
-            ImageRequest.Builder(context)
-              .data(item.poster)
-              .apply { referer?.let { addHeader("Referer", it) } }
-              .size(240, 360)
-              .crossfade(0)
-              .bitmapConfig(if (lowRam) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
-              .build()
-          }
           Surface(
             shape = RoundedCornerShape(12.dp),
             border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
             modifier = Modifier.width(86.dp).height(126.dp),
           ) {
-            AsyncImage(
-              model = thumbReq,
+            AnimePosterImage(
+              url = item.poster,
+              siteBaseUrl = siteBaseUrl,
               contentDescription = null,
               contentScale = ContentScale.Crop,
+              widthPx = 240,
+              heightPx = 360,
               modifier = Modifier.fillMaxSize(),
             )
           }
@@ -1372,20 +1387,6 @@ private fun AnimePosterCard(
   showSiteTag: Boolean = false,
 ) {
   val extColors = LocalCardinalColors.current
-  val context = LocalContext.current
-  val lowRam = CardinalApplication.effectiveLowRam
-  val referer = remember(item.poster, siteBaseUrl) {
-    AnimeSiteHelpers.refererForPoster(item.poster, siteBaseUrl)
-  }
-  val req = remember(item.poster, referer, lowRam) {
-    ImageRequest.Builder(context)
-      .data(item.poster.ifBlank { null })
-      .apply { referer?.let { addHeader("Referer", it) } }
-      .size(320, 480)
-      .crossfade(if (lowRam) 0 else 120)
-      .bitmapConfig(if (lowRam) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
-      .build()
-  }
 
   Surface(
     onClick = onClick,
@@ -1401,21 +1402,15 @@ private fun AnimePosterCard(
           .aspectRatio(0.70f)
           .background(Color(0xFF1A1F2E)),
       ) {
-        if (item.poster.isNotBlank()) {
-          AsyncImage(
-            model = req,
-            contentDescription = item.title,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
-          )
-        } else {
-          Icon(
-            Icons.Rounded.Movie,
-            contentDescription = null,
-            tint = Color.White.copy(alpha = 0.4f),
-            modifier = Modifier.align(Alignment.Center).size(36.dp),
-          )
-        }
+        AnimePosterImage(
+          url = item.poster,
+          siteBaseUrl = siteBaseUrl,
+          contentDescription = item.title,
+          contentScale = ContentScale.Crop,
+          widthPx = 320,
+          heightPx = 480,
+          modifier = Modifier.fillMaxSize(),
+        )
 
         // Bottom readability scrim
         Box(

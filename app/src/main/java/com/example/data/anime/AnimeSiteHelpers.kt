@@ -62,9 +62,18 @@ object AnimeSiteHelpers {
     "sports" to "ورزشی",
   )
 
-  fun genresForSite(siteKey: String): List<AnimeGenreOption> =
-    if (siteKey.equals("anime_ninja", ignoreCase = true)) ANIME_NINJA_COLLECTIONS
-    else SHARED_GENRES
+  fun genresForSite(siteKey: String): List<AnimeGenreOption> = when (siteKey.lowercase()) {
+    "anime_ninja" -> ANIME_NINJA_COLLECTIONS
+    "animster" -> listOf(
+      AnimeGenreOption("all", "همه انیمه‌ها", "🔥"),
+      AnimeGenreOption("movie", "انیمه سینمایی", "🎬"),
+    ) + SHARED_GENRES.filter { it.key != "all" }
+    "animenub" -> listOf(
+      AnimeGenreOption("all", "همه سریال‌ها", "🔥"),
+      AnimeGenreOption("movie", "سینمایی‌ها", "🎬"),
+    ) + SHARED_GENRES.filter { it.key != "all" }
+    else -> SHARED_GENRES
+  }
 
   private fun genreEnSlug(siteKey: String, genreKey: String): String {
     val k = genreKey.lowercase()
@@ -105,10 +114,10 @@ object AnimeSiteHelpers {
         if (safePage <= 1) "$base$path" else "$base$path?page=$safePage"
       }
       "animster" -> {
-        if (g == "all") {
-          "$base/archive/type/anime?page=$safePage"
-        } else {
-          "$base/archive/genre/${genreEnSlug(key, g)}?page=$safePage"
+        when (g) {
+          "all" -> "$base/archive/type/anime?page=$safePage"
+          "movie" -> if (safePage <= 1) "$base/archive/type/anime-movie" else "$base/archive/type/anime-movie?page=$safePage"
+          else -> "$base/archive/genre/${genreEnSlug(key, g)}?page=$safePage"
         }
       }
       "animex" -> {
@@ -129,11 +138,16 @@ object AnimeSiteHelpers {
         }
       }
       "animenub" -> {
-        if (g == "all") {
-          if (safePage <= 1) "$base/" else "$base/page/$safePage/"
-        } else {
-          val slug = genreEnSlug(key, g)
-          if (safePage <= 1) "$base/genre/$slug" else "$base/genre/$slug/page/$safePage/"
+        when (g) {
+          "all" -> {
+            val lp = site.listPath.trim().let { if (it.isBlank() || it == "/") "/category/series" else if (it.startsWith("/")) it else "/$it" }.trimEnd('/')
+            if (safePage <= 1) "$base$lp" else "$base$lp/page/$safePage/"
+          }
+          "movie" -> if (safePage <= 1) "$base/category/movie" else "$base/category/movie/page/$safePage/"
+          else -> {
+            val slug = genreEnSlug(key, g)
+            if (safePage <= 1) "$base/genre/$slug" else "$base/genre/$slug/page/$safePage/"
+          }
         }
       }
       "hexdl", "zardfilm" -> {
@@ -185,7 +199,21 @@ object AnimeSiteHelpers {
 
   private val DOUBLE_SLASH_RE = Regex("^(https?://[^/]+)/{2,}")
   private val NINJA_MEDIA_RE = Regex(
-    """/media/(?:p|r/\d+|v/\d+)/([A-Za-z0-9_-]{12,})\.(?:webp|jpe?g|png)""",
+    """/media/(?:p|t|r/\d+|v/\d+)/([A-Za-z0-9_-]{12,})\.(?:webp|jpe?g|png)""",
+    RegexOption.IGNORE_CASE,
+  )
+
+  private val PHOTON_CDN_HOSTS = setOf(
+    "s4.anilist.co",
+    "s3.anilist.co",
+    "s2.anilist.co",
+    "s1.anilist.co",
+    "vod.ninjaotaku.com",
+    "vod2.anime-ninja.org",
+  )
+
+  private val PHOTON_SHARD_RE = Regex(
+    """^https?://i([0-3])\.wp\.com/(.+)$""",
     RegexOption.IGNORE_CASE,
   )
 
@@ -207,13 +235,72 @@ object AnimeSiteHelpers {
     }
   }
 
-  fun decodeAnimeNinjaPoster(rawUrl: String): String {
-    val m = NINJA_MEDIA_RE.find(rawUrl) ?: return fixDoubleSlash(rawUrl)
-    return runCatching {
-      val decoded = String(Base64.decode(m.groupValues[1], Base64.URL_SAFE or Base64.NO_WRAP))
-      if (decoded.startsWith("http://") || decoded.startsWith("https://")) fixDoubleSlash(decoded)
-      else rawUrl
-    }.getOrDefault(rawUrl)
+  fun wrapPhotonImageUrl(rawUrl: String, width: Int = 480, shard: Int = 0): String {
+    val clean = fixDoubleSlash(rawUrl.trim())
+    if (clean.isBlank()) return ""
+    if (clean.contains(".wp.com/", ignoreCase = true)) return clean
+    val host = extractHost(clean) ?: return clean
+    if (host !in PHOTON_CDN_HOSTS) return clean
+    val stripped = clean.replace(Regex("^https?://", RegexOption.IGNORE_CASE), "")
+    val sep = if (stripped.contains("?")) "&" else "?"
+    val safeShard = shard.coerceIn(0, 3)
+    return "https://i${safeShard}.wp.com/${stripped}${sep}w=${width}&ssl=1"
+  }
+
+  private fun extractHost(url: String): String? {
+    val m = Regex("""^https?://([^/:?#]+)""", RegexOption.IGNORE_CASE).find(url.trim())
+    return m?.groupValues?.get(1)?.lowercase()
+  }
+
+  private fun stripPhotonQueryParams(rawUrl: String): String {
+    val qIdx = rawUrl.indexOf('?')
+    if (qIdx < 0) return rawUrl
+    val basePart = rawUrl.substring(0, qIdx)
+    val queryPart = rawUrl.substring(qIdx + 1)
+    val kept = queryPart.split('&').filter { param ->
+      val key = param.substringBefore('=').lowercase()
+      key != "w" && key != "ssl" && param.isNotBlank()
+    }
+    return if (kept.isEmpty()) basePart else "$basePart?${kept.joinToString("&")}"
+  }
+
+  fun decodeAnimeNinjaPoster(rawUrl: String, width: Int = 480): String {
+    val clean = fixDoubleSlash(rawUrl.trim())
+    val m = NINJA_MEDIA_RE.find(clean)
+    if (m != null) {
+      val decoded = runCatching {
+        String(Base64.decode(m.groupValues[1], Base64.URL_SAFE or Base64.NO_WRAP))
+      }.getOrNull()
+      if (!decoded.isNullOrBlank() && (decoded.startsWith("http://") || decoded.startsWith("https://"))) {
+        return wrapPhotonImageUrl(decoded, width = width, shard = 0)
+      }
+    }
+    return wrapPhotonImageUrl(clean, width = width, shard = 0)
+  }
+
+  fun posterFallbackChain(url: String): List<String> {
+    val clean = fixDoubleSlash(url.trim())
+    if (clean.isBlank()) return emptyList()
+    val photonMatch = PHOTON_SHARD_RE.find(clean)
+    if (photonMatch != null) {
+      val remainder = photonMatch.groupValues[2]
+      val originUrl = "https://${stripPhotonQueryParams(remainder)}"
+      return linkedSetOf(
+        "https://i0.wp.com/$remainder",
+        "https://i1.wp.com/$remainder",
+        "https://i2.wp.com/$remainder",
+        originUrl,
+      ).toList()
+    }
+    val host = extractHost(clean)
+    if (host != null && host in PHOTON_CDN_HOSTS) {
+      return linkedSetOf(
+        wrapPhotonImageUrl(clean, width = 480, shard = 0),
+        wrapPhotonImageUrl(clean, width = 480, shard = 1),
+        clean,
+      ).toList()
+    }
+    return listOf(clean)
   }
 
   fun unwrapAnimexRedirect(rawUrl: String): String {
@@ -235,8 +322,10 @@ object AnimeSiteHelpers {
   }
 
   fun refererForPoster(posterUrl: String, siteBaseUrl: String): String? {
-    if (posterUrl.contains("anilist.co", ignoreCase = true) ||
-      posterUrl.contains("anilistcdn", ignoreCase = true)
+    val lower = posterUrl.lowercase()
+    if (lower.contains("anilist.co") ||
+      lower.contains("anilistcdn") ||
+      lower.contains(".wp.com/")
     ) {
       return null
     }
