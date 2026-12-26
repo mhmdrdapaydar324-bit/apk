@@ -82,18 +82,21 @@ import com.example.ui.theme.PremiumRedStart
 import com.example.util.Formatters
 import com.example.util.isSavedChat
 import com.example.util.isSupportBotChat
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 
 /**
  * Searchable chat picker bottom sheet for sharing an anime card as a rich
  * CARDINAL_ANIME_CARD_V1 text message inside Cardinal Messenger.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AnimeSharePickerSheet(
   card: SharedAnimeCard,
   repo: CardinalRepository,
   initialChats: List<ChatDto> = emptyList(),
+  onEnrichCard: (suspend (SharedAnimeCard) -> SharedAnimeCard)? = null,
   onSent: (chatTitle: String) -> Unit,
   onError: (String) -> Unit,
   onDismiss: () -> Unit,
@@ -104,6 +107,26 @@ fun AnimeSharePickerSheet(
   var isLoadingChats by remember { mutableStateOf(initialChats.isEmpty()) }
   var sendingChatId by remember { mutableLongStateOf(-1L) }
   var query by remember { mutableStateOf("") }
+  var resolvedCard by remember(card.url) { mutableStateOf(card) }
+  var isEnriching by remember(card.url) {
+    mutableStateOf(onEnrichCard != null && (card.description.trim().length < 20 || card.genres.isEmpty()))
+  }
+  var enrichDeferred by remember(card.url) { mutableStateOf<Deferred<SharedAnimeCard>?>(null) }
+
+  LaunchedEffect(card.url, onEnrichCard) {
+    if (onEnrichCard == null || (card.description.trim().length >= 20 && card.genres.isNotEmpty())) {
+      isEnriching = false
+      return@LaunchedEffect
+    }
+    isEnriching = true
+    val deferred = async {
+      runCatching { onEnrichCard(card) }.getOrDefault(card)
+    }
+    enrichDeferred = deferred
+    val enriched = deferred.await()
+    resolvedCard = enriched
+    isEnriching = false
+  }
 
   LaunchedEffect(Unit) {
     when (val res = repo.refreshChats()) {
@@ -193,16 +216,16 @@ fun AnimeSharePickerSheet(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-          val cardOrigin = remember(card.url) {
+          val cardOrigin = remember(resolvedCard.url) {
             runCatching {
-              val uri = java.net.URI(card.url.trim())
+              val uri = java.net.URI(resolvedCard.url.trim())
               if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) "${uri.scheme}://${uri.host}" else ""
             }.getOrDefault("")
           }
           AnimePosterImage(
-            url = card.poster,
+            url = resolvedCard.poster,
             siteBaseUrl = cardOrigin,
-            contentDescription = card.title,
+            contentDescription = resolvedCard.title,
             contentScale = ContentScale.Crop,
             widthPx = 160,
             heightPx = 240,
@@ -211,18 +234,31 @@ fun AnimeSharePickerSheet(
               .height(60.dp)
               .clip(RoundedCornerShape(8.dp)),
           )
-          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-              text = card.title,
-              style = MaterialTheme.typography.bodyMedium,
-              fontWeight = FontWeight.Bold,
-              color = extColors.textPrimary,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-            )
-            val validRating = AnimeSiteHelpers.cleanValidRating(card.rating)
+          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Text(
+                text = resolvedCard.title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Bold,
+                color = extColors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+              )
+              if (isEnriching) {
+                CircularProgressIndicator(
+                  color = PremiumRedMid,
+                  strokeWidth = 1.8.dp,
+                  modifier = Modifier.size(12.dp),
+                )
+              }
+            }
+            val validRating = AnimeSiteHelpers.cleanValidRating(resolvedCard.rating)
             val meta = listOfNotNull(
-              card.year.takeIf { it.isNotBlank() },
+              resolvedCard.year.takeIf { it.isNotBlank() },
               validRating.takeIf { it.isNotBlank() }?.let { "★ $it" },
             ).joinToString(" • ")
             if (meta.isNotBlank()) {
@@ -231,6 +267,37 @@ fun AnimeSharePickerSheet(
                 fontSize = 11.sp,
                 color = extColors.textSecondary,
                 maxLines = 1,
+              )
+            }
+            if (resolvedCard.genres.isNotEmpty()) {
+              FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+              ) {
+                resolvedCard.genres.take(4).forEach { g ->
+                  Surface(
+                    color = PremiumRedMid.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(5.dp),
+                  ) {
+                    Text(
+                      text = g,
+                      fontSize = 9.sp,
+                      color = PremiumRedStart,
+                      maxLines = 1,
+                      modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                  }
+                }
+              }
+            }
+            if (resolvedCard.description.isNotBlank()) {
+              Text(
+                text = resolvedCard.description,
+                fontSize = 10.sp,
+                color = extColors.textSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                lineHeight = 14.sp,
               )
             }
           }
@@ -307,7 +374,10 @@ fun AnimeSharePickerSheet(
                   .clickable(enabled = sendingChatId < 0L) {
                     sendingChatId = targetChat.id
                     scope.launch {
-                      val payload = AnimeShareCodec.encode(card)
+                      val finalCard = runCatching {
+                        enrichDeferred?.takeIf { it.isActive }?.await() ?: resolvedCard
+                      }.getOrDefault(resolvedCard)
+                      val payload = AnimeShareCodec.encode(finalCard)
                       when (
                         val res = repo.sendMessage(
                           targetChat.id,
@@ -498,7 +568,7 @@ fun SharedAnimeMessageCard(
                   )
                 }
               }
-              card.genres.take(2).forEach { g ->
+              card.genres.take(4).forEach { g ->
                 Surface(
                   color = PremiumRedMid.copy(alpha = 0.18f),
                   shape = RoundedCornerShape(5.dp),

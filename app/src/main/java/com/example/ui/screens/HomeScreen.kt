@@ -1165,6 +1165,39 @@ fun HomeScreen(
                     )
                   }
                 )
+                // Keep chat list anchored at the very top when user is already at top and a new message promotes another chat to index 0
+                val topChatId = pageChats.firstOrNull()?.id
+                val topChatOrderSig = remember(pageChats) {
+                  pageChats.take(3).joinToString(",") { "${it.id}:${it.lastMessage?.id ?: 0L}" }
+                }
+                var userPinnedToTop by remember(pageItem.stableId) { mutableStateOf(true) }
+                var prevTopChatId by remember(pageItem.stableId) { mutableStateOf(topChatId) }
+
+                LaunchedEffect(chatListState) {
+                  snapshotFlow {
+                    Triple(
+                      chatListState.isScrollInProgress,
+                      chatListState.firstVisibleItemIndex,
+                      chatListState.firstVisibleItemScrollOffset,
+                    )
+                  }.collect { (scrolling, firstIdx, firstOffset) ->
+                    if (firstIdx == 0 && firstOffset <= 24) {
+                      userPinnedToTop = true
+                    } else if (scrolling) {
+                      userPinnedToTop = false
+                    }
+                  }
+                }
+
+                LaunchedEffect(topChatId, topChatOrderSig) {
+                  if (topChatId != null && prevTopChatId != null && topChatId != prevTopChatId) {
+                    if (userPinnedToTop && !chatListState.isScrollInProgress) {
+                      chatListState.scrollToItem(0, 0)
+                    }
+                  }
+                  prevTopChatId = topChatId
+                }
+
                 val homeScrollQuery = remember(chatListState) { { chatListState.isScrollInProgress } }
                 CompositionLocalProvider(
                   com.example.ui.components.LocalIsChatScrolling provides homeScrollQuery

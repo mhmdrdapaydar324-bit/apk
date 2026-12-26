@@ -48,6 +48,16 @@ object HtmlVideoUrlResolver {
     )
   private val DIRECT_MEDIA_REGEX =
     Regex("https?://[^\\s\"'<>]+?\\.(?:mp4|m4v|webm|mkv|mov|3gp|m3u8|mpd)(?:\\?[^\\s\"'<>]*)?", RegexOption.IGNORE_CASE)
+  private val META_REFRESH_REGEX =
+    Regex("<meta\\b[^>]*?http-equiv\\s*=\\s*[\"']?refresh[\"']?[^>]*?content\\s*=\\s*[\"'][^\"']*?url\\s*=\\s*([^\"'>\\s]+)", RegexOption.IGNORE_CASE)
+  private val JS_LOCATION_REGEX =
+    Regex("(?:window\\.)?location(?:\\.href|\\.replace|\\.assign)?\\s*(?:=|\\()\\s*[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+  private val DOWNLOAD_ANCHOR_REGEX =
+    Regex("<a\\b[^>]*?\\bdownload\\b[^>]*?\\bhref\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)'|([^\\s>]+))|<a\\b[^>]*?\\bhref\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)'|([^\\s>]+))[^>]*?\\bdownload\\b", RegexOption.IGNORE_CASE)
+  private val ARCHIVE_OR_VIDEO_ANCHOR_REGEX =
+    Regex("<a\\b[^>]*?\\bhref\\s*=\\s*(?:\"([^\"]+?\\.(?:mkv|mp4|avi|mov|webm|zip|rar)(?:\\?[^\"]*)?)\"|'([^']+?\\.(?:mkv|mp4|avi|mov|webm|zip|rar)(?:\\?[^']*)?)')", RegexOption.IGNORE_CASE)
+  private val JSON_DOWNLOAD_URL_REGEX =
+    Regex("\"(?:download_url|direct_url|file_url)\"\\s*:\\s*\"(https?:\\\\?/\\\\?/[^\"\\s]+)\"", RegexOption.IGNORE_CASE)
 
   private sealed interface ProbeOutcome {
     data class DirectMedia(val finalUrl: String, val referer: String?, val wasWrapper: Boolean) : ProbeOutcome
@@ -100,6 +110,20 @@ object HtmlVideoUrlResolver {
       return resolved.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
     }
 
+    fun isAcceptableRedirectTarget(candidate: String): Boolean {
+      val low = candidate.lowercase()
+      if (low.contains(".apk") || low.contains("trailer") || low.contains("teaser") || low.contains("/login") || low.contains("/register") || low.contains("/account")) {
+        return false
+      }
+      val candHttp = candidate.toHttpUrlOrNull() ?: return false
+      val path = candHttp.encodedPath
+      // Avoid bouncing back to site homepage
+      if (path.isBlank() || path == "/") {
+        if (candHttp.query.isNullOrBlank()) return false
+      }
+      return true
+    }
+
     SOURCE_TAG_REGEX.find(html)?.let { m ->
       val cand = m.groupValues[1].ifBlank { m.groupValues[2] }.ifBlank { m.groupValues[3] }
       normalize(cand)?.let { return it }
@@ -114,8 +138,26 @@ object HtmlVideoUrlResolver {
     OG_VIDEO_REV_REGEX.find(html)?.let { m ->
       normalize(m.groupValues[1])?.let { return it }
     }
-    DIRECT_MEDIA_REGEX.find(html)?.let { m ->
-      normalize(m.value)?.let { return it }
+    JSON_DOWNLOAD_URL_REGEX.find(html)?.let { m ->
+      val unescaped = m.groupValues[1].replace("\\/", "/")
+      normalize(unescaped)?.takeIf(::isAcceptableRedirectTarget)?.let { return it }
+    }
+    DOWNLOAD_ANCHOR_REGEX.findAll(html).forEach { m ->
+      val cand = (1..6).firstNotNullOfOrNull { idx -> m.groupValues.getOrNull(idx)?.takeIf { it.isNotBlank() } }
+      normalize(cand)?.takeIf(::isAcceptableRedirectTarget)?.let { return it }
+    }
+    ARCHIVE_OR_VIDEO_ANCHOR_REGEX.findAll(html).forEach { m ->
+      val cand = m.groupValues[1].ifBlank { m.groupValues[2] }
+      normalize(cand)?.takeIf(::isAcceptableRedirectTarget)?.let { return it }
+    }
+    DIRECT_MEDIA_REGEX.findAll(html).forEach { m ->
+      normalize(m.value)?.takeIf(::isAcceptableRedirectTarget)?.let { return it }
+    }
+    META_REFRESH_REGEX.find(html)?.let { m ->
+      normalize(m.groupValues[1])?.takeIf(::isAcceptableRedirectTarget)?.let { return it }
+    }
+    JS_LOCATION_REGEX.findAll(html).forEach { m ->
+      normalize(m.groupValues[1])?.takeIf(::isAcceptableRedirectTarget)?.let { return it }
     }
     return null
   }

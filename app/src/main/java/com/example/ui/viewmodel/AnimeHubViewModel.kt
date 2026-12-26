@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.anime.AnimeSiteHelpers
 import com.example.data.anime.OnDeviceAnimeEngine
+import com.example.data.anime.SharedAnimeCard
 import com.example.data.model.AnimeBookmarkDto
 import com.example.data.model.AnimeBookmarkToggleRequest
 import com.example.data.model.AnimeCardItem
@@ -12,6 +13,7 @@ import com.example.data.model.AnimeDetailResult
 import com.example.data.model.AnimeDownloadLink
 import com.example.data.model.AnimeSiteDto
 import com.example.data.model.AnimeStreamLink
+import com.example.data.model.isPlayableVideo
 import com.example.data.remote.ApiResult
 import com.example.data.repository.CardinalRepository
 import com.example.util.Formatters
@@ -22,6 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 enum class AnimeHubTab { BROWSE, BOOKMARKS }
 enum class AnimeBrowseMode { SHOWCASE, GRID }
@@ -773,29 +776,17 @@ class AnimeHubViewModel(
         val nextSet = cur.extractingDirUrls - dirLink.url
         val detail = cur.selectedDetail
         if (detail != null && extracted.isNotEmpty()) {
-          val mergedDl = (detail.downloads + extracted).distinctBy { it.url }
-          val existingStUrls = detail.streams.map { it.url }.toHashSet()
-          val extraStreams = extracted
-            .filter { !it.isDir && it.url !in existingStUrls }
-            .map { dl ->
-              AnimeStreamLink(
-                label = "${dl.seasonLabel} • ${dl.episodeLabel} — پخش مستقیم (${dl.quality})",
-                quality = dl.quality,
-                season = dl.season,
-                seasonLabel = dl.seasonLabel,
-                episode = dl.episode,
-                episodeLabel = dl.episodeLabel,
-                thumbnail = detail.poster,
-                url = dl.url,
-                playerType = "video",
-              )
-            }
-          val mergedSt = (detail.streams + extraStreams).distinctBy { it.url }
-          val rebuilt = AnimeSiteHelpers.buildSeasonBuckets(mergedDl, mergedSt)
+          val dirKey = AnimeSiteHelpers.canonicalAnimexKey(dirLink.url)
+          val remaining = detail.downloads.filterNot {
+            it.isDir && AnimeSiteHelpers.canonicalAnimexKey(it.url) == dirKey
+          }
+          val mergedDl = (remaining + extracted)
+            .distinctBy { AnimeSiteHelpers.canonicalAnimexKey(it.url) }
+          val rebuilt = AnimeSiteHelpers.buildSeasonBuckets(mergedDl, emptyList())
           cur.copy(
             extractingDirUrls = nextSet,
-            selectedDetail = detail.copy(downloads = mergedDl, streams = mergedSt, seasons = rebuilt),
-            statusMessage = "${Formatters.formatInt(extracted.size)} فایل جدید همراه با پخش مستقیم استخراج شد.",
+            selectedDetail = detail.copy(downloads = mergedDl, streams = emptyList(), seasons = rebuilt),
+            statusMessage = "${Formatters.formatInt(extracted.size)} فایل جدید استخراج شد.",
           )
         } else {
           cur.copy(
@@ -817,37 +808,29 @@ class AnimeHubViewModel(
     viewModelScope.launch {
       _uiState.update { it.copy(extractingDirUrls = it.extractingDirUrls + dirs.map { d -> d.url }) }
       val allExtracted = mutableListOf<AnimeDownloadLink>()
+      val expandedKeys = mutableSetOf<String>()
       for (dir in dirs) {
-        allExtracted.addAll(OnDeviceAnimeEngine.fetchAnimexDirectory(dir.url, dir.season, dir.quality))
+        val files = OnDeviceAnimeEngine.fetchAnimexDirectory(dir.url, dir.season, dir.quality)
+        if (files.isNotEmpty()) {
+          expandedKeys.add(AnimeSiteHelpers.canonicalAnimexKey(dir.url))
+          allExtracted.addAll(files)
+        }
       }
       var urlsToCopy = emptyList<String>()
       _uiState.update { cur ->
         val nextSet = cur.extractingDirUrls - dirs.map { it.url }.toSet()
         val curDetail = cur.selectedDetail
         if (curDetail != null && allExtracted.isNotEmpty()) {
-          val mergedDl = (curDetail.downloads + allExtracted).distinctBy { it.url }
-          val existingStUrls = curDetail.streams.map { it.url }.toHashSet()
-          val extraStreams = allExtracted
-            .filter { !it.isDir && it.url !in existingStUrls }
-            .map { dl ->
-              AnimeStreamLink(
-                label = "${dl.seasonLabel} • ${dl.episodeLabel} — پخش مستقیم (${dl.quality})",
-                quality = dl.quality,
-                season = dl.season,
-                seasonLabel = dl.seasonLabel,
-                episode = dl.episode,
-                episodeLabel = dl.episodeLabel,
-                thumbnail = curDetail.poster,
-                url = dl.url,
-                playerType = "video",
-              )
-            }
-          val mergedSt = (curDetail.streams + extraStreams).distinctBy { it.url }
-          val rebuilt = AnimeSiteHelpers.buildSeasonBuckets(mergedDl, mergedSt)
+          val remaining = curDetail.downloads.filterNot {
+            it.isDir && AnimeSiteHelpers.canonicalAnimexKey(it.url) in expandedKeys
+          }
+          val mergedDl = (remaining + allExtracted)
+            .distinctBy { AnimeSiteHelpers.canonicalAnimexKey(it.url) }
+          val rebuilt = AnimeSiteHelpers.buildSeasonBuckets(mergedDl, emptyList())
           urlsToCopy = mergedDl.filter { !it.isDir }.map { it.url }.distinct()
           cur.copy(
             extractingDirUrls = nextSet,
-            selectedDetail = curDetail.copy(downloads = mergedDl, streams = mergedSt, seasons = rebuilt),
+            selectedDetail = curDetail.copy(downloads = mergedDl, streams = emptyList(), seasons = rebuilt),
           )
         } else {
           cur.copy(extractingDirUrls = nextSet)
@@ -996,6 +979,84 @@ class AnimeHubViewModel(
       return
     }
 
+    if (stream.playerType == "hexdl_external" ||
+      stream.url.contains("hexdl.com/player/", ignoreCase = true)
+    ) {
+      viewModelScope.launch {
+        _uiState.update { it.copy(isResolvingStream = true) }
+        val detail = _uiState.value.selectedDetail
+        val detailUrl = detail?.url?.ifBlank { _uiState.value.detailUrl }.orEmpty()
+        val resolved = OnDeviceAnimeEngine.resolveHexdlPlayback(stream.url, detailUrl)
+        val sameEpFallback = detail?.downloads
+          ?.filter { !it.isDir && it.season == stream.season && it.episode == stream.episode && it.isPlayableVideo() }
+          ?.sortedBy {
+            when {
+              it.quality.contains("720") -> 0
+              it.quality.contains("480") -> 1
+              else -> 2
+            }
+          }
+          ?.firstOrNull()
+        when {
+          resolved != null && resolved.streamUrl.isNotBlank() -> {
+            _uiState.update {
+              it.copy(
+                isResolvingStream = false,
+                activePlayerStream = stream.copy(
+                  url = resolved.streamUrl,
+                  subtitleUrl = resolved.subtitleUrl,
+                  playerType = "video",
+                ),
+                activePlayerGuestKeys = emptyMap(),
+                activePlayerAccess = "full",
+                activePlayerWatchUrl = detailUrl.ifBlank { "https://hexdl.com/" },
+              )
+            }
+          }
+          resolved?.isGeoBlocked == true -> {
+            if (sameEpFallback != null) {
+              _uiState.update {
+                it.copy(
+                  isResolvingStream = false,
+                  activePlayerStream = stream.copy(url = sameEpFallback.url, playerType = "video"),
+                  activePlayerGuestKeys = emptyMap(),
+                  activePlayerAccess = "full",
+                  activePlayerWatchUrl = detailUrl.ifBlank { "https://hexdl.com/" },
+                )
+              }
+            } else {
+              _uiState.update {
+                it.copy(
+                  isResolvingStream = false,
+                  statusMessage = "برای پخش آنلاین از HexDL لطفاً فیلترشکن خود را خاموش کنید.",
+                )
+              }
+            }
+          }
+          sameEpFallback != null -> {
+            _uiState.update {
+              it.copy(
+                isResolvingStream = false,
+                activePlayerStream = stream.copy(url = sameEpFallback.url, playerType = "video"),
+                activePlayerGuestKeys = emptyMap(),
+                activePlayerAccess = "full",
+                activePlayerWatchUrl = detailUrl.ifBlank { "https://hexdl.com/" },
+              )
+            }
+          }
+          else -> {
+            _uiState.update {
+              it.copy(
+                isResolvingStream = false,
+                activeWebViewStream = stream,
+              )
+            }
+          }
+        }
+      }
+      return
+    }
+
     val isNinjaWatch = stream.playerType == "anime_ninja_vod" ||
       (stream.url.contains("anime-ninja", ignoreCase = true) && stream.url.contains("/watch/", ignoreCase = true))
     if (isNinjaWatch) {
@@ -1101,6 +1162,40 @@ class AnimeHubViewModel(
 
   fun closeWebViewPlayer() {
     _uiState.update { it.copy(activeWebViewStream = null) }
+  }
+
+  suspend fun enrichShareCard(card: SharedAnimeCard): SharedAnimeCard {
+    val needsDesc = card.description.trim().length < 20
+    val needsGenres = card.genres.isEmpty()
+    if (!needsDesc && !needsGenres) return card
+    if (card.url.isBlank()) return card
+    val site = resolveSiteForCard(
+      sites = _uiState.value.sites,
+      siteKey = card.siteKey,
+      url = card.url,
+      siteName = card.siteName,
+    )
+    val detail = withTimeoutOrNull(5500L) {
+      OnDeviceAnimeEngine.fetchDetail(site, card.url, forceRefresh = false).getOrNull()
+    } ?: return card
+    val nextDesc = if (detail.description.trim().length >= 20 || card.description.isBlank()) {
+      detail.description.trim().ifBlank { card.description }
+    } else {
+      card.description
+    }
+    val nextGenres = if (detail.genres.isNotEmpty()) detail.genres else card.genres
+    val nextYear = detail.year.ifBlank { card.year }
+    val nextRating = AnimeSiteHelpers.cleanValidRating(detail.rating).ifBlank { card.rating }
+    val nextPoster = detail.poster.ifBlank { card.poster }
+    val nextTitle = detail.title.ifBlank { card.title }
+    return card.copy(
+      title = nextTitle,
+      poster = nextPoster,
+      year = nextYear,
+      rating = nextRating,
+      genres = nextGenres,
+      description = nextDesc,
+    )
   }
 
   fun showStatusMessage(message: String) {

@@ -1,6 +1,7 @@
 package com.example.data.anime
 
 import android.content.Context
+import android.net.Uri
 import android.util.LruCache
 import com.example.data.model.AnimeCardItem
 import com.example.data.model.AnimeDetailResult
@@ -16,8 +17,10 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -35,6 +38,13 @@ data class ResolvedNinjaStream(
   val guestKeyBytes: Map<Int, ByteArray> = emptyMap(),
 )
 
+data class ResolvedHexdlPlayback(
+  val streamUrl: String,
+  val subtitleUrl: String = "",
+  val referer: String = "https://hexdl.com/",
+  val isGeoBlocked: Boolean = false,
+)
+
 /**
  * 100% On-Device Anime Extraction Engine with 2-Tier Cache (RAM + Disk) & In-Flight Coalescing.
  * NEVER touches best-zone.ir — all requests go directly from the user's phone IP
@@ -44,7 +54,7 @@ object OnDeviceAnimeEngine {
 
   private const val LIST_CACHE_TTL_MS = 20L * 60L * 1000L
   private const val DETAIL_CACHE_TTL_MS = 60L * 60L * 1000L
-  private const val DISK_CACHE_DIR_NAME = "cardinal_anime_cache_v481"
+  private const val DISK_CACHE_DIR_NAME = "cardinal_anime_cache_v482"
   private const val DISK_CACHE_MAX_FILES = 60
   private const val DISK_CACHE_MAX_BYTES = 250 * 1024
   private const val CHROME_UA =
@@ -571,7 +581,42 @@ object OnDeviceAnimeEngine {
           return@async Result.success(parsed)
         }
 
-        // Auto-extract up to 6 Animex ?dir= directories in parallel
+        // Auto-unlock HexDL download box via account-api when initial HTML has no downloads
+        if (site.siteKey.equals("hexdl", ignoreCase = true) && parsed.downloads.isEmpty()) {
+          val postId = Regex("""data-post-id="(\d+)""", RegexOption.IGNORE_CASE)
+            .find(html)
+            ?.groupValues
+            ?.getOrNull(1)
+            .orEmpty()
+          if (postId.isNotBlank()) {
+            val unlockHtml = runCatching {
+              val unlockReq = Request.Builder()
+                .url("https://hexdl.com/account-api/v1/access/$postId/?hex_access_request=${System.currentTimeMillis()}")
+                .post("".toRequestBody(null))
+                .header("User-Agent", CHROME_UA)
+                .header("Accept", "application/json")
+                .header("X-HexPro-Access-Check", "4")
+                .header("Referer", url)
+                .header("Origin", "https://hexdl.com")
+                .build()
+              client.newCall(unlockReq).execute().use { res ->
+                val body = res.body?.string().orEmpty()
+                if (!res.isSuccessful || body.isBlank()) return@use ""
+                val j = JSONObject(body)
+                if (j.optBoolean("allowed", false)) {
+                  j.optString("download_html").takeIf { it.isNotBlank() && !it.equals("null", true) }.orEmpty()
+                } else {
+                  ""
+                }
+              }
+            }.getOrDefault("")
+            if (unlockHtml.isNotBlank()) {
+              parsed = OnDeviceAnimeParsers.parseDetail(site, url, "$html\n$unlockHtml")
+            }
+          }
+        }
+
+        // Auto-extract up to 6 Animex ?dir= directories in parallel (no duplicate stream links)
         if (site.siteKey.equals("animex", ignoreCase = true)) {
           val dirLinks = parsed.downloads.filter { it.isDir }.take(6)
           if (dirLinks.isNotEmpty()) {
@@ -582,39 +627,30 @@ object OnDeviceAnimeEngine {
                 }
               }.awaitAll()
             }
-            val extractedDirsWithFiles = extractedPairs
+            val expandedFolderKeys = extractedPairs
               .filter { it.second.isNotEmpty() }
-              .map { it.first }
+              .map { AnimeSiteHelpers.canonicalAnimexKey(it.first) }
               .toHashSet()
             val extracted = extractedPairs.flatMap { it.second }
             if (extracted.isNotEmpty()) {
-              val remainingOriginal = parsed.downloads.filterNot { it.isDir && it.url in extractedDirsWithFiles }
-              val combinedDl = (remainingOriginal + extracted).distinctBy { it.url }
-              val existingStreamUrls = parsed.streams.map { it.url }.toHashSet()
-              val extraStreams = extracted
-                .filter { !it.isDir && it.url !in existingStreamUrls }
-                .map { dl ->
-                  AnimeStreamLink(
-                    label = "${dl.seasonLabel} • ${dl.episodeLabel} — پخش مستقیم (${dl.quality})",
-                    quality = dl.quality,
-                    season = dl.season,
-                    seasonLabel = dl.seasonLabel,
-                    episode = dl.episode,
-                    episodeLabel = dl.episodeLabel,
-                    thumbnail = parsed.poster,
-                    url = dl.url,
-                    playerType = "video",
-                  )
-                }
-              val combinedSt = (parsed.streams + extraStreams).distinctBy { it.url }
+              val remainingOriginal = parsed.downloads.filterNot {
+                it.isDir && AnimeSiteHelpers.canonicalAnimexKey(it.url) in expandedFolderKeys
+              }
+              val combinedDl = (remainingOriginal + extracted)
+                .distinctBy { AnimeSiteHelpers.canonicalAnimexKey(it.url) }
               val nextNotice = if (combinedDl.any { it.isDir }) parsed.notice else ""
               parsed = parsed.copy(
                 downloads = combinedDl,
-                streams = combinedSt,
-                seasons = AnimeSiteHelpers.buildSeasonBuckets(combinedDl, combinedSt),
+                streams = emptyList(),
+                seasons = AnimeSiteHelpers.buildSeasonBuckets(combinedDl, emptyList()),
                 notice = nextNotice,
               )
             }
+          } else if (parsed.streams.isNotEmpty()) {
+            parsed = parsed.copy(
+              streams = emptyList(),
+              seasons = AnimeSiteHelpers.buildSeasonBuckets(parsed.downloads, emptyList()),
+            )
           }
         }
 
@@ -817,6 +853,105 @@ object OnDeviceAnimeEngine {
       playbackAccess = playbackAccess,
       guestKeyBytes = guestKeyBytes,
     )
+  }
+
+  suspend fun resolveHexdlPlayback(
+    playerUrl: String,
+    pageUrl: String,
+  ): ResolvedHexdlPlayback? = withContext(Dispatchers.IO) {
+    val cleanUrl = AnimeSiteHelpers.decodeHtmlEntitiesInUrl(playerUrl)
+    val m = Regex("""/player/(\d+)""", RegexOption.IGNORE_CASE).find(cleanUrl) ?: return@withContext null
+    val postId = m.groupValues[1]
+    val uri = runCatching { Uri.parse(cleanUrl) }.getOrNull()
+    val season = uri?.getQueryParameter("season")?.toIntOrNull() ?: 0
+    val episode = uri?.getQueryParameter("episode")?.toIntOrNull() ?: 0
+    val variant = uri?.getQueryParameter("variant")?.takeIf { it.isNotBlank() } ?: "auto"
+    val ref = pageUrl.ifBlank { "https://hexdl.com/" }
+
+    // Step 1 (optional): fetch fresh guest REST nonce if site requires it
+    val nonce = runCatching {
+      val nReq = Request.Builder()
+        .url("https://hexdl.com/wp-admin/admin-ajax.php?action=hexpro_cinema_rest_nonce")
+        .header("User-Agent", CHROME_UA)
+        .header("Accept", "application/json")
+        .header("Referer", ref)
+        .build()
+      client.newCall(nReq).execute().use { r ->
+        val body = r.body?.string().orEmpty()
+        runCatching {
+          val j = JSONObject(body)
+          j.optString("nonce").ifBlank { j.optJSONObject("data")?.optString("nonce").orEmpty() }
+        }.getOrDefault("")
+      }
+    }.getOrDefault("")
+
+    // Step 2: official cinema-player playback endpoint
+    val payload = JSONObject().apply {
+      put("season", season)
+      put("episode", episode)
+      put("variant", variant)
+      put("release_id", "")
+    }.toString()
+
+    val reqBuilder = Request.Builder()
+      .url("https://hexdl.com/wp-json/hexpro/v1/cinema-player/v1/$postId/playback")
+      .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+      .header("User-Agent", CHROME_UA)
+      .header("Accept", "application/json")
+      .header("Referer", ref)
+      .header("Origin", "https://hexdl.com")
+      .header("X-HexDL-iOS-VLC", "1")
+      .header("Cache-Control", "no-store")
+    if (nonce.isNotBlank() && !nonce.equals("null", true)) {
+      reqBuilder.header("X-WP-Nonce", nonce)
+    }
+
+    runCatching {
+      client.newCall(reqBuilder.build()).execute().use { res ->
+        val body = res.body?.string().orEmpty()
+        if (res.code == 403 && (body.contains("فیلترشکن") || body.contains("outside_iran", true))) {
+          return@withContext ResolvedHexdlPlayback(streamUrl = "", isGeoBlocked = true)
+        }
+        if (!res.isSuccessful || body.isBlank()) return@withContext null
+        val json = JSONObject(body)
+        val playerObj = json.optJSONObject("player")
+          ?: json.optJSONObject("data")?.optJSONObject("player")
+          ?: return@withContext null
+
+        val candidates = mutableListOf<Pair<Int, String>>()
+        fun collectSource(obj: JSONObject?) {
+          if (obj == null) return
+          val u = obj.optString("url").trim()
+          if (u.startsWith("http", true) && !u.equals("null", true)) {
+            val h = obj.optInt("height", 0)
+            candidates.add(h to u)
+          }
+        }
+        val sources = playerObj.optJSONArray("sources")
+        if (sources != null) for (i in 0 until sources.length()) collectSource(sources.optJSONObject(i))
+        val fallbacks = playerObj.optJSONArray("fallback_sources")
+        if (fallbacks != null) for (i in 0 until fallbacks.length()) collectSource(fallbacks.optJSONObject(i))
+        collectSource(playerObj.optJSONObject("primary"))
+
+        val best = candidates.firstOrNull { it.second.contains(".m3u8", true) }?.second
+          ?: candidates.sortedByDescending { it.first }.firstOrNull()?.second
+          ?: return@withContext null
+
+        var subUrl = ""
+        val tracks = playerObj.optJSONArray("subtitles") ?: playerObj.optJSONArray("tracks")
+        if (tracks != null) {
+          for (i in 0 until tracks.length()) {
+            val t = tracks.optJSONObject(i) ?: continue
+            val u = t.optString("url").ifBlank { t.optString("src") }.trim()
+            if (u.startsWith("http", true)) {
+              subUrl = u
+              break
+            }
+          }
+        }
+        ResolvedHexdlPlayback(streamUrl = best, subtitleUrl = subUrl, referer = ref, isGeoBlocked = false)
+      }
+    }.getOrNull()
   }
 
   fun clearCache() {

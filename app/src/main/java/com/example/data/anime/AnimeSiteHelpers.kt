@@ -339,18 +339,53 @@ object AnimeSiteHelpers {
     if (!rawUrl.contains("animexstream.top/api/redirect", ignoreCase = true) &&
       !rawUrl.contains("/api/redirect?url=", ignoreCase = true)
     ) {
-      return fixDoubleSlash(rawUrl)
+      return fixDoubleSlash(decodeHtmlEntitiesInUrl(rawUrl))
     }
     return runCatching {
-      val parsed = Uri.parse(rawUrl)
-      val target = parsed.getQueryParameter("url")
+      val cleanRaw = decodeHtmlEntitiesInUrl(rawUrl)
+      val target = Uri.parse(cleanRaw).getQueryParameter("url")
+        ?: Regex("""[?&]url=([^&#]+)""", RegexOption.IGNORE_CASE).find(cleanRaw)?.groupValues?.get(1)
       if (!target.isNullOrBlank()) {
-        val decoded = runCatching { URLDecoder.decode(target, "UTF-8") }.getOrDefault(target)
-        fixDoubleSlash(decoded)
+        var decoded = runCatching { URLDecoder.decode(target, "UTF-8") }.getOrDefault(target)
+        repeat(2) {
+          if (decoded.contains("%25", ignoreCase = true) || decoded.contains("%2f", ignoreCase = true) || decoded.contains("%3a", ignoreCase = true)) {
+            val next = runCatching { URLDecoder.decode(decoded, "UTF-8") }.getOrDefault(decoded)
+            if (next == decoded) return@repeat
+            decoded = next
+          }
+        }
+        fixDoubleSlash(decodeHtmlEntitiesInUrl(decoded))
       } else {
-        fixDoubleSlash(rawUrl)
+        fixDoubleSlash(cleanRaw)
       }
-    }.getOrDefault(fixDoubleSlash(rawUrl))
+    }.getOrDefault(fixDoubleSlash(decodeHtmlEntitiesInUrl(rawUrl)))
+  }
+
+  fun canonicalAnimexKey(rawUrl: String): String {
+    var dec = unwrapAnimexRedirect(rawUrl).trim()
+    if (dec.isBlank()) return ""
+    repeat(3) {
+      val next = runCatching { URLDecoder.decode(dec.replace("+", " "), "UTF-8") }.getOrDefault(dec)
+      if (next == dec) return@repeat
+      dec = next
+    }
+    return dec.replace(Regex("\\s+"), " ").trimEnd('/').trim().lowercase()
+  }
+
+  fun decodeHtmlEntitiesInUrl(rawUrl: String): String {
+    return rawUrl.trim()
+      .replace("&#038;", "&", ignoreCase = true)
+      .replace("&#38;", "&", ignoreCase = true)
+      .replace("&amp;", "&", ignoreCase = true)
+      .replace("&#x2F;", "/", ignoreCase = true)
+      .replace("&#47;", "/", ignoreCase = true)
+  }
+
+  fun isBlockedAnimenubUrl(rawUrl: String): Boolean {
+    if (rawUrl.isBlank()) return false
+    val path = runCatching { Uri.parse(rawUrl).path.orEmpty().lowercase() }.getOrDefault(rawUrl.lowercase())
+    return Regex("""^/(?:manga|manhwa|manhua|comic|comics|novel|webtoon)(?:/|$)""", RegexOption.IGNORE_CASE).containsMatchIn(path) ||
+      Regex("""/(?:manga|manhwa|manhua|comic|comics|novel|webtoon)/""", RegexOption.IGNORE_CASE).containsMatchIn(path)
   }
 
   fun refererForPoster(posterUrl: String, siteBaseUrl: String): String? {
@@ -394,7 +429,10 @@ object AnimeSiteHelpers {
   private val IGNORED_EP_NUMBERS = setOf(360, 480, 540, 720, 1080, 2160)
   private val QUALITY_RE = Regex("""\b(2160p|4k|1080p|720p|540p|480p|360p)\b""", RegexOption.IGNORE_CASE)
   private val QUALITY_BRACKET_RE = Regex("""(?:\[|/)(2160|4k|1080|720|540|480|360)(?:p)?(?:\]|/|\s|$|\.)""", RegexOption.IGNORE_CASE)
-  private val SIZE_RE = Regex("""(\d+(?:\.\d+)?)\s*(GB|MB|KB|گیگابایت|مگابایت)""", RegexOption.IGNORE_CASE)
+  private val SIZE_RE = Regex(
+    """(\d+(?:[.,٫]\d+)?)\s*(GB|MB|KB|گیگابایت|مگابایت|کیلوبایت|گیگ|مگ)(?:\b|(?=\s|$|[)\]|•\-،]))""",
+    RegexOption.IGNORE_CASE,
+  )
   private val YEAR_RE = Regex("""\b(19[6-9]\d|20[0-3]\d)\b""")
   private val RATING_RE = Regex("""(\d(?:\.\d)?)\s*/\s*10""")
 
@@ -450,15 +488,13 @@ object AnimeSiteHelpers {
   }
 
   fun extractSize(raw: String): String {
-    val s = normalizePersianDigits(raw)
+    val s = normalizePersianDigits(raw).replace('٫', '.').replace(',', '.')
     val m = SIZE_RE.find(s) ?: return ""
     val num = m.groupValues[1]
-    val unit = m.groupValues[2].lowercase().let {
-      when (it) {
-        "گیگابایت" -> "GB"
-        "مگابایت" -> "MB"
-        else -> it.uppercase()
-      }
+    val unit = when (m.groupValues[2].lowercase()) {
+      "گیگابایت", "گیگ", "gb" -> "GB"
+      "کیلوبایت", "kb" -> "KB"
+      else -> "MB"
     }
     return "$num $unit"
   }

@@ -36,6 +36,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -288,6 +291,7 @@ class CardinalDownloadManager(
     mimeType: String? = null,
     category: DownloadCategory = DownloadCategory.FILE,
     chatTitle: String? = null,
+    referer: String? = null,
   ): DownloadState = withContext(Dispatchers.IO) {
     val resolvedUrl = Formatters.resolveMediaUrl(url) ?: url
     if (!resolvedUrl.startsWith("http://", true) && !resolvedUrl.startsWith("https://", true)) {
@@ -329,9 +333,25 @@ class CardinalDownloadManager(
 
     _activeTasksFlow.update { it + (resolvedUrl to DownloadState.Downloading(0f, 0L, -1L)) }
 
+    val cookieStore = ConcurrentHashMap<String, List<Cookie>>()
+    val memoryCookieJar = object : CookieJar {
+      override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+        if (cookies.isEmpty()) return
+        val existing = cookieStore[url.host].orEmpty().associateBy { it.name }.toMutableMap()
+        cookies.forEach { existing[it.name] = it }
+        cookieStore[url.host] = existing.values.toList()
+      }
+
+      override fun loadForRequest(url: HttpUrl): List<Cookie> {
+        val now = System.currentTimeMillis()
+        return cookieStore[url.host].orEmpty().filter { it.expiresAt >= now }
+      }
+    }
+
     val downloadClient =
       client
         .newBuilder()
+        .cookieJar(memoryCookieJar)
         .dns(Ipv4FirstDns)
         .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
         .connectionPool(okhttp3.ConnectionPool(4, 90, TimeUnit.SECONDS))
@@ -350,8 +370,9 @@ class CardinalDownloadManager(
     var lastHeaderMime: String? = null
     var userCanceled = false
     var currentUrl = resolvedUrl
-    var currentReferer: String? = null
+    var currentReferer: String? = referer?.trim()?.takeIf { it.startsWith("http", true) }
     var triedSelfReferer = false
+    var triedHtmlRefererToggle = false
     var disableRangeForThisDownload = false
     var htmlHops = 0
     var attempt = 0
@@ -466,7 +487,7 @@ class CardinalDownloadManager(
           lastHeaderMime = rawContentType?.substringBefore(';')?.trim()?.takeIf { it.isNotBlank() }
 
           fun tryFollowHtmlWrapper(initialBytes: ByteArray, initialLen: Int, src: java.io.InputStream): Boolean {
-            if (category != DownloadCategory.VIDEO || htmlHops >= 2) return false
+            if (category != DownloadCategory.VIDEO || htmlHops >= 3) return false
             val maxHtmlBytes = 256 * 1024
             val baos = java.io.ByteArrayOutputStream(maxOf(initialLen, 4096))
             if (initialLen > 0) baos.write(initialBytes, 0, initialLen)
@@ -484,11 +505,24 @@ class CardinalDownloadManager(
               currentReferer = finalReqUrl
               currentUrl = extracted
               htmlHops++
+              disableRangeForThisDownload = true
               runCatching { partFile.delete() }
               followedHtmlHop = true
               return true
             }
-            lastErrorMsg = "لینک ویدیو یک صفحه وب است و آدرس مستقیم ویدیو پیدا نشد."
+            if (!triedHtmlRefererToggle && attempt < maxAttempts) {
+              triedHtmlRefererToggle = true
+              currentReferer = if (currentReferer.isNullOrBlank()) {
+                HtmlVideoUrlResolver.originForUrl(finalReqUrl)
+              } else {
+                null
+              }
+              disableRangeForThisDownload = true
+              runCatching { partFile.delete() }
+              shouldRetry = true
+              return false
+            }
+            lastErrorMsg = "این لینک مستقیم نیست و صفحه سایت اجازه دانلود خودکار نداد؛ می‌توانید از منوی گزینه، لینک را در مرورگر باز کنید."
             return false
           }
 
@@ -499,7 +533,7 @@ class CardinalDownloadManager(
 
           try {
             body.byteStream().use { src ->
-              if (category == DownloadCategory.VIDEO && !isPartial && htmlHops < 2 && HtmlVideoUrlResolver.isHtmlContentType(rawContentType)) {
+              if (category == DownloadCategory.VIDEO && !isPartial && htmlHops < 3 && HtmlVideoUrlResolver.isHtmlContentType(rawContentType)) {
                 tryFollowHtmlWrapper(ByteArray(0), 0, src)
                 return@use
               }
@@ -516,7 +550,7 @@ class CardinalDownloadManager(
                     category == DownloadCategory.VIDEO &&
                       !isPartial &&
                       readTotal == 0L &&
-                      htmlHops < 2 &&
+                      htmlHops < 3 &&
                       HtmlVideoUrlResolver.looksLikeHtml(buf, read)
                   ) {
                     dst.close()

@@ -374,7 +374,7 @@ fun AnimeHomeScreen(
                       poster = item.poster,
                       year = item.year,
                       rating = AnimeSiteHelpers.cleanValidRating(item.rating),
-                      genres = emptyList(),
+                      genres = item.genres,
                       description = item.meta,
                     )
                   },
@@ -485,7 +485,15 @@ fun AnimeHomeScreen(
           if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) "${uri.scheme}://${uri.host}/" else ""
         }.getOrDefault("")
       }.orEmpty()
-      val effectivePlayerReferer = watchOrigin.ifBlank { playerSiteBase }
+      val effectivePlayerReferer = watchOrigin
+        .ifBlank { playerSiteBase }
+        .ifBlank {
+          if (state.detailSiteKey.equals("hexdl", ignoreCase = true) || stream.url.contains("hexdl", ignoreCase = true)) {
+            "https://hexdl.com/"
+          } else {
+            ""
+          }
+        }
       val currentTitle = state.selectedDetail?.title?.ifBlank { null } ?: stream.label
       AnimeVideoPlayerDialog(
         streamUrl = stream.url,
@@ -668,6 +676,7 @@ fun AnimeHomeScreen(
         card = cardToShare,
         repo = repo,
         initialChats = initialChats,
+        onEnrichCard = { c -> viewModel.enrichShareCard(c) },
         onSent = { chatTitle ->
           viewModel.showStatusMessage("«${cardToShare.title}» در «$chatTitle» به اشتراک گذاشته شد.")
         },

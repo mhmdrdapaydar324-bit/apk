@@ -196,9 +196,10 @@ fun AnimeDetailOverlay(
     }
   }
 
-  val firstPlayableStream = remember(activeSeasonBucket, heroTitle) {
+  val firstPlayableStream = remember(activeSeasonBucket, heroTitle, state.detailSiteKey) {
+    val isHexdl = state.detailSiteKey.equals("hexdl", ignoreCase = true)
     activeSeasonBucket?.episodes?.firstNotNullOfOrNull { ep ->
-      ep.streams.firstOrNull() ?: ep.downloads.firstOrNull { !it.isDir && it.isPlayableVideo() }?.let { dl ->
+      val directDlStream = ep.downloads.firstOrNull { !it.isDir && it.isPlayableVideo() }?.let { dl ->
         AnimeStreamLink(
           label = "$heroTitle • ${dl.episodeLabel} (${dl.quality})",
           quality = dl.quality,
@@ -210,17 +211,24 @@ fun AnimeDetailOverlay(
           playerType = "video",
         )
       }
+      val nonExternalStream = ep.streams.firstOrNull {
+        it.playerType != "hexdl_external" && !it.url.contains("hexdl.com/player/", ignoreCase = true)
+      }
+      if (isHexdl) {
+        directDlStream ?: ep.streams.firstOrNull()
+      } else {
+        nonExternalStream ?: ep.streams.firstOrNull() ?: directDlStream
+      }
     }
   }
 
   fun launchStream(stream: AnimeStreamLink) {
     if (stream.playerType == "hexdl_external" ||
-      stream.url.contains("hexdl.com/player/", ignoreCase = true)
+      stream.url.contains("hexdl.com/player/", ignoreCase = true) ||
+      stream.playerType == "anime_ninja_vod" ||
+      stream.playerType == "animenub_play" ||
+      stream.isNativeVideo()
     ) {
-      if (!openInChromeCustomTab(context, stream.url)) {
-        onOpenWebView(stream)
-      }
-    } else if (stream.playerType == "anime_ninja_vod" || stream.playerType == "animenub_play" || stream.isNativeVideo()) {
       onPlayNative(stream)
     } else {
       onOpenWebView(stream)
@@ -981,11 +989,14 @@ fun AnimeDetailOverlay(
                   val ext = dl.url.substringBefore('?').substringAfterLast('.', "mp4").take(5)
                   val fileName = "${safeTitle}_S${dl.season}_E${dl.episode}_${safeQuality}.$ext"
                   onShowMessage("دانلود آغاز شد: ${dl.quality}")
+                  val downloadReferer = (detail?.url?.ifBlank { siteBaseUrl } ?: siteBaseUrl)
+                    .takeIf { it.startsWith("http", ignoreCase = true) }
                   val res = downloadManager.download(
                     url = dl.url,
                     suggestedFileName = fileName,
                     category = DownloadCategory.VIDEO,
                     chatTitle = heroTitle,
+                    referer = downloadReferer,
                   )
                   when (res) {
                     is DownloadState.Completed -> onShowMessage("دانلود کامل شد.")
@@ -1020,11 +1031,14 @@ fun AnimeDetailOverlay(
                     scope.launch {
                       val safeTitle = heroTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(50)
                       val fileName = "${safeTitle}_S${stream.season}_E${stream.episode}.mp4"
+                      val downloadReferer = (detail?.url?.ifBlank { siteBaseUrl } ?: siteBaseUrl)
+                        .takeIf { it.startsWith("http", ignoreCase = true) }
                       val res = downloadManager.download(
                         url = directMp4,
                         suggestedFileName = fileName,
                         category = DownloadCategory.VIDEO,
                         chatTitle = heroTitle,
+                        referer = downloadReferer,
                       )
                       when (res) {
                         is DownloadState.Completed -> onShowMessage("دانلود کامل شد.")
@@ -1089,8 +1103,9 @@ private fun AnimeEpisodeBucketCard(
   val needsCollapse = rows.size > 4
   val visibleRows = if (needsCollapse && !expanded) rows.take(3) else rows
 
-  val quickPlayStream = remember(bucket, heroTitle) {
-    bucket.streams.firstOrNull() ?: bucket.downloads.firstOrNull { !it.isDir && it.isPlayableVideo() }?.let { dl ->
+  val quickPlayStream = remember(bucket, heroTitle, siteBaseUrl) {
+    val isHexdl = siteBaseUrl.contains("hexdl", ignoreCase = true)
+    val directDlStream = bucket.downloads.firstOrNull { !it.isDir && it.isPlayableVideo() }?.let { dl ->
       AnimeStreamLink(
         label = "$heroTitle • ${dl.episodeLabel} (${dl.quality})",
         quality = dl.quality,
@@ -1101,6 +1116,14 @@ private fun AnimeEpisodeBucketCard(
         url = dl.url,
         playerType = "video",
       )
+    }
+    val hasOnlyHexdlExternal = bucket.streams.all {
+      it.playerType == "hexdl_external" || it.url.contains("hexdl.com/player/", ignoreCase = true)
+    }
+    if (isHexdl || hasOnlyHexdlExternal) {
+      directDlStream ?: bucket.streams.firstOrNull()
+    } else {
+      bucket.streams.firstOrNull() ?: directDlStream
     }
   }
 
@@ -1466,12 +1489,19 @@ private fun DownloadQualityRow(
           )
         }
         if (dl.size.isNotBlank()) {
-          Text(
-            text = dl.size,
-            color = extColors.textSecondary,
-            fontSize = 10.sp,
-            maxLines = 1,
-          )
+          Surface(
+            color = extColors.textSecondary.copy(alpha = 0.14f),
+            shape = RoundedCornerShape(6.dp),
+          ) {
+            Text(
+              text = dl.size,
+              color = extColors.textPrimary.copy(alpha = 0.85f),
+              fontSize = 10.sp,
+              fontWeight = FontWeight.Medium,
+              maxLines = 1,
+              modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+          }
         }
       }
     }
