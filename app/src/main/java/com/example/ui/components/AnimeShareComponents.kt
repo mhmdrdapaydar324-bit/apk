@@ -193,9 +193,15 @@ fun AnimeSharePickerSheet(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+          val cardOrigin = remember(card.url) {
+            runCatching {
+              val uri = java.net.URI(card.url.trim())
+              if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) "${uri.scheme}://${uri.host}" else ""
+            }.getOrDefault("")
+          }
           AnimePosterImage(
             url = card.poster,
-            siteBaseUrl = "",
+            siteBaseUrl = cardOrigin,
             contentDescription = card.title,
             contentScale = ContentScale.Crop,
             widthPx = 160,
@@ -415,9 +421,15 @@ fun SharedAnimeMessageCard(
             .height(108.dp)
             .clip(RoundedCornerShape(10.dp)),
         ) {
+          val cardOrigin = remember(card.url) {
+            runCatching {
+              val uri = java.net.URI(card.url.trim())
+              if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) "${uri.scheme}://${uri.host}" else ""
+            }.getOrDefault("")
+          }
           AnimePosterImage(
             url = card.poster,
-            siteBaseUrl = "",
+            siteBaseUrl = cardOrigin,
             contentDescription = card.title,
             contentScale = ContentScale.Crop,
             widthPx = 240,
@@ -593,9 +605,15 @@ fun LockedSharedAnimePreviewDialog(
             .fillMaxWidth()
             .height(210.dp),
         ) {
+          val cardOrigin = remember(card.url) {
+            runCatching {
+              val uri = java.net.URI(card.url.trim())
+              if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) "${uri.scheme}://${uri.host}" else ""
+            }.getOrDefault("")
+          }
           AnimePosterImage(
             url = card.poster,
-            siteBaseUrl = "",
+            siteBaseUrl = cardOrigin,
             contentDescription = card.title,
             contentScale = ContentScale.Crop,
             widthPx = 480,

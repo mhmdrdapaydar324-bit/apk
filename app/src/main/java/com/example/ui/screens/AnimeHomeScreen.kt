@@ -197,7 +197,7 @@ fun AnimeHomeScreen(
                   border = BorderStroke(0.5.dp, OnlineEmerald.copy(alpha = 0.4f)),
                 ) {
                   Text(
-                    text = "⚡ استخراج روی گوشی • ۰٪ فشار روی هاست",
+                    text = "آرشیو انیمه، فیلم و سریال",
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     color = OnlineEmerald,
@@ -443,11 +443,14 @@ fun AnimeHomeScreen(
         onPlayNative = { stream -> viewModel.openNativePlayer(stream) },
         onOpenWebView = { stream -> viewModel.openWebViewPlayer(stream) },
         onShare = { detail ->
+          val safeShareTitle = detail.title
+            .ifBlank { state.detailFallbackTitle }
+            .ifBlank { AnimeSiteHelpers.titleFromUrlSlug(detail.url) }
           shareTarget = SharedAnimeCard(
             siteKey = detail.siteKey.ifBlank { state.detailSiteKey },
             siteName = detail.siteName.ifBlank { detailSite?.name.orEmpty() },
             url = detail.url,
-            title = detail.title,
+            title = safeShareTitle,
             poster = detail.poster,
             year = detail.year,
             rating = AnimeSiteHelpers.cleanValidRating(detail.rating),
@@ -476,13 +479,20 @@ fun AnimeHomeScreen(
     state.activePlayerStream?.let { stream ->
       val playerSiteBase = (sitesByKey[state.detailSiteKey] ?: activeSite)?.baseUrl.orEmpty()
       val watchUrl = state.activePlayerWatchUrl
+      val watchOrigin = watchUrl.takeIf { it.startsWith("http", ignoreCase = true) }?.let { raw ->
+        runCatching {
+          val uri = java.net.URI(raw)
+          if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) "${uri.scheme}://${uri.host}/" else ""
+        }.getOrDefault("")
+      }.orEmpty()
+      val effectivePlayerReferer = watchOrigin.ifBlank { playerSiteBase }
       val currentTitle = state.selectedDetail?.title?.ifBlank { null } ?: stream.label
       AnimeVideoPlayerDialog(
         streamUrl = stream.url,
         title = stream.label.ifBlank { state.selectedDetail?.title.orEmpty() },
         isHls = stream.isHls(),
         subtitleUrl = stream.subtitleUrl,
-        refererUrl = playerSiteBase,
+        refererUrl = effectivePlayerReferer,
         guestKeyBytes = state.activePlayerGuestKeys,
         playbackAccess = state.activePlayerAccess,
         onOpenInWebView = {
@@ -508,14 +518,15 @@ fun AnimeHomeScreen(
       )
     }
 
-    // Clean Cardinal dialog when Anime-Ninja HLS stream is AES-128 key-protected (never opens full website in WebView)
+    // Clean Cardinal dialog for Anime-Ninja Download / Key-Protected HLS streams
     state.keyProtectedNinjaInfo?.let { info ->
+      val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
       AlertDialog(
         onDismissRequest = { viewModel.dismissKeyProtectedNinja() },
         containerColor = extColors.topBarBackground,
         icon = {
           Icon(
-            Icons.Rounded.Lock,
+            if (info.isDownloadMode) Icons.Rounded.Download else Icons.Rounded.Lock,
             contentDescription = null,
             tint = PremiumRedStart,
             modifier = Modifier.size(28.dp),
@@ -523,7 +534,11 @@ fun AnimeHomeScreen(
         },
         title = {
           Text(
-            text = if (info.keyProtected) "استریم رمزنگاری‌شده انیمه‌نینجا" else "استریم مستقیم در دسترس نبود",
+            text = when {
+              info.isDownloadMode -> "گزینه‌های دانلود انیمه‌نینجا"
+              info.keyProtected -> "استریم رمزنگاری‌شده انیمه‌نینجا"
+              else -> "استریم مستقیم در دسترس نبود"
+            },
             fontWeight = FontWeight.ExtraBold,
             color = extColors.textPrimary,
             textAlign = TextAlign.Center,
@@ -532,10 +547,13 @@ fun AnimeHomeScreen(
         text = {
           Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
-              text = if (info.keyProtected) {
-                "سرور جدید انیمه‌نینجا این قسمت را با کلید AES-128 محدود به پلیر صفحه اصلی کرده است. برای پخش یا دانلود مستقیم بدون تبلیغ، یکی از گزینه‌های زیر را انتخاب کنید:"
-              } else {
-                "لینک مستقیم این قسمت از انیمه‌نینجا دریافت نشد. می‌توانید در سایر سایت‌ها جست‌وجو کنید یا صفحه ویدیو را در مرورگر باز کنید:"
+              text = when {
+                info.isDownloadMode ->
+                  "انیمه‌نینجا این قسمت را به‌صورت استریم HLS ارائه می‌دهد و فایل دانلود مستقیم MP4 ندارد. یکی از گزینه‌های زیر را انتخاب کنید:"
+                info.keyProtected ->
+                  "این قسمت از انیمه‌نینجا دارای محدودیت پخش است. برای تماشا یا دانلود مستقیم، یکی از گزینه‌های زیر را انتخاب کنید:"
+                else ->
+                  "لینک مستقیم این قسمت دریافت نشد. می‌توانید در سایر منابع جست‌وجو کنید یا صفحه ویدیو را در مرورگر باز کنید:"
               },
               style = MaterialTheme.typography.bodySmall,
               color = extColors.textSecondary,
@@ -548,35 +566,12 @@ fun AnimeHomeScreen(
               modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("ninja_search_alternatives_btn"),
             ) {
               Text(
-                text = "⚡ جست‌وجو در Animster / AnimeNub / Animex",
+                text = "⚡ دانلود مستقیم از Animex / AnimeNub / Animster",
                 color = Color.White,
-                fontSize = 12.sp,
+                fontSize = 11.5.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-              )
-            }
-            OutlinedButton(
-              onClick = {
-                viewModel.dismissKeyProtectedNinja()
-                val target = if (info.watchUrl.contains("#")) info.watchUrl else "${info.watchUrl}#video"
-                runCatching {
-                  val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(target))
-                  context.startActivity(intent)
-                }.onFailure {
-                  viewModel.showStatusMessage("باز کردن مرورگر ممکن نشد.")
-                }
-              },
-              border = BorderStroke(1.dp, extColors.divider),
-              shape = RoundedCornerShape(12.dp),
-              modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("ninja_open_browser_video_btn"),
-            ) {
-              Text(
-                text = "▶ باز کردن مستقیم ویدیو در مرورگر",
-                color = extColors.textPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
               )
             }
             if (info.subtitleUrl.isNotBlank()) {
@@ -606,13 +601,55 @@ fun AnimeHomeScreen(
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("ninja_download_vtt_btn"),
               ) {
                 Text(
-                  text = "💬 دانلود زیرنویس فارسی (.vtt)",
+                  text = "⬇ دانلود زیرنویس فارسی (.vtt)",
                   color = OnlineEmerald,
                   fontSize = 12.sp,
                   fontWeight = FontWeight.Bold,
                   maxLines = 1,
                 )
               }
+            }
+            if (info.m3u8Url.isNotBlank()) {
+              OutlinedButton(
+                onClick = {
+                  clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(info.m3u8Url))
+                  viewModel.showStatusMessage("لینک استریم (HLS) کپی شد.")
+                },
+                border = BorderStroke(1.dp, extColors.divider),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("ninja_copy_hls_btn"),
+              ) {
+                Text(
+                  text = "📋 کپی لینک استریم (HLS)",
+                  color = extColors.textPrimary,
+                  fontSize = 12.sp,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1,
+                )
+              }
+            }
+            OutlinedButton(
+              onClick = {
+                viewModel.dismissKeyProtectedNinja()
+                val target = if (info.watchUrl.contains("#")) info.watchUrl else "${info.watchUrl}#video"
+                runCatching {
+                  val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(target))
+                  context.startActivity(intent)
+                }.onFailure {
+                  viewModel.showStatusMessage("باز کردن مرورگر ممکن نشد.")
+                }
+              },
+              border = BorderStroke(1.dp, extColors.divider),
+              shape = RoundedCornerShape(12.dp),
+              modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("ninja_open_browser_video_btn"),
+            ) {
+              Text(
+                text = "🌐 باز کردن در مرورگر",
+                color = extColors.textPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+              )
             }
           }
         },
@@ -715,7 +752,7 @@ private fun AnimeHomeLockedView(
     Text(
       text = state.lockMessage?.takeIf { it.isNotBlank() }
         ?: state.accessCheckError?.takeIf { it.isNotBlank() }
-        ?: "برای دسترسی به دنیای انیمه، فیلم و سریال با استخراج مستقیم روی گوشی شما، اشتراک تیک قرمز کاردینال نیاز است.",
+        ?: "برای دسترسی به دنیای انیمه، فیلم و سریال، اشتراک تیک قرمز کاردینال نیاز است.",
       style = MaterialTheme.typography.bodyMedium,
       color = extColors.textSecondary,
       textAlign = TextAlign.Center,
@@ -732,7 +769,7 @@ private fun AnimeHomeLockedView(
         modifier = Modifier.padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
-        LockedFeatureRow(Icons.Rounded.Bolt, "پردازش ۱۰۰٪ روی گوشی شما بدون فشار روی سرور")
+        LockedFeatureRow(Icons.Rounded.Bolt, "دسترسی سریع و یکپارچه به ۷ منبع برتر انیمه")
         LockedFeatureRow(Icons.Rounded.Public, "جست‌وجو و مرور ۷ سایت محبوب انیمه به‌صورت هم‌زمان")
         LockedFeatureRow(Icons.Rounded.PlayCircle, "پخش آنلاین داخلی با ExoPlayer و پشتیبانی HLS")
         LockedFeatureRow(Icons.Rounded.Download, "دانلود مستقیم با تفکیک فصل، قسمت و کیفیت")
@@ -1468,7 +1505,7 @@ private fun AnimeGridView(
     when {
       state.isLoadingItems && state.items.isEmpty() -> {
         AnimeGridSkeleton(
-          statusText = if (state.isSearchMode && state.searchAllSites) "در حال جست‌وجو در همه سایت‌ها…" else "در حال استخراج مستقیم روی گوشی…",
+          statusText = if (state.isSearchMode && state.searchAllSites) "در حال جست‌وجو در همه سایت‌ها…" else "در حال بارگذاری…",
           modifier = Modifier.weight(1f).fillMaxWidth(),
         )
       }

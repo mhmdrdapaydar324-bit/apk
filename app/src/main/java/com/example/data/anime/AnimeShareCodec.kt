@@ -34,12 +34,15 @@ object AnimeShareCodec {
       .orEmpty()
     val genresArr = JSONArray()
     card.genres.map { it.trim() }.filter { it.isNotBlank() }.take(8).forEach { genresArr.put(it) }
+    val safeTitle = card.title.trim().ifBlank {
+      AnimeSiteHelpers.titleFromUrlSlug(card.url).ifBlank { card.siteName.trim().ifBlank { "انیمه" } }
+    }
     val obj = JSONObject().apply {
       put("v", 1)
       put("site_key", card.siteKey.trim())
       put("site_name", card.siteName.trim())
       put("url", card.url.trim())
-      put("title", card.title.trim())
+      put("title", safeTitle)
       put("poster", card.poster.trim())
       put("year", cleanYear)
       put("rating", cleanRating)
@@ -60,9 +63,13 @@ object AnimeShareCodec {
     return runCatching {
       val obj = JSONObject(rawJson)
       val siteKey = optCleanString(obj, "site_key")
+      val siteName = optCleanString(obj, "site_name")
       val url = optCleanString(obj, "url")
-      val title = optCleanString(obj, "title")
-      if (title.isBlank() || url.isBlank()) return@runCatching null
+      if (url.isBlank()) return@runCatching null
+      val rawTitle = optCleanString(obj, "title")
+      val title = rawTitle.ifBlank {
+        AnimeSiteHelpers.titleFromUrlSlug(url).ifBlank { siteName.ifBlank { "انیمه" } }
+      }
       val genres = mutableListOf<String>()
       val gArr = obj.optJSONArray("genres")
       if (gArr != null) {
@@ -73,7 +80,7 @@ object AnimeShareCodec {
       }
       SharedAnimeCard(
         siteKey = siteKey,
-        siteName = optCleanString(obj, "site_name"),
+        siteName = siteName,
         url = url,
         title = title,
         poster = optCleanString(obj, "poster"),

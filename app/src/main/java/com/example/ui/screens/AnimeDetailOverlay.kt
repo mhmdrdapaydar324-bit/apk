@@ -220,7 +220,7 @@ fun AnimeDetailOverlay(
       if (!openInChromeCustomTab(context, stream.url)) {
         onOpenWebView(stream)
       }
-    } else if (stream.playerType == "anime_ninja_vod" || stream.isNativeVideo()) {
+    } else if (stream.playerType == "anime_ninja_vod" || stream.playerType == "animenub_play" || stream.isNativeVideo()) {
       onPlayNative(stream)
     } else {
       onOpenWebView(stream)
@@ -497,7 +497,7 @@ fun AnimeDetailOverlay(
             ) {
               CircularProgressIndicator(color = PremiumRedMid)
               Text(
-                text = "در حال استخراج قسمت‌ها و لینک‌ها روی گوشی…",
+                text = "در حال دریافت اطلاعات و لینک‌ها…",
                 style = MaterialTheme.typography.bodyMedium,
                 color = extColors.textSecondary,
               )
@@ -977,8 +977,9 @@ fun AnimeDetailOverlay(
               onStartDownload = { dl ->
                 scope.launch {
                   val safeTitle = heroTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(50)
+                  val safeQuality = dl.quality.replace(Regex("[^a-zA-Z0-9._-]"), "_")
                   val ext = dl.url.substringBefore('?').substringAfterLast('.', "mp4").take(5)
-                  val fileName = "${safeTitle}_S${dl.season}_E${dl.episode}_${dl.quality}.$ext"
+                  val fileName = "${safeTitle}_S${dl.season}_E${dl.episode}_${safeQuality}.$ext"
                   onShowMessage("دانلود آغاز شد: ${dl.quality}")
                   val res = downloadManager.download(
                     url = dl.url,
@@ -1011,9 +1012,28 @@ fun AnimeDetailOverlay(
               },
               onResolveNinjaAction = { stream ->
                 onResolveNinjaAction(stream) { resolved ->
-                  val directUrl = resolved?.directMp4Url?.takeIf { it.isNotBlank() }
-                    ?: resolved?.m3u8Url?.takeIf { it.isNotBlank() }
-                  if (directUrl.isNullOrBlank() || (resolved?.keyProtected == true && resolved.guestKeyBytes.isEmpty())) {
+                  val directMp4 = resolved?.directMp4Url?.takeIf {
+                    it.isNotBlank() && it.contains(".mp4", ignoreCase = true) && !it.contains(".m3u8", ignoreCase = true)
+                  }
+                  if (directMp4 != null) {
+                    onShowMessage("دانلود مستقیم آغاز شد.")
+                    scope.launch {
+                      val safeTitle = heroTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(50)
+                      val fileName = "${safeTitle}_S${stream.season}_E${stream.episode}.mp4"
+                      val res = downloadManager.download(
+                        url = directMp4,
+                        suggestedFileName = fileName,
+                        category = DownloadCategory.VIDEO,
+                        chatTitle = heroTitle,
+                      )
+                      when (res) {
+                        is DownloadState.Completed -> onShowMessage("دانلود کامل شد.")
+                        is DownloadState.Failed -> onShowMessage(res.message)
+                        else -> Unit
+                      }
+                    }
+                  } else {
+                    // Never silently start playback when user tapped Download — show clean 3-option dialog
                     onNinjaKeyProtected(
                       KeyProtectedNinjaInfo(
                         stream = stream,
@@ -1021,33 +1041,10 @@ fun AnimeDetailOverlay(
                         subtitleUrl = resolved?.subtitleUrl.orEmpty(),
                         watchUrl = stream.url,
                         keyProtected = resolved?.keyProtected == true,
+                        m3u8Url = resolved?.m3u8Url.orEmpty(),
+                        isDownloadMode = true,
                       )
                     )
-                  } else if (resolved?.keyProtected == true && resolved.guestKeyBytes.isNotEmpty()) {
-                    // Launch native player with official guest keys
-                    onPlayNative(stream)
-                  } else {
-                    clipboard.setText(AnnotatedString(directUrl))
-                    if (directUrl.contains(".mp4", ignoreCase = true) && !directUrl.contains(".m3u8", ignoreCase = true)) {
-                      onShowMessage("لینک مستقیم کپی شد و دانلود آغاز شد.")
-                      scope.launch {
-                        val safeTitle = heroTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(50)
-                        val fileName = "${safeTitle}_S${stream.season}_E${stream.episode}.mp4"
-                        val res = downloadManager.download(
-                          url = directUrl,
-                          suggestedFileName = fileName,
-                          category = DownloadCategory.VIDEO,
-                          chatTitle = heroTitle,
-                        )
-                        when (res) {
-                          is DownloadState.Completed -> onShowMessage("دانلود کامل شد.")
-                          is DownloadState.Failed -> onShowMessage(res.message)
-                          else -> Unit
-                        }
-                      }
-                    } else {
-                      onShowMessage("لینک پخش مستقیم (HLS) در کلیپ‌بورد کپی شد.")
-                    }
                   }
                 }
               },

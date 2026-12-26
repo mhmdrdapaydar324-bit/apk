@@ -307,7 +307,7 @@ fun CardinalMediaWebViewDialog(
                     setSupportZoom(true)
                     builtInZoomControls = true
                     displayZoomControls = false
-                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                     cacheMode = WebSettings.LOAD_DEFAULT
                     userAgentString = WEBVIEW_MOBILE_USER_AGENT
                   }

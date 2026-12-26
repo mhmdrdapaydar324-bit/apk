@@ -109,13 +109,45 @@ object OnDeviceAnimeParsers {
       val cls = cur.className().lowercase()
       val id = cur.id().lowercase()
       if (cls.contains("sidebar") || cls.contains("related") || cls.contains("similar") || cls.contains("comments") ||
-        id.contains("sidebar") || id.contains("related") || id.contains("comments")
+        cls.contains("slider") || cls.contains("carousel") || cls.contains("swiper") || cls.contains("owl-carousel") ||
+        cls.contains("widget") ||
+        id.contains("sidebar") || id.contains("related") || id.contains("comments") ||
+        id.contains("slider") || id.contains("carousel")
       ) {
         return true
       }
       cur = cur.parent()
     }
     return false
+  }
+
+  private val SITE_TITLE_SUFFIX_RE = Regex(
+    """\s*[-–—|•]\s*(?:انیمکس|animex|انیمه\s*ناب|animenub|فیلم\s*2\s*مدیا|فیلم2مدیا|film2media|f2mtv|هکس\s*دی\s*ال|hexdl|زردفیلم|zardfilm|انیمه\s*نینجا|anime[- ]?ninja).*$""",
+    RegexOption.IGNORE_CASE,
+  )
+
+  private fun stripSiteSuffix(raw: String): String {
+    return raw.replace(SITE_TITLE_SUFFIX_RE, "").trim()
+  }
+
+  internal fun extractSafeDetailTitle(doc: Document, url: String): String {
+    val h1 = doc.selectFirst("h1.singletitle, h1.entry-title, h1.post_title, article h1, main h1, h1")
+      ?.text()?.trim().orEmpty()
+    if (h1.isNotBlank()) {
+      val cleaned = AnimeSiteHelpers.cleanTitle(stripSiteSuffix(h1))
+      if (cleaned.isNotBlank()) return cleaned
+    }
+    val ogTitle = doc.selectFirst("""meta[property="og:title"]""")?.attr("content")?.trim().orEmpty()
+    if (ogTitle.isNotBlank()) {
+      val cleaned = AnimeSiteHelpers.cleanTitle(stripSiteSuffix(ogTitle))
+      if (cleaned.isNotBlank()) return cleaned
+    }
+    val docTitle = doc.title().trim()
+    if (docTitle.isNotBlank()) {
+      val cleaned = AnimeSiteHelpers.cleanTitle(stripSiteSuffix(docTitle))
+      if (cleaned.isNotBlank()) return cleaned
+    }
+    return AnimeSiteHelpers.cleanTitle(AnimeSiteHelpers.titleFromUrlSlug(url))
   }
 
   private fun isF2mBotChallengeHtml(html: String): Boolean {
@@ -280,8 +312,7 @@ object OnDeviceAnimeParsers {
     val code = mSeries?.groupValues?.get(1).orEmpty()
     val slug = mSeries?.groupValues?.get(2).orEmpty()
 
-    val title = doc.selectFirst("h1")?.text()?.trim()?.ifBlank { null }
-      ?: doc.selectFirst("""meta[property="og:title"]""")?.attr("content")?.trim().orEmpty()
+    val title = extractSafeDetailTitle(doc, url)
     val rawOgPoster = doc.selectFirst("""meta[property="og:image"]""")?.attr("content")?.trim().orEmpty()
     val poster = if (rawOgPoster.isNotBlank()) {
       AnimeSiteHelpers.resolveUrl(base, rawOgPoster)
@@ -816,13 +847,19 @@ object OnDeviceAnimeParsers {
     val doc = Jsoup.parse(html, url)
     stripChrome(doc)
     val base = site.baseUrl.trimEnd('/')
-    val title = doc.selectFirst("h1")?.text()?.trim().orEmpty()
+    val title = extractSafeDetailTitle(doc, url)
     // Priority 1: single-anime cover inside .imgpost / img.postimgf (NEVER img.wp-post-image in related cards)
     val primaryImgPoster = extractLazyImgSrc(doc.selectFirst(".imgpost img, img.postimgf"), base)
     val ogPoster = AnimeSiteHelpers.resolveUrl(base, doc.selectFirst("""meta[property="og:image"]""")?.attr("content"))
     val poster = primaryImgPoster.ifBlank { ogPoster }
     val desc = doc.selectFirst("""meta[property="og:description"], meta[name="description"]""")?.attr("content")?.trim().orEmpty()
-    val genres = doc.select("""a[href*="/genrea/"]""").map { it.text().trim() }.filter { it.isNotBlank() }.distinct().take(10)
+    val ownGenres = doc.select("""span.timeradif a[href*="/genrea/"], .sectiontwo a[href*="/genrea/"], article header a[href*="/genrea/"]""")
+    val genrePool = if (ownGenres.isNotEmpty()) ownGenres else {
+      doc.select("""a[href*="/genrea/"]""").filter { a ->
+        a.closest(".mobdropdown-container, .row .column, nav, .menu, footer, aside, .sidebar") == null
+      }
+    }
+    val genres = genrePool.map { it.text().trim() }.filter { it.isNotBlank() }.distinct().take(8)
 
     val downloads = mutableListOf<AnimeDownloadLink>()
     val streams = mutableListOf<AnimeStreamLink>()
@@ -945,13 +982,19 @@ object OnDeviceAnimeParsers {
       val decodedFile = runCatching {
         URLDecoder.decode(resolved.substringBefore('?').substringAfterLast('/'), "UTF-8")
       }.getOrDefault(text).trim()
-      val ctx = "$text $decodedFile $resolved"
+      val ctx = "$decodedFile $text $resolved"
       val s = AnimeSiteHelpers.extractSeason(ctx, fallback = fallbackSeason)
-      val ep = AnimeSiteHelpers.extractEpisode(ctx, fallback = 0)
+      val ep = AnimeSiteHelpers.extractEpisode(decodedFile, fallback = AnimeSiteHelpers.extractEpisode(text, fallback = 0))
       val baseQ = AnimeSiteHelpers.extractQuality(ctx, fallback = fallbackQuality)
       val tags = extractCodecAndReleaseTags(ctx)
       val q = if (tags.contains("x265") && !baseQ.contains("x265", true)) "$baseQ x265" else baseQ
-      val sz = AnimeSiteHelpers.extractSize(a.parent()?.text().orEmpty())
+      val sz = AnimeSiteHelpers.extractSize("${a.text()} ${a.parent()?.text().orEmpty()}")
+      val subType = when {
+        ctx.contains("[SS]", ignoreCase = true) -> "زیرنویس (سافت‌ساب)"
+        ctx.contains("[HS]", ignoreCase = true) -> "زیرنویس چسبیده"
+        ctx.contains("[DUB]", ignoreCase = true) -> "دوبله فارسی"
+        else -> AnimeSiteHelpers.extractSubType(ctx)
+      }
       val shortName = decodedFile.removeSuffix(".mkv").removeSuffix(".mp4").take(42)
       val label = buildString {
         append("${AnimeSiteHelpers.seasonLabel(s)} • ${AnimeSiteHelpers.episodeLabel(ep)} ($q)")
@@ -964,7 +1007,7 @@ object OnDeviceAnimeParsers {
           label = label,
           quality = q,
           size = sz,
-          subType = AnimeSiteHelpers.extractSubType(ctx),
+          subType = subType,
           season = s,
           seasonLabel = AnimeSiteHelpers.seasonLabel(s),
           episode = ep,
@@ -1031,6 +1074,8 @@ object OnDeviceAnimeParsers {
     val base = site.baseUrl.trimEnd('/')
 
     for (card in doc.select("article.entry, article, .post, .movie-item, .series-item, [class*=post-item]")) {
+      if (card.closest(".slider, .carousel, .swiper, .owl-carousel, aside, .sidebar, .related, .related-posts, .similar") != null) continue
+      if (card.getElementsByTag("article").any { it !== card }) continue
       val link = card.selectFirst("a.stretched-link[href]")
         ?: card.selectFirst("h2.entry-title a[href]")
         ?: card.selectFirst("""a[href*="/series/"], a[href*="/movies/"]""")
@@ -1116,19 +1161,21 @@ object OnDeviceAnimeParsers {
     val doc = Jsoup.parse(html, url)
     stripChrome(doc)
     val base = site.baseUrl.trimEnd('/')
-    val title = doc.selectFirst("h1")?.text()?.trim().orEmpty()
-    val coverImgPoster = extractLazyImgSrc(
-      doc.selectFirst("article figure.entry-cover img, main figure.entry-cover img, figure.entry-cover img"),
-      base,
-    )
+    val title = extractSafeDetailTitle(doc, url)
     val ogPoster = AnimeSiteHelpers.resolveUrl(base, doc.selectFirst("""meta[property="og:image"]""")?.attr("content"))
-    val poster = coverImgPoster.ifBlank { ogPoster }
+    val coverImgPoster = if (ogPoster.isBlank()) {
+      val safeCover = doc.select("figure.entry-cover img")
+        .firstOrNull { !isInsideExcludedPosterContainer(it) && extractLazyImgSrc(it, base).isNotBlank() }
+      extractLazyImgSrc(safeCover, base)
+    } else ""
+    val poster = ogPoster.ifBlank { coverImgPoster }
     val desc = doc.selectFirst("""meta[property="og:description"], meta[name="description"]""")?.attr("content")?.trim().orEmpty()
     val genres = doc.select("""a[href*="/genres/"]""").map { it.text().trim() }.filter { it.isNotBlank() }.distinct().take(10)
 
     val downloads = mutableListOf<AnimeDownloadLink>()
     val streams = mutableListOf<AnimeStreamLink>()
     val seen = HashSet<String>()
+    val vTokenRe = Regex("""[?&]v=\d+""")
 
     fun recordLink(
       rawHref: String,
@@ -1144,7 +1191,8 @@ object OnDeviceAnimeParsers {
       if (href.isBlank() || F2MTV_BAD_RE.containsMatchIn(href)) return
       if (!href.startsWith("http://", true) && !href.startsWith("https://", true)) return
       if (isF2mTrailer(href, rowContext)) return
-      if (!seen.add(href)) return
+      val dedupKey = href.replace(vTokenRe, "")
+      if (!seen.add(dedupKey)) return
 
       val fullCtx = "$editionOverride $rowContext $href"
       val season = if (seasonOverride > 0) seasonOverride else AnimeSiteHelpers.extractSeason(fullCtx, fallback = 1)
@@ -1216,44 +1264,99 @@ object OnDeviceAnimeParsers {
       }
     }
 
-    // Layer 0: Dec 2026 #downloads .fdl engine (Series JSON tuple block + Movies .fdl-tab/.fdl-list/section.fdl-q/.fdl-row)
-    val fdlJsonScripts = doc.select("#downloads .fdl script[type=application/json], .fdl script[type=application/json]")
-    for (script in fdlJsonScripts) {
-      val jsonRaw = script.data().ifBlank { script.html() }.trim()
-      if (!jsonRaw.startsWith("{")) continue
+    // Layer 0A: Dec 2026 #downloads .fdl Series JSON schema ("base" + seasons[].types.{sub,dub,hardsub,softsub,more}[] with q/spec/eps)
+    val tabLabels = LinkedHashMap<String, String>()
+    for (btn in doc.select("button.fdl-tab[data-type], .fdl-tab[data-type]")) {
+      val tKey = btn.attr("data-type").trim().lowercase()
+      val tText = btn.text().trim()
+      if (tKey.isNotBlank() && tText.isNotBlank()) tabLabels[tKey] = tText
+    }
+    val seasonLabels = doc.select("button.fdl-season[data-season], .fdl-season[data-season]")
+      .map { it.text().trim() }
+
+    fun f2mEditionForType(typeKey: String, rawLabel: String = ""): String {
+      val k = typeKey.lowercase()
+      val tabLabel = tabLabels[k].orEmpty()
+      return when {
+        k == "dub" || tabLabel.contains("دوبله") && !tabLabel.contains("صوت") -> "دوبله فارسی"
+        k == "more" || tabLabel.contains("صوت دوبله") -> "صوت دوبله فارسی"
+        k == "softsub" || tabLabel.contains("سافت") -> "زیرنویس فارسی"
+        k == "sub" || k == "hardsub" || tabLabel.contains("چسبیده") -> "زیرنویس فارسی چسبیده"
+        rawLabel.contains("دوبله", true) -> "دوبله فارسی"
+        rawLabel.contains("زیرنویس", true) -> "زیرنویس فارسی چسبیده"
+        tabLabel.isNotBlank() -> tabLabel
+        else -> AnimeSiteHelpers.extractSubType(rawLabel)
+      }
+    }
+
+    val jsonCandidates = mutableListOf<String>()
+    doc.select("#downloads .fdl script[type=application/json], .fdl script[type=application/json], script[type=application/json]")
+      .forEach { script ->
+        val raw = script.data().ifBlank { script.html() }.trim()
+        if (raw.startsWith("{") && raw.contains("\"seasons\"")) jsonCandidates.add(raw)
+      }
+    if (jsonCandidates.isEmpty()) {
+      Regex("""<script[^>]*type=["']application/json["'][^>]*>([\s\S]*?)</script>""", RegexOption.IGNORE_CASE)
+        .findAll(html)
+        .forEach { m ->
+          val raw = m.groupValues[1].trim()
+          if (raw.startsWith("{") && raw.contains("\"seasons\"") &&
+            (raw.contains("\"base\"") || raw.contains("\"bases\""))
+          ) {
+            jsonCandidates.add(raw)
+          }
+        }
+    }
+
+    for (jsonRaw in jsonCandidates) {
       val root = runCatching { JSONObject(jsonRaw) }.getOrNull() ?: continue
-      val basesObj = root.optJSONObject("bases") ?: continue
+      val baseMap = root.optJSONObject("base") ?: root.optJSONObject("bases") ?: continue
+      var fallbackBase = ""
+      val baseKeys = baseMap.keys()
+      while (baseKeys.hasNext()) {
+        val bk = baseKeys.next()
+        val bv = baseMap.optString(bk, "").trim()
+        if (bv.startsWith("http://", true) || bv.startsWith("https://", true)) {
+          fallbackBase = bv
+          break
+        }
+      }
       val seasonsArr = root.optJSONArray("seasons") ?: continue
       for (sIdx in 0 until seasonsArr.length()) {
         val seasonObj = seasonsArr.optJSONObject(sIdx) ?: continue
-        val seasonTitle = cleanJsonStr(seasonObj, "title")
+        val seasonTitle = cleanJsonStr(seasonObj, "title").ifBlank { seasonLabels.getOrNull(sIdx).orEmpty() }
         val seasonNum = seasonObj.optInt("num", 0)
           .takeIf { it > 0 }
           ?: seasonObj.optInt("season", 0).takeIf { it > 0 }
           ?: AnimeSiteHelpers.extractSeason(seasonTitle, fallback = sIdx + 1)
-        val qualitiesArr = seasonObj.optJSONArray("qualities") ?: continue
-        for (qIdx in 0 until qualitiesArr.length()) {
-          val qObj = qualitiesArr.optJSONObject(qIdx) ?: continue
-          val qLabel = cleanJsonStr(qObj, "label").ifBlank { cleanJsonStr(qObj, "quality") }
-          val encoder = cleanJsonStr(qObj, "encoder")
-          val rawEd = cleanJsonStr(qObj, "edition").ifBlank { cleanJsonStr(qObj, "dub") }.ifBlank { cleanJsonStr(qObj, "sub") }
-          val edition = when {
-            rawEd.contains("دوبله", true) || rawEd.equals("dub", true) || rawEd.equals("true", true) && qObj.has("dub") -> "دوبله فارسی"
-            rawEd.contains("زیرنویس", true) || rawEd.equals("sub", true) || rawEd.equals("hardsub", true) -> "زیرنویس فارسی چسبیده"
-            rawEd.contains("زبان اصلی", true) -> "زبان اصلی"
-            else -> AnimeSiteHelpers.extractSubType("$seasonTitle $qLabel $rawEd")
+
+        fun processQualityObject(qObj: JSONObject, typeKey: String) {
+          val qName = cleanJsonStr(qObj, "q")
+            .ifBlank { cleanJsonStr(qObj, "label") }
+            .ifBlank { cleanJsonStr(qObj, "quality") }
+          val spec = cleanJsonStr(qObj, "spec").ifBlank { cleanJsonStr(qObj, "encoder") }
+          val rawEd = cleanJsonStr(qObj, "edition")
+            .ifBlank { cleanJsonStr(qObj, "dub") }
+            .ifBlank { cleanJsonStr(qObj, "sub") }
+          val edition = if (typeKey.isNotBlank()) f2mEditionForType(typeKey, rawEd) else {
+            when {
+              rawEd.contains("دوبله", true) || rawEd.equals("dub", true) || (rawEd.equals("true", true) && qObj.has("dub")) -> "دوبله فارسی"
+              rawEd.contains("زیرنویس", true) || rawEd.equals("sub", true) || rawEd.equals("hardsub", true) -> "زیرنویس فارسی چسبیده"
+              rawEd.contains("زبان اصلی", true) -> "زبان اصلی"
+              else -> AnimeSiteHelpers.extractSubType("$seasonTitle $qName $rawEd")
+            }
           }
-          val itemsArr = qObj.optJSONArray("items") ?: continue
-          for (iIdx in 0 until itemsArr.length()) {
-            val tuple = itemsArr.optJSONArray(iIdx) ?: continue
+          val epsArr = qObj.optJSONArray("eps") ?: qObj.optJSONArray("items") ?: return
+          for (iIdx in 0 until epsArr.length()) {
+            val tuple = epsArr.optJSONArray(iIdx) ?: continue
             if (tuple.length() < 7) continue
             val epFrom = tuple.optInt(0, 0)
             val epTo = tuple.optInt(1, epFrom)
             val sizeMb = tuple.optDouble(3, 0.0)
-            val baseKey = tuple.optString(5, "").trim()
+            val baseKey = tuple.opt(5)?.toString().orEmpty().trim()
             val relPath = tuple.optString(6, "").trim()
             val playitId = if (tuple.length() >= 8) tuple.optLong(7, 0L) else 0L
-            val cdnBase = basesObj.optString(baseKey, "").trim()
+            val cdnBase = baseMap.optString(baseKey, "").trim().ifBlank { fallbackBase }
             if (cdnBase.isBlank() || relPath.isBlank()) continue
             val directUrl = joinUrlAndToken(cdnBase, relPath, playitId)
             val epRangeLabel = if (epTo > epFrom && epFrom > 0) {
@@ -1262,18 +1365,17 @@ object OnDeviceAnimeParsers {
               AnimeSiteHelpers.episodeLabel(epFrom)
             }
             val sizeStr = formatSizeMb(sizeMb)
-            val rowCtx = "$seasonTitle $epRangeLabel $qLabel $encoder $edition $relPath"
+            val rowCtx = "$seasonTitle $epRangeLabel $qName $spec $edition $relPath"
             recordLink(
               rawHref = directUrl,
               rowContext = rowCtx,
               seasonOverride = seasonNum,
               episodeOverride = epFrom.coerceAtLeast(0),
-              qualityOverride = qLabel,
-              encoderOverride = encoder,
+              qualityOverride = qName,
+              encoderOverride = spec,
               sizeOverride = sizeStr,
               editionOverride = edition,
             )
-            // Keep range label cleanly if multi-episode pack
             if (epTo > epFrom && epFrom > 0 && downloads.isNotEmpty() && downloads.last().url == directUrl) {
               val lastDl = downloads.removeAt(downloads.lastIndex)
               downloads.add(
@@ -1292,6 +1394,53 @@ object OnDeviceAnimeParsers {
               }
             }
           }
+        }
+
+        val typesObj = seasonObj.optJSONObject("types")
+        if (typesObj != null) {
+          val tKeys = typesObj.keys()
+          while (tKeys.hasNext()) {
+            val typeKey = tKeys.next()
+            val arr = typesObj.optJSONArray(typeKey) ?: continue
+            for (qIdx in 0 until arr.length()) {
+              val qObj = arr.optJSONObject(qIdx) ?: continue
+              processQualityObject(qObj, typeKey)
+            }
+          }
+        } else {
+          val qualitiesArr = seasonObj.optJSONArray("qualities") ?: continue
+          for (qIdx in 0 until qualitiesArr.length()) {
+            val qObj = qualitiesArr.optJSONObject(qIdx) ?: continue
+            processQualityObject(qObj, "")
+          }
+        }
+      }
+    }
+
+    // Layer 0A-DOM fallback: Dec 2026 #downloads ul.fdl-eps li.fdl-ep
+    if (downloads.isEmpty()) {
+      for (li in doc.select("#downloads ul.fdl-eps li.fdl-ep, ul.fdl-eps li.fdl-ep")) {
+        if (isInsideF2mTrailerContainer(li)) continue
+        val panel = li.closest("[data-type], .fdl-panel, .fdl-tab-panel")
+        val typeKey = panel?.attr("data-type").orEmpty()
+        val edition = if (typeKey.isNotBlank()) f2mEditionForType(typeKey) else panel?.let { detectEdition(it) }.orEmpty()
+        val rowText = li.text()
+        for (el in li.select("a.fdl-dl[href], a.fdl-main[href], button[data-copy], button[data-km], a[href]")) {
+          if (el.hasClass("require-login") || isInsideF2mTrailerContainer(el)) continue
+          val rawHref = el.attr("href").trim().takeIf { it.isNotBlank() && it != "#" && !it.startsWith("javascript:", true) }
+            ?: el.attr("data-copy").trim().takeIf { it.startsWith("http", true) }
+            ?: el.attr("data-km").trim().takeIf { it.startsWith("http", true) }
+            ?: extractF2mOnClickUrl(el)
+          if (rawHref.isBlank()) continue
+          if (rawHref.contains("?playit=", true) || rawHref.contains("/profile/", true)) continue
+          val isMedia = el.hasClass("fdl-dl") || el.hasClass("fdl-main") || el.hasAttr("data-copy") || el.hasAttr("data-km") ||
+            F2MTV_MEDIA_EXT_RE.containsMatchIn(rawHref) || F2MTV_CDN_RE.containsMatchIn(rawHref)
+          if (!isMedia) continue
+          recordLink(
+            rawHref = rawHref,
+            rowContext = "$edition $rowText ${el.text()}",
+            editionOverride = edition,
+          )
         }
       }
     }
@@ -1494,10 +1643,12 @@ object OnDeviceAnimeParsers {
 
     // Layer 3: Safe non-trailer fallback ONLY when structured extraction returned nothing
     if (downloads.isEmpty()) {
-      for (el in doc.select("a[href], [data-url], [data-href], [data-link], [onclick*=handleDownloadClick]")) {
+      for (el in doc.select("a[href], [data-url], [data-href], [data-link], [data-copy], [data-km], [onclick*=handleDownloadClick]")) {
         if (el.hasClass("require-login") || isInsideF2mTrailerContainer(el)) continue
         val rawHref = el.attr("href").trim().takeIf { it.isNotBlank() && it != "#" && !it.startsWith("javascript:", true) }
           ?: extractF2mOnClickUrl(el).takeIf { it.isNotBlank() }
+          ?: el.attr("data-copy").trim().takeIf { it.startsWith("http", true) }
+          ?: el.attr("data-km").trim().takeIf { it.startsWith("http", true) }
           ?: el.attr("data-url").ifBlank { null }
           ?: el.attr("data-href").ifBlank { null }
           ?: el.attr("data-link").orEmpty()
@@ -1512,7 +1663,21 @@ object OnDeviceAnimeParsers {
       }
     }
 
-    // Layer 4: Clear notice if page requires login (never emit trailers!)
+    // Layer 4: Safe raw HTML scan fallback (strips <video>...</video> trailers)
+    if (downloads.isEmpty()) {
+      val noVideoHtml = html
+        .replace(Regex("""<video[\s\S]*?</video>""", RegexOption.IGNORE_CASE), " ")
+        .replace("\\/", "/")
+      Regex("""https?://[^"'\s<>]+\.(?:mkv|mp4|m3u8)(?:\?[^"'\s<>]*)?""", RegexOption.IGNORE_CASE)
+        .findAll(noVideoHtml)
+        .forEach { m ->
+          val found = m.value
+          if (!isF2mTrailer(found, "")) {
+            recordLink(found, found)
+          }
+        }
+    }
+
     val hasRequireLogin = doc.selectFirst("a.require-login") != null ||
       html.contains("require-login", ignoreCase = true) ||
       html.contains("ورود / ثبت‌نام")
@@ -1547,7 +1712,7 @@ object OnDeviceAnimeParsers {
     val doc = Jsoup.parse(html, url)
     stripChrome(doc)
     val base = site.baseUrl.trimEnd('/')
-    val title = doc.selectFirst("h1")?.text()?.trim().orEmpty()
+    val title = extractSafeDetailTitle(doc, url)
     val poster = AnimeSiteHelpers.resolveUrl(base, doc.selectFirst("""meta[property="og:image"]""")?.attr("content"))
     val desc = doc.selectFirst("""meta[property="og:description"], meta[name="description"]""")?.attr("content")?.trim().orEmpty()
     val genres = doc.select("""a[href*="/genre/"]""").map { it.text().trim() }.filter { it.isNotBlank() }.distinct().take(10)
@@ -1703,7 +1868,7 @@ object OnDeviceAnimeParsers {
     val doc = Jsoup.parse(html, url)
     stripChrome(doc)
     val base = site.baseUrl.trimEnd('/')
-    val title = doc.selectFirst("h1")?.text()?.trim().orEmpty()
+    val title = extractSafeDetailTitle(doc, url)
     val poster = AnimeSiteHelpers.resolveUrl(base, doc.selectFirst("""meta[property="og:image"]""")?.attr("content"))
     val desc = doc.selectFirst("""meta[property="og:description"], meta[name="description"]""")?.attr("content")?.trim().orEmpty()
     val genres = doc.select("""a[href*="/genre/"]""").map { it.text().trim() }.filter { it.isNotBlank() }.distinct().take(10)
@@ -1838,7 +2003,7 @@ object OnDeviceAnimeParsers {
     val doc = Jsoup.parse(html, url)
     stripChrome(doc)
     val base = site.baseUrl.trimEnd('/')
-    val title = doc.selectFirst("h1")?.text()?.trim().orEmpty()
+    val title = extractSafeDetailTitle(doc, url)
     val rawOg = doc.selectFirst("""meta[property="og:image"]""")?.attr("content")?.trim().orEmpty()
     val poster = if (rawOg.isNotBlank()) {
       AnimeSiteHelpers.resolveUrl(base, rawOg)
@@ -1858,31 +2023,37 @@ object OnDeviceAnimeParsers {
 
     for (a in doc.select("a[href]")) {
       val href = AnimeSiteHelpers.resolveUrl(base, a.attr("href"))
-      if (href.contains("/playonline", ignoreCase = true) && seenSt.add(href)) {
+      if (href.contains("/playonline", ignoreCase = true)) {
+        // Ignore broken /playonline?id=XXX&row=1 links without valid ep >= 1
+        val hasRow = Regex("""[?&]row=""", RegexOption.IGNORE_CASE).containsMatchIn(href)
+        val hasEpParam = Regex("""[?&]ep=(\d+)""", RegexOption.IGNORE_CASE).find(href)?.groupValues?.get(1)?.toIntOrNull()
+        if (hasRow && hasEpParam == null) continue
         val season = Regex("""[?&]season=(\d+)""").find(href)?.groupValues?.get(1)?.toIntOrNull()
           ?: AnimeSiteHelpers.extractSeason(a.text(), 1)
-        val ep = Regex("""[?&]ep=(\d+)""").find(href)?.groupValues?.get(1)?.toIntOrNull()
-          ?: AnimeSiteHelpers.extractEpisode(a.text(), 0)
+        val ep = hasEpParam ?: AnimeSiteHelpers.extractEpisode(a.text(), 0)
+        if (ep <= 0) continue
+        if (!seenSt.add(href)) continue
         val sLabel = AnimeSiteHelpers.seasonLabel(season)
         val eLabel = AnimeSiteHelpers.episodeLabel(ep)
         streams.add(
           AnimeStreamLink(
             label = "$sLabel • $eLabel — پخش آنلاین",
-            quality = "Web",
+            quality = "پخش آنلاین",
             season = season,
             seasonLabel = sLabel,
             episode = ep,
             episodeLabel = eLabel,
             thumbnail = poster,
             url = href,
-            playerType = "web",
+            playerType = "animenub_play",
           )
         )
       } else if ((href.contains("gamenub.ir", ignoreCase = true) || VIDEO_EXT_RE.containsMatchIn(href)) && seenDl.add(href)) {
         val row = a.closest("li, tr, .dl-item, .dl-row") ?: a.parent()
-        val ctx = "${row?.text().orEmpty()} ${a.text()} $href"
+        val decodedHref = runCatching { URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
+        val ctx = "$decodedHref ${row?.text().orEmpty()} ${a.text()}"
         val season = AnimeSiteHelpers.extractSeason(ctx, 1)
-        val ep = AnimeSiteHelpers.extractEpisode(ctx, 0)
+        val ep = AnimeSiteHelpers.extractEpisode(decodedHref, fallback = AnimeSiteHelpers.extractEpisode(ctx, 0))
         val quality = AnimeSiteHelpers.extractQuality(ctx)
         val size = AnimeSiteHelpers.extractSize(row?.text().orEmpty())
         downloads.add(
@@ -1901,10 +2072,11 @@ object OnDeviceAnimeParsers {
       }
     }
 
-    // Auto-attach per-episode /playonline streams when playonline?id={ID} exists and .mkv downloads were found
-    if (playOnlineId.isNotBlank() && downloads.any { it.url.contains(".mkv", ignoreCase = true) }) {
+    // Auto-attach per-episode /playonline streams when playonline?id={ID} exists and valid episode downloads were found
+    if (playOnlineId.isNotBlank() && downloads.any { it.url.contains(".mkv", ignoreCase = true) || it.url.contains("gamenub.ir", ignoreCase = true) }) {
       val existingEpKeys = streams.map { it.season to it.episode }.toHashSet()
       for (dl in downloads) {
+        if (dl.episode <= 0) continue
         val epKey = dl.season to dl.episode
         if (epKey in existingEpKeys) continue
         val stUrl = "$base/playonline?id=$playOnlineId&season=${dl.season}&ep=${dl.episode}"
@@ -1913,14 +2085,14 @@ object OnDeviceAnimeParsers {
           streams.add(
             AnimeStreamLink(
               label = "${dl.seasonLabel} • ${dl.episodeLabel} — پخش آنلاین",
-              quality = "Web",
+              quality = "پخش آنلاین",
               season = dl.season,
               seasonLabel = dl.seasonLabel,
               episode = dl.episode,
               episodeLabel = dl.episodeLabel,
               thumbnail = poster,
               url = stUrl,
-              playerType = "web",
+              playerType = "animenub_play",
             )
           )
         }
@@ -2095,6 +2267,11 @@ object OnDeviceAnimeParsers {
   }
 
   private fun stripChrome(doc: Document) {
-    doc.select("header, nav, footer, aside, .sidebar, .related-posts, .comments, script[src], style").remove()
+    // CRITICAL: NEVER delete <header> inside <article> or <main> (single posts put <h1>, cover image, and genres there!)
+    doc.select(
+      "body > header, header.site-header, header#masthead, header[role=banner], " +
+        "nav, footer, aside, .sidebar, .related, .related-posts, .similar, " +
+        ".comments, #comments, .mobdropdown-container, script[src], style"
+    ).remove()
   }
 }

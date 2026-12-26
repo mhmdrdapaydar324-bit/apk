@@ -357,4 +357,223 @@ class AnimeHubV48Test {
       tempDir.deleteRecursively()
     }
   }
+
+  // ==================== v4.8.1 Hotfix Regression Tests ====================
+
+  @Test
+  fun `animex real article header structure preserves title, poster, and only real genres`() {
+    val fakeMenuGenres = (1..66).joinToString("") { idx ->
+      val label = when (idx) {
+        1 -> "آشپزی"
+        2 -> "آموزشی"
+        else -> "ژانر$idx"
+      }
+      """<a href="https://animex.ing/genrea/$label/">$label</a>"""
+    }
+    val realHtml = """
+      <html>
+        <head>
+          <title>دانلود انیمه Toaru Anbu no Item - انیمکس</title>
+          <meta property="og:image" content="https://animex.ing/og-wrong.jpg" />
+        </head>
+        <body>
+          <header class="site-header">
+            <nav><a href="/">خانه</a></nav>
+          </header>
+          <div class="mobdropdown-container">
+            <div class="row"><div class="column">$fakeMenuGenres</div></div>
+          </div>
+          <main>
+            <article>
+              <section class="topinterface">
+                <header class="container">
+                  <h1 class="singletitle">Toaru Anbu no Item</h1>
+                  <img class="postimgf" src="https://animex.ing/toaru-poster.jpg" />
+                  <span class="timeradif">
+                    <a href="https://animex.ing/genrea/action/">اکشن</a>
+                    <a href="https://animex.ing/genrea/sci-fi/">علمی-تخیلی</a>
+                    <a href="https://animex.ing/genrea/fantasy/">فانتزی</a>
+                    <a href="https://animex.ing/genrea/superpower/">قدرتی</a>
+                  </span>
+                </header>
+              </section>
+            </article>
+          </main>
+        </body>
+      </html>
+    """.trimIndent()
+
+    val detail = OnDeviceAnimeParsers.parseDetail(
+      animexSite,
+      "https://animex.ing/anime/toaru-anbu-no-item/",
+      realHtml,
+    )
+    assertEquals("Toaru Anbu no Item", detail.title)
+    assertEquals("https://animex.ing/toaru-poster.jpg", detail.poster)
+    assertEquals(listOf("اکشن", "علمی-تخیلی", "فانتزی", "قدرتی"), detail.genres)
+    assertFalse(detail.genres.contains("آشپزی"))
+    assertFalse(detail.genres.contains("آموزشی"))
+  }
+
+  @Test
+  fun `episode quality and animex directory extraction handle standard anime release filenames`() {
+    assertEquals(1, AnimeSiteHelpers.extractEpisode("Toaru Anbu no Item - 01.[SS][1080p][x265][MixFlixTop].mkv"))
+    assertEquals(1, AnimeSiteHelpers.extractEpisode("Tensei shitara Ken Deshita - 01-FaL33.[SS][1080][x265][AnimeNub].mkv"))
+    assertEquals("1080p", AnimeSiteHelpers.extractQuality("Tensei shitara Ken Deshita - 01-FaL33.[SS][1080][x265][AnimeNub].mkv"))
+    assertEquals("720p", AnimeSiteHelpers.extractQuality("/series/720/ep.mkv"))
+    assertEquals("Toaru Anbu No Item", AnimeSiteHelpers.titleFromUrlSlug("https://animex.ing/anime/toaru-anbu-no-item/"))
+
+    val dirHtml = """
+      <html><body>
+        <div>
+          <a href="Toaru%20Anbu%20no%20Item%20-%2001.%5BSS%5D%5B1080p%5D%5Bx265%5D%5BMixFlixTop%5D.mkv">
+            Toaru Anbu no Item - 01.[SS][1080p][x265][MixFlixTop].mkv 160.60MB
+          </a>
+        </div>
+      </body></html>
+    """.trimIndent()
+    val files = OnDeviceAnimeParsers.parseAnimexDirectory(
+      dirUrl = "https://rdl1.whispersunderthemoon.cloud/?dir=Toaru/1080",
+      html = dirHtml,
+      fallbackSeason = 1,
+      fallbackQuality = "1080p",
+    )
+    assertEquals(1, files.size)
+    val f = files.first()
+    assertEquals(1, f.episode)
+    assertEquals("160.60 MB", f.size)
+    assertEquals("1080p x265", f.quality)
+    assertTrue(f.subType.contains("سافت"))
+  }
+
+  @Test
+  fun `AnimeShareCodec recovers blank title from URL slug instead of returning null`() {
+    val brokenPayload =
+      """[[CARDINAL_ANIME_CARD_V1]]{"v":1,"site_key":"animex","site_name":"Animex","url":"https://animex.ing/anime/toaru-anbu-no-item/","title":"","poster":"https://animex.ing/p.jpg","genres":[]}[[/CARDINAL_ANIME_CARD_V1]]"""
+    val card = AnimeShareCodec.decodeOrNull(brokenPayload)
+    assertNotNull(card)
+    assertEquals("Toaru Anbu No Item", card?.title)
+    assertEquals("https://animex.ing/anime/toaru-anbu-no-item/", card?.url)
+  }
+
+  @Test
+  fun `f2mtv dec 2026 exact JSON schema uses base and types and prefers og image over slider`() {
+    val html = """
+      <html>
+        <head>
+          <meta property="og:image" content="https://www.f2mtv.top/real-og-poster.jpg" />
+        </head>
+        <body>
+          <div class="slider">
+            <figure class="entry-cover"><img src="https://www.f2mtv.top/wrong-slider-anime.jpg" /></figure>
+          </div>
+          <main>
+            <h1>Solo Leveling</h1>
+            <div id="downloads">
+              <div class="fdl">
+                <button class="fdl-season" data-season="0">فصل اول</button>
+                <button class="fdl-tab" data-type="sub">زیرنویس فارسی چسبیده</button>
+                <script type="application/json">
+                  {
+                    "base": { "0": "https://cdn0.abrtech.top/anm" },
+                    "seasons": [
+                      {
+                        "types": {
+                          "sub": [
+                            {
+                              "q": "1080p",
+                              "spec": "x265 10bit",
+                              "eps": [
+                                [1, 1, 0, 280, 24, 0, "/Solo.S01E01.1080p.mkv", 445566],
+                                [2, 2, 0, 12, 1, 0, "/Solo_Trailer.mp4", 999]
+                              ]
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                </script>
+              </div>
+            </div>
+          </main>
+        </body>
+      </html>
+    """.trimIndent()
+
+    val detail = OnDeviceAnimeParsers.parseDetail(f2mSite, "https://www.f2mtv.top/series/solo-leveling", html)
+    assertEquals("https://www.f2mtv.top/real-og-poster.jpg", detail.poster)
+    assertEquals(1, detail.downloads.size)
+    val dl = detail.downloads.first()
+    assertEquals("https://cdn0.abrtech.top/anm/Solo.S01E01.1080p.mkv?v=445566", dl.url)
+    assertEquals("1080p", dl.quality)
+    assertEquals("زیرنویس فارسی چسبیده", dl.subType)
+    assertEquals(1, dl.episode)
+    assertEquals("280 MB", dl.size)
+    assertFalse(detail.downloads.any { it.url.contains("Trailer", true) })
+  }
+
+  @Test
+  fun `animenub ignores broken row and ep zero links and emits animenub_play for valid episodes`() {
+    val html = """
+      <html><body>
+        <h1>Tensei shitara Ken Deshita</h1>
+        <a href="https://animenub.ir/playonline?id=13319&row=1">پخش آنلاین</a>
+        <a href="https://animenub.ir/playonline?id=13319&season=1&ep=0">پخش خراب</a>
+        <li><a href="https://dl2.gamenub.ir/Tensei%20shitara%20Ken%20Deshita%20-%2001-FaL33.%5BSS%5D%5B1080%5D%5Bx265%5D%5BAnimeNub%5D.mkv">دانلود</a></li>
+      </body></html>
+    """.trimIndent()
+
+    val detail = OnDeviceAnimeParsers.parseDetail(animenubSite, "https://animenub.ir/tensei-ken", html)
+    assertEquals(1, detail.downloads.size)
+    assertEquals(1, detail.downloads.first().episode)
+    assertEquals("1080p", detail.downloads.first().quality)
+    assertEquals(1, detail.streams.size)
+    val st = detail.streams.first()
+    assertEquals("animenub_play", st.playerType)
+    assertEquals("https://animenub.ir/playonline?id=13319&season=1&ep=1", st.url)
+
+    val picked = OnDeviceAnimeEngine.pickBestAnimenubStreamUrl(
+      listOf(
+        "https://dl2.gamenub.ir/show-01.[1080][x265].mkv",
+        "https://dl2.gamenub.ir/show-01.[480].mkv",
+      )
+    )
+    assertEquals("https://dl2.gamenub.ir/show-01.[480].mkv", picked)
+  }
+
+  @Test
+  fun `anime-ninja uses watch org referer and parses live key-tokens payload`() {
+    assertEquals(
+      "https://watch.anime-ninja.org/",
+      AnimeSiteHelpers.refererForPoster("https://watch.anime-ninja.org/media/p/abc123.webp", ""),
+    )
+    assertEquals(
+      "https://watch.anime-ninja.org",
+      OnDeviceAnimeEngine.extractOrigin("https://watch.anime-ninja.org/watch/sp5e8/naruto/1"),
+    )
+    val (access, keys) = OnDeviceAnimeEngine.parseNinjaKeyTokensJson(
+      """{"keys":["k0","k1"],"iphone_hls_token":"iph","iphone_hls_entry":"master.m3u8","playback_access":"preview"}"""
+    )
+    assertEquals("preview", access)
+    assertEquals(listOf("k0", "k1"), keys)
+  }
+
+  @Test
+  fun `no forbidden internal extraction copy remains in anime UI screens`() {
+    val forbidden = listOf("روی گوشی", "روی دستگاه", "فشار روی هاست", "فشار روی سرور", "استخراج روی گوشی", "اینترنت شما")
+    val filesToCheck = listOf(
+      File("src/main/java/com/example/ui/screens/AnimeHomeScreen.kt"),
+      File("src/main/java/com/example/ui/screens/AnimeDetailOverlay.kt"),
+      File("app/src/main/java/com/example/ui/screens/AnimeHomeScreen.kt"),
+      File("app/src/main/java/com/example/ui/screens/AnimeDetailOverlay.kt"),
+    ).filter { it.exists() }
+    assertTrue("Expected Anime UI files to exist for copy audit", filesToCheck.isNotEmpty())
+    for (file in filesToCheck) {
+      val content = file.readText()
+      for (phrase in forbidden) {
+        assertFalse("Forbidden phrase '$phrase' found in ${file.path}", content.contains(phrase))
+      }
+    }
+  }
 }

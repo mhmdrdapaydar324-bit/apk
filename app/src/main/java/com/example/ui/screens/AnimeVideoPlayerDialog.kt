@@ -49,6 +49,7 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
@@ -159,8 +160,17 @@ fun AnimeVideoPlayerDialog(
     streamUrl.startsWith("file://") || streamUrl.startsWith("/")
   }
 
+  var retryNonce by remember(streamUrl) { mutableIntStateOf(0) }
+  var stripRefererOnRetry by remember(streamUrl) { mutableStateOf(false) }
+
+  val isNinjaStream = remember(streamUrl, guestKeyBytes) {
+    guestKeyBytes.isNotEmpty() ||
+      streamUrl.contains("anime-ninja", ignoreCase = true) ||
+      streamUrl.contains("ninjaotaku", ignoreCase = true)
+  }
+
   // Lazy ExoPlayer created only when dialog opens, released immediately on dispose.
-  val exoPlayer = remember(streamUrl, isHls, subtitleUrl, refererUrl) {
+  val exoPlayer = remember(streamUrl, isHls, subtitleUrl, refererUrl, guestKeyBytes, retryNonce, stripRefererOnRetry) {
     val lowRam = CardinalApplication.effectiveLowRam
     val loadControl = DefaultLoadControl.Builder()
       .setBufferDurationsMs(
@@ -171,19 +181,28 @@ fun AnimeVideoPlayerDialog(
       )
       .build()
 
+    val derivedRefererOrigin = refererUrl.trim().takeIf { it.startsWith("http", ignoreCase = true) }?.let { raw ->
+      runCatching {
+        val uri = java.net.URI(raw)
+        if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) "${uri.scheme}://${uri.host}/" else ""
+      }.getOrDefault("")
+    }.orEmpty()
+
     val effectiveReferer = when {
-      streamUrl.contains("vod.anime-ninja.com", ignoreCase = true) ||
-        streamUrl.contains("vod2.anime-ninja.org", ignoreCase = true) ||
-        streamUrl.contains("anime-ninja", ignoreCase = true) ||
-        streamUrl.contains("ninjaotaku", ignoreCase = true) -> "https://www.anime-ninja.com/"
+      stripRefererOnRetry -> ""
+      isNinjaStream -> derivedRefererOrigin.ifBlank { "https://watch.anime-ninja.org/" }
       refererUrl.isNotBlank() -> refererUrl.trimEnd('/') + "/"
       else -> ""
     }
-    val effectiveOrigin = if (effectiveReferer.isNotBlank()) effectiveReferer.trimEnd('/') else ""
+    val effectiveOrigin = if (isNinjaStream && effectiveReferer.isNotBlank()) {
+      effectiveReferer.trimEnd('/')
+    } else ""
     val headers = buildMap<String, String> {
       put("Accept", "*/*")
       if (effectiveReferer.isNotBlank()) {
         put("Referer", effectiveReferer)
+      }
+      if (effectiveOrigin.isNotBlank()) {
         put("Origin", effectiveOrigin)
       }
     }
@@ -196,7 +215,7 @@ fun AnimeVideoPlayerDialog(
       .setDefaultRequestProperties(headers)
 
     val dataSourceFactory: DataSource.Factory =
-      if (guestKeyBytes.isNotEmpty() || streamUrl.contains("anime-ninja", ignoreCase = true)) {
+      if (isNinjaStream) {
         DataSource.Factory {
           AnimeNinjaKeyAwareDataSource(httpFactory.createDataSource(), guestKeyBytes)
         }
@@ -204,10 +223,14 @@ fun AnimeVideoPlayerDialog(
         httpFactory
       }
 
+    val renderersFactory = DefaultRenderersFactory(context)
+      .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+      .setEnableDecoderFallback(true)
+
     val mediaSourceFactory = DefaultMediaSourceFactory(context)
       .setDataSourceFactory(dataSourceFactory)
 
-    ExoPlayer.Builder(context)
+    ExoPlayer.Builder(context, renderersFactory)
       .setLoadControl(loadControl)
       .setMediaSourceFactory(mediaSourceFactory)
       .build()
@@ -228,7 +251,6 @@ fun AnimeVideoPlayerDialog(
             .build()
           itemBuilder.setSubtitleConfigurations(listOf(subConfig))
         }
-        // Use DefaultMediaSourceFactory.setMediaItem so HLS + external VTT subtitles merge via MergingMediaSource
         setMediaItem(itemBuilder.build())
         playWhenReady = true
         prepare()
@@ -252,8 +274,21 @@ fun AnimeVideoPlayerDialog(
       }
 
       override fun onPlayerError(error: PlaybackException) {
-        isBuffering = false
         val memberKeyReq = hasMemberKeyCause(error) || hasMemberKeyCause(error.cause)
+        if (!memberKeyReq &&
+          !isNinjaStream &&
+          !stripRefererOnRetry &&
+          refererUrl.isNotBlank() &&
+          (error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED)
+        ) {
+          // Retry once cleanly without Referer for CDNs that reject cross-site referers
+          isBuffering = true
+          playerError = null
+          stripRefererOnRetry = true
+          return
+        }
+        isBuffering = false
         isMemberKeyError = memberKeyReq
         playerError =
           if (memberKeyReq) {
@@ -397,24 +432,43 @@ fun AnimeVideoPlayerDialog(
                 }
               }
             } else {
-              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (onOpenInWebView != null && !isLocalFile) {
-                  OutlinedButton(
-                    onClick = {
-                      onDismiss()
-                      onOpenInWebView()
-                    },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                  ) {
-                    Text("🌐 مرورگر داخلی", color = Color.White)
-                  }
-                }
+              Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
                 Button(
                   onClick = { openExternalPlayer() },
                   colors = ButtonDefaults.buttonColors(containerColor = PremiumRedMid),
-                  modifier = Modifier.heightIn(min = 48.dp),
+                  modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("player_external_btn"),
                 ) {
-                  Text("پلیر خارجی (MX / VLC)", color = Color.White)
+                  Text("▶ پخش با پلیر خارجی (MX Player / VLC)", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  OutlinedButton(
+                    onClick = {
+                      playerError = null
+                      isBuffering = true
+                      stripRefererOnRetry = false
+                      retryNonce++
+                    },
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("player_retry_btn"),
+                  ) {
+                    Text("↻ تلاش مجدد", color = Color.White)
+                  }
+                  if (onOpenInWebView != null && !isLocalFile) {
+                    OutlinedButton(
+                      onClick = {
+                        onDismiss()
+                        onOpenInWebView()
+                      },
+                      modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    ) {
+                      Text("مرورگر داخلی", color = Color.White)
+                    }
+                  }
                 }
               }
             }

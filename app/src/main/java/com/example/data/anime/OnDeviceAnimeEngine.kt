@@ -44,7 +44,7 @@ object OnDeviceAnimeEngine {
 
   private const val LIST_CACHE_TTL_MS = 20L * 60L * 1000L
   private const val DETAIL_CACHE_TTL_MS = 60L * 60L * 1000L
-  private const val DISK_CACHE_DIR_NAME = "cardinal_anime_cache_v48"
+  private const val DISK_CACHE_DIR_NAME = "cardinal_anime_cache_v481"
   private const val DISK_CACHE_MAX_FILES = 60
   private const val DISK_CACHE_MAX_BYTES = 250 * 1024
   private const val CHROME_UA =
@@ -373,6 +373,7 @@ object OnDeviceAnimeEngine {
     url: String,
     referer: String? = null,
     accept: String = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    origin: String? = null,
   ): Result<String> = runCatching {
     val req = Request.Builder()
       .url(url)
@@ -381,6 +382,7 @@ object OnDeviceAnimeEngine {
       .header("Accept-Language", "fa-IR,fa;q=0.9,en;q=0.8")
       .apply {
         if (!referer.isNullOrBlank()) header("Referer", referer)
+        if (!origin.isNullOrBlank()) header("Origin", origin)
       }
       .get()
       .build()
@@ -393,13 +395,18 @@ object OnDeviceAnimeEngine {
     }
   }
 
-  private fun fetchBytes(url: String, referer: String? = null): ByteArray? = runCatching {
+  private fun fetchBytes(
+    url: String,
+    referer: String? = null,
+    origin: String? = null,
+  ): ByteArray? = runCatching {
     val req = Request.Builder()
       .url(url)
       .header("User-Agent", CHROME_UA)
       .header("Accept", "*/*")
       .apply {
         if (!referer.isNullOrBlank()) header("Referer", referer)
+        if (!origin.isNullOrBlank()) header("Origin", origin)
       }
       .get()
       .build()
@@ -564,19 +571,25 @@ object OnDeviceAnimeEngine {
           return@async Result.success(parsed)
         }
 
-        // Auto-extract up to 3 Animex ?dir= directories in parallel directly on the user's phone
+        // Auto-extract up to 6 Animex ?dir= directories in parallel
         if (site.siteKey.equals("animex", ignoreCase = true)) {
-          val dirLinks = parsed.downloads.filter { it.isDir }.take(3)
+          val dirLinks = parsed.downloads.filter { it.isDir }.take(6)
           if (dirLinks.isNotEmpty()) {
-            val extracted = coroutineScope {
+            val extractedPairs = coroutineScope {
               dirLinks.map { dir ->
                 async(Dispatchers.IO) {
-                  fetchAnimexDirectory(dir.url, dir.season, dir.quality)
+                  dir.url to fetchAnimexDirectory(dir.url, dir.season, dir.quality)
                 }
-              }.awaitAll().flatten()
+              }.awaitAll()
             }
+            val extractedDirsWithFiles = extractedPairs
+              .filter { it.second.isNotEmpty() }
+              .map { it.first }
+              .toHashSet()
+            val extracted = extractedPairs.flatMap { it.second }
             if (extracted.isNotEmpty()) {
-              val combinedDl = (parsed.downloads + extracted).distinctBy { it.url }
+              val remainingOriginal = parsed.downloads.filterNot { it.isDir && it.url in extractedDirsWithFiles }
+              val combinedDl = (remainingOriginal + extracted).distinctBy { it.url }
               val existingStreamUrls = parsed.streams.map { it.url }.toHashSet()
               val extraStreams = extracted
                 .filter { !it.isDir && it.url !in existingStreamUrls }
@@ -594,10 +607,12 @@ object OnDeviceAnimeEngine {
                   )
                 }
               val combinedSt = (parsed.streams + extraStreams).distinctBy { it.url }
+              val nextNotice = if (combinedDl.any { it.isDir }) parsed.notice else ""
               parsed = parsed.copy(
                 downloads = combinedDl,
                 streams = combinedSt,
                 seasons = AnimeSiteHelpers.buildSeasonBuckets(combinedDl, combinedSt),
+                notice = nextNotice,
               )
             }
           }
@@ -662,10 +677,60 @@ object OnDeviceAnimeEngine {
     }.getOrDefault("locked" to emptyList())
   }
 
-  private fun checkNinjaHlsKeyProtected(m3u8Url: String): Boolean {
+  internal fun pickBestAnimenubStreamUrl(candidates: List<String>): String? {
+    val clean = candidates.map { AnimeSiteHelpers.fixDoubleSlash(it.trim()) }
+      .filter { it.startsWith("http://", true) || it.startsWith("https://", true) }
+      .filterNot { it.contains("trailer", true) || it.contains("teaser", true) || it.contains(".apk", true) }
+    if (clean.isEmpty()) return null
+    return clean.firstOrNull { it.contains(".m3u8", true) }
+      ?: clean.firstOrNull { it.contains(".mp4", true) }
+      ?: clean.firstOrNull { it.contains("gamenub.ir", true) && it.contains(".mkv", true) && !it.contains("x265", true) }
+      ?: clean.firstOrNull { it.contains("gamenub.ir", true) && it.contains(".mkv", true) }
+      ?: clean.firstOrNull { it.contains(".mkv", true) && !it.contains("x265", true) }
+      ?: clean.firstOrNull()
+  }
+
+  suspend fun resolveAnimenubStream(
+    playOnlineUrl: String,
+    referer: String,
+  ): Pair<String, String>? = withContext(Dispatchers.IO) {
+    val cleanUrl = playOnlineUrl.trim()
+    if (!cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true)) {
+      return@withContext null
+    }
+    val html = fetchHtml(cleanUrl, referer = referer.ifBlank { null }).getOrNull() ?: return@withContext null
+    val unescaped = html
+      .replace("\\/", "/")
+      .replace("\\u002F", "/")
+      .replace("\\u002f", "/")
+      .replace("&amp;", "&")
+    val mediaCandidates = Regex(
+      """https?://[^\s"'<>\\]+\.(?:m3u8|mp4|mkv)(?:\?[^\s"'<>\\]*)?""",
+      RegexOption.IGNORE_CASE,
+    ).findAll(unescaped).map { it.value }.toList()
+    val bestMedia = pickBestAnimenubStreamUrl(mediaCandidates) ?: return@withContext null
+    val vtt = VTT_SUB_RE.findAll(unescaped)
+      .map { AnimeSiteHelpers.fixDoubleSlash(it.value) }
+      .firstOrNull {
+        !it.contains("thumb", true) &&
+          !it.contains("sprite", true) &&
+          !it.contains("storyboard", true)
+      }
+      .orEmpty()
+    bestMedia to vtt
+  }
+
+  internal fun extractOrigin(rawUrl: String): String {
+    return runCatching {
+      val uri = java.net.URI(rawUrl.trim())
+      if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) "${uri.scheme}://${uri.host}" else ""
+    }.getOrDefault("")
+  }
+
+  private fun checkNinjaHlsKeyProtected(m3u8Url: String, referer: String): Boolean {
     if (m3u8Url.isBlank()) return false
-    val ninjaReferer = "https://www.anime-ninja.com/"
-    val master = fetchHtml(m3u8Url, referer = ninjaReferer).getOrNull() ?: return false
+    val origin = extractOrigin(referer).ifBlank { "https://watch.anime-ninja.org" }
+    val master = fetchHtml(m3u8Url, referer = referer, origin = origin).getOrNull() ?: return false
     if (master.contains("animeninja-key://", ignoreCase = true)) return true
     val firstVariantLine = master.lineSequence()
       .map { it.trim() }
@@ -673,7 +738,7 @@ object OnDeviceAnimeEngine {
       ?: return false
     val variantUrl = AnimeSiteHelpers.resolveUrl(m3u8Url, firstVariantLine)
     if (variantUrl.isBlank() || variantUrl == m3u8Url) return false
-    val variant = fetchHtml(variantUrl, referer = ninjaReferer).getOrNull() ?: return false
+    val variant = fetchHtml(variantUrl, referer = referer, origin = origin).getOrNull() ?: return false
     return variant.contains("animeninja-key://", ignoreCase = true)
   }
 
@@ -682,12 +747,9 @@ object OnDeviceAnimeEngine {
     if (!cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true)) {
       return@withContext null
     }
-    val origin = runCatching {
-      val uri = java.net.URI(cleanUrl)
-      if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) "${uri.scheme}://${uri.host}" else null
-    }.getOrNull()
-    val referer = origin?.let { "$it/" }
-    val html = fetchHtml(cleanUrl, referer = referer).getOrNull() ?: return@withContext null
+    val effectiveOrigin = extractOrigin(cleanUrl).ifBlank { "https://watch.anime-ninja.org" }
+    val referer = "$effectiveOrigin/"
+    val html = fetchHtml(cleanUrl, referer = referer, origin = effectiveOrigin).getOrNull() ?: return@withContext null
     val unescaped = html
       .replace("\\/", "/")
       .replace("\\u002F", "/")
@@ -709,21 +771,20 @@ object OnDeviceAnimeEngine {
       }
       .orEmpty()
     val fixedM3u8 = m3u8?.let { AnimeSiteHelpers.fixDoubleSlash(it) }.orEmpty()
-    val isKeyProtected = if (directMp4.isBlank() && fixedM3u8.isNotBlank()) {
-      checkNinjaHlsKeyProtected(fixedM3u8)
-    } else {
-      false
-    }
 
     var playbackAccess = "full"
     val guestKeyBytes = linkedMapOf<Int, ByteArray>()
-    if (isKeyProtected && !origin.isNullOrBlank()) {
+    var isKeyProtected = false
+
+    if (directMp4.isBlank() && fixedM3u8.isNotBlank()) {
+      // ALWAYS fetch key tokens whenever master.m3u8 has a VOD UUID (never skip on a fragile pre-check!)
       val videoUuid = NINJA_VOD_UUID_RE.find(fixedM3u8)?.groupValues?.get(1).orEmpty()
       if (videoUuid.isNotBlank()) {
         val tokensJson = fetchHtml(
-          url = "$origin/api/vod/$videoUuid/key-tokens",
+          url = "$effectiveOrigin/api/vod/$videoUuid/key-tokens",
           referer = cleanUrl,
           accept = "application/json",
+          origin = effectiveOrigin,
         ).getOrNull()
         if (!tokensJson.isNullOrBlank()) {
           val (access, tokens) = parseNinjaKeyTokensJson(tokensJson)
@@ -731,18 +792,19 @@ object OnDeviceAnimeEngine {
           // Strictly fetch ONLY keys officially returned to guest users (never bypass member-only keys)
           tokens.forEachIndexed { idx, token ->
             val encoded = URLEncoder.encode(token, "UTF-8")
-            val keyBytes = fetchBytes("$origin/api/vod-key?t=$encoded", referer = cleanUrl)
+            val keyBytes = fetchBytes(
+              url = "$effectiveOrigin/api/vod-key?t=$encoded",
+              referer = cleanUrl,
+              origin = effectiveOrigin,
+            )
             if (keyBytes != null && keyBytes.size == 16) {
               guestKeyBytes[idx] = keyBytes
             }
           }
-          if (guestKeyBytes.isEmpty()) {
-            playbackAccess = "locked"
-          }
-        } else {
-          playbackAccess = "locked"
         }
-      } else {
+      }
+      isKeyProtected = guestKeyBytes.isNotEmpty() || checkNinjaHlsKeyProtected(fixedM3u8, referer = referer)
+      if (isKeyProtected && guestKeyBytes.isEmpty()) {
         playbackAccess = "locked"
       }
     }

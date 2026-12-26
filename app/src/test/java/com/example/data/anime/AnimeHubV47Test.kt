@@ -108,8 +108,8 @@ class AnimeHubV47Test {
       chain[4],
     )
     assertEquals(
-      "https://www.anime-ninja.com/",
-      AnimeSiteHelpers.refererForPoster(nativeProxy, "https://www.anime-ninja.com"),
+      "https://watch.anime-ninja.org/",
+      AnimeSiteHelpers.refererForPoster(nativeProxy, "https://watch.anime-ninja.org"),
     )
   }
 

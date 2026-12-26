@@ -356,7 +356,7 @@ object AnimeSiteHelpers {
   fun refererForPoster(posterUrl: String, siteBaseUrl: String): String? {
     val lower = posterUrl.lowercase()
     if (lower.contains("anime-ninja") && lower.contains("/media/")) {
-      return "https://www.anime-ninja.com/"
+      return "https://watch.anime-ninja.org/"
     }
     if (lower.contains("anilist.co") ||
       lower.contains("anilistcdn") ||
@@ -389,7 +389,11 @@ object AnimeSiteHelpers {
   private val EP_SE_RE = Regex("""s(\d{1,2})[\s._-]*e(\d{1,3})""", RegexOption.IGNORE_CASE)
   private val EP_EN_RE = Regex("""(?:^|[^a-z])(?:ep(?:isode)?|e)[\s._-]*(\d{1,4})(?:[^0-9]|$)""", RegexOption.IGNORE_CASE)
   private val EP_FA_RE = Regex("""(?:قسمت|اپیزود)[\s:_-]*(\d{1,4})""")
+  private val EP_DASH_RE = Regex("""(?:^|[\s._])-\s*0*(\d{1,4})(?:v\d)?(?:\s*[-.\[\(\s]|$)""", RegexOption.IGNORE_CASE)
+  private val EP_BEFORE_EXT_RE = Regex("""(?:^|[\s._\[])0*(\d{1,3})(?:v\d)?\.(?:mkv|mp4|avi|webm)\b""", RegexOption.IGNORE_CASE)
+  private val IGNORED_EP_NUMBERS = setOf(360, 480, 540, 720, 1080, 2160)
   private val QUALITY_RE = Regex("""\b(2160p|4k|1080p|720p|540p|480p|360p)\b""", RegexOption.IGNORE_CASE)
+  private val QUALITY_BRACKET_RE = Regex("""(?:\[|/)(2160|4k|1080|720|540|480|360)(?:p)?(?:\]|/|\s|$|\.)""", RegexOption.IGNORE_CASE)
   private val SIZE_RE = Regex("""(\d+(?:\.\d+)?)\s*(GB|MB|KB|گیگابایت|مگابایت)""", RegexOption.IGNORE_CASE)
   private val YEAR_RE = Regex("""\b(19[6-9]\d|20[0-3]\d)\b""")
   private val RATING_RE = Regex("""(\d(?:\.\d)?)\s*/\s*10""")
@@ -414,18 +418,35 @@ object AnimeSiteHelpers {
     return fallback
   }
 
+  private fun isValidEpisodeCandidate(n: Int): Boolean {
+    return n in 1..2000 && n !in IGNORED_EP_NUMBERS && n !in 1980..2035
+  }
+
   fun extractEpisode(raw: String, fallback: Int = 0): Int {
     val s = normalizePersianDigits(raw)
-    EP_SE_RE.find(s)?.groupValues?.get(2)?.toIntOrNull()?.takeIf { it in 1..2000 }?.let { return it }
-    EP_FA_RE.find(s)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 1..2000 }?.let { return it }
-    EP_EN_RE.find(s)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 1..2000 }?.let { return it }
+    EP_SE_RE.find(s)?.groupValues?.get(2)?.toIntOrNull()?.takeIf(::isValidEpisodeCandidate)?.let { return it }
+    EP_FA_RE.find(s)?.groupValues?.get(1)?.toIntOrNull()?.takeIf(::isValidEpisodeCandidate)?.let { return it }
+    EP_EN_RE.find(s)?.groupValues?.get(1)?.toIntOrNull()?.takeIf(::isValidEpisodeCandidate)?.let { return it }
+    EP_DASH_RE.findAll(s)
+      .mapNotNull { it.groupValues[1].toIntOrNull() }
+      .firstOrNull(::isValidEpisodeCandidate)
+      ?.let { return it }
+    EP_BEFORE_EXT_RE.findAll(s)
+      .mapNotNull { it.groupValues[1].toIntOrNull() }
+      .firstOrNull(::isValidEpisodeCandidate)
+      ?.let { return it }
     return fallback
   }
 
   fun extractQuality(raw: String, fallback: String = "HD"): String {
     val s = normalizePersianDigits(raw)
-    val match = QUALITY_RE.find(s)?.groupValues?.get(1)?.lowercase() ?: return fallback
-    return if (match == "4k") "2160p" else match
+    val direct = QUALITY_RE.find(s)?.groupValues?.get(1)?.lowercase()
+    if (direct != null) return if (direct == "4k") "2160p" else direct
+    val bracket = QUALITY_BRACKET_RE.find(s)?.groupValues?.get(1)?.lowercase() ?: return fallback
+    return when (bracket) {
+      "4k", "2160" -> "2160p"
+      else -> "${bracket}p"
+    }
   }
 
   fun extractSize(raw: String): String {
@@ -443,9 +464,34 @@ object AnimeSiteHelpers {
   }
 
   fun extractSubType(raw: String): String = when {
-    raw.contains("دوبله", ignoreCase = true) || raw.contains("farsi", ignoreCase = true) -> "دوبله"
-    raw.contains("زیرنویس", ignoreCase = true) || raw.contains("sub", ignoreCase = true) -> "زیرنویس"
+    raw.contains("[DUB]", ignoreCase = true) ||
+      raw.contains("دوبله", ignoreCase = true) ||
+      raw.contains("farsi", ignoreCase = true) -> "دوبله فارسی"
+    raw.contains("[HS]", ignoreCase = true) ||
+      raw.contains("hardsub", ignoreCase = true) ||
+      raw.contains("چسبیده", ignoreCase = true) -> "زیرنویس چسبیده"
+    raw.contains("[SS]", ignoreCase = true) ||
+      raw.contains("softsub", ignoreCase = true) ||
+      raw.contains("سافت", ignoreCase = true) ||
+      raw.contains("زیرنویس", ignoreCase = true) ||
+      raw.contains("sub", ignoreCase = true) -> "زیرنویس فارسی"
     else -> ""
+  }
+
+  fun titleFromUrlSlug(url: String): String {
+    val cleanedPath = url.trim().substringBefore('#').substringBefore('?').trimEnd('/')
+    val rawSeg = cleanedPath.substringAfterLast('/').trim()
+    if (rawSeg.isBlank()) return ""
+    val decoded = runCatching { URLDecoder.decode(rawSeg, "UTF-8") }.getOrDefault(rawSeg)
+    if (decoded.equals("anime", true) || decoded.equals("series", true) || decoded.equals("movies", true)) {
+      return ""
+    }
+    val words = decoded.replace(Regex("""[-_]+"""), " ").trim().split(Regex("""\s+"""))
+      .filter { it.isNotBlank() }
+    if (words.isEmpty()) return ""
+    return words.joinToString(" ") { w ->
+      w.replaceFirstChar { ch -> if (ch.isLowerCase()) ch.titlecase() else ch.toString() }
+    }
   }
 
   fun extractYear(raw: String): String = YEAR_RE.find(normalizePersianDigits(raw))?.groupValues?.get(1).orEmpty()

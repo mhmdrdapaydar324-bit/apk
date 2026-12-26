@@ -78,6 +78,8 @@ data class KeyProtectedNinjaInfo(
   val subtitleUrl: String,
   val watchUrl: String,
   val keyProtected: Boolean,
+  val m3u8Url: String = "",
+  val isDownloadMode: Boolean = false,
 )
 
 class AnimeHubViewModel(
@@ -709,20 +711,28 @@ class AnimeHubViewModel(
         onSuccess = { detail ->
           val isBm = detail.url in _uiState.value.bookmarkedUrls
           val firstSeason = detail.seasons.firstOrNull()?.season ?: 1
-          // Preserve portrait list poster for Anime-Ninja when detail og:image is a wide /banner/ image
-          val effectivePoster = if (
+          val effectiveTitle = detail.title
+            .takeIf { it.isNotBlank() && !it.equals(detail.siteName, ignoreCase = true) }
+            ?: fallbackTitle.ifBlank { AnimeSiteHelpers.titleFromUrlSlug(detail.url) }
+          val looksLikeLogo = detail.poster.contains("logo", ignoreCase = true) ||
+            detail.poster.contains("favicon", ignoreCase = true) ||
+            detail.poster.contains("icon-", ignoreCase = true)
+          // Preserve portrait list poster for Anime-Ninja when detail og:image is a wide /banner/ image,
+          // and for F2MTV when detail poster is blank or a generic site logo.
+          val effectivePoster = when {
             detail.siteKey.equals("anime_ninja", ignoreCase = true) &&
-            detail.poster.contains("/banner/", ignoreCase = true) &&
-            !fallbackPoster.isNullOrBlank()
-          ) {
-            fallbackPoster
-          } else {
-            detail.poster.ifBlank { fallbackPoster.orEmpty() }
+              detail.poster.contains("/banner/", ignoreCase = true) &&
+              !fallbackPoster.isNullOrBlank() -> fallbackPoster
+            detail.siteKey.equals("f2mtv", ignoreCase = true) &&
+              (detail.poster.isBlank() || looksLikeLogo) &&
+              !fallbackPoster.isNullOrBlank() -> fallbackPoster
+            else -> detail.poster.ifBlank { fallbackPoster.orEmpty() }
           }
           _uiState.update {
             it.copy(
               isLoadingDetail = false,
               selectedDetail = detail.copy(
+                title = effectiveTitle,
                 poster = effectivePoster,
                 isBookmarked = isBm,
               ),
@@ -929,6 +939,63 @@ class AnimeHubViewModel(
   }
 
   fun openNativePlayer(stream: AnimeStreamLink) {
+    if (stream.playerType == "animenub_play") {
+      viewModelScope.launch {
+        _uiState.update { it.copy(isResolvingStream = true) }
+        val detail = _uiState.value.selectedDetail
+        val detailUrl = detail?.url?.ifBlank { _uiState.value.detailUrl }.orEmpty()
+        val resolved = OnDeviceAnimeEngine.resolveAnimenubStream(stream.url, referer = detailUrl)
+        val playableUrl: String?
+        val subUrl: String
+        if (resolved != null && resolved.first.isNotBlank()) {
+          playableUrl = resolved.first
+          subUrl = resolved.second
+        } else {
+          // Fallback to same-episode direct gamenub.ir download (prefer non-x265, then 480p/720p)
+          val sameEp = detail?.downloads
+            ?.filter { !it.isDir && it.season == stream.season && it.episode == stream.episode && it.url.contains("gamenub.ir", true) }
+            .orEmpty()
+          val bestFallback = sameEp
+            .sortedWith(
+              compareBy<AnimeDownloadLink> { if (it.url.contains("x265", true) || it.quality.contains("x265", true)) 1 else 0 }
+                .thenBy {
+                  when {
+                    it.quality.contains("480") -> 0
+                    it.quality.contains("720") -> 1
+                    else -> 2
+                  }
+                }
+            )
+            .firstOrNull()
+          playableUrl = bestFallback?.url
+          subUrl = ""
+        }
+        if (!playableUrl.isNullOrBlank()) {
+          _uiState.update {
+            it.copy(
+              isResolvingStream = false,
+              activePlayerStream = stream.copy(
+                url = playableUrl,
+                subtitleUrl = subUrl,
+                playerType = "video",
+              ),
+              activePlayerGuestKeys = emptyMap(),
+              activePlayerAccess = "full",
+              activePlayerWatchUrl = stream.url,
+            )
+          }
+        } else {
+          _uiState.update {
+            it.copy(
+              isResolvingStream = false,
+              activeWebViewStream = stream,
+            )
+          }
+        }
+      }
+      return
+    }
+
     val isNinjaWatch = stream.playerType == "anime_ninja_vod" ||
       (stream.url.contains("anime-ninja", ignoreCase = true) && stream.url.contains("/watch/", ignoreCase = true))
     if (isNinjaWatch) {
@@ -965,6 +1032,8 @@ class AnimeHubViewModel(
                 subtitleUrl = resolved?.subtitleUrl.orEmpty(),
                 watchUrl = stream.url,
                 keyProtected = isKeyProtected,
+                m3u8Url = resolved?.m3u8Url.orEmpty(),
+                isDownloadMode = false,
               ),
             )
           }
