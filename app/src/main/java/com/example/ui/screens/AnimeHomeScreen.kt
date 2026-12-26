@@ -65,6 +65,7 @@ import com.example.ui.viewmodel.AnimeHubTab
 import com.example.ui.viewmodel.AnimeHubUiState
 import com.example.ui.viewmodel.AnimeHubViewModel
 import com.example.util.Formatters
+import kotlinx.coroutines.launch
 
 private fun parseAccentColor(hex: String?, fallback: Color = PremiumRedMid): Color {
   if (hex.isNullOrBlank()) return fallback
@@ -93,6 +94,10 @@ fun AnimeHomeScreen(
 ) {
   val state by viewModel.uiState.collectAsStateWithLifecycle()
   val extColors = LocalCardinalColors.current
+  val context = LocalContext.current
+  val scope = rememberCoroutineScope()
+  val app = remember(context) { context.applicationContext as CardinalApplication }
+  val downloadManager = app.downloadManager
   val snackbarHostState = remember { SnackbarHostState() }
   val keyboardController = LocalSoftwareKeyboardController.current
   var shareTarget by remember { mutableStateOf<SharedAnimeCard?>(null) }
@@ -109,8 +114,8 @@ fun AnimeHomeScreen(
     viewModel.clearStatusMessage()
   }
 
-  // Respect backstack order: ShareSheet -> Player -> WebView -> Detail -> Exit Home
-  BackHandler(enabled = shareTarget == null && !state.isDetailOpen && state.activePlayerStream == null && state.activeWebViewStream == null) {
+  // Respect backstack order: ShareSheet -> KeyProtectedDialog -> Player -> WebView -> Detail -> Exit Home
+  BackHandler(enabled = shareTarget == null && state.keyProtectedNinjaInfo == null && !state.isDetailOpen && state.activePlayerStream == null && state.activeWebViewStream == null) {
     onBack()
   }
 
@@ -445,6 +450,7 @@ fun AnimeHomeScreen(
         },
         onExtractAllAndCopy = { cb -> viewModel.extractAllAnimexDirsAndCallback(cb) },
         onResolveNinjaAction = { stream, cb -> viewModel.resolveNinjaStreamForAction(stream, cb) },
+        onNinjaKeyProtected = { info -> viewModel.showKeyProtectedNinjaDialog(info) },
         onShowMessage = { viewModel.showStatusMessage(it) },
       )
     }
@@ -473,6 +479,123 @@ fun AnimeHomeScreen(
           viewModel.openWebViewPlayer(stream)
         },
         onDismiss = { viewModel.closeNativePlayer() },
+      )
+    }
+
+    // Clean Cardinal dialog when Anime-Ninja HLS stream is AES-128 key-protected (never opens full website in WebView)
+    state.keyProtectedNinjaInfo?.let { info ->
+      AlertDialog(
+        onDismissRequest = { viewModel.dismissKeyProtectedNinja() },
+        containerColor = extColors.topBarBackground,
+        icon = {
+          Icon(
+            Icons.Rounded.Lock,
+            contentDescription = null,
+            tint = PremiumRedStart,
+            modifier = Modifier.size(28.dp),
+          )
+        },
+        title = {
+          Text(
+            text = if (info.keyProtected) "استریم رمزنگاری‌شده انیمه‌نینجا" else "استریم مستقیم در دسترس نبود",
+            fontWeight = FontWeight.ExtraBold,
+            color = extColors.textPrimary,
+            textAlign = TextAlign.Center,
+          )
+        },
+        text = {
+          Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+              text = if (info.keyProtected) {
+                "سرور جدید انیمه‌نینجا این قسمت را با کلید AES-128 محدود به پلیر صفحه اصلی کرده است. برای پخش یا دانلود مستقیم بدون تبلیغ، یکی از گزینه‌های زیر را انتخاب کنید:"
+              } else {
+                "لینک مستقیم این قسمت از انیمه‌نینجا دریافت نشد. می‌توانید در سایر سایت‌ها جست‌وجو کنید یا صفحه ویدیو را در مرورگر باز کنید:"
+              },
+              style = MaterialTheme.typography.bodySmall,
+              color = extColors.textSecondary,
+              lineHeight = 20.sp,
+            )
+            Button(
+              onClick = { viewModel.searchAlternativeSitesForTitle(info.animeTitle, info.watchUrl) },
+              colors = ButtonDefaults.buttonColors(containerColor = PremiumRedMid),
+              shape = RoundedCornerShape(12.dp),
+              modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("ninja_search_alternatives_btn"),
+            ) {
+              Text(
+                text = "⚡ جست‌وجو در Animster / AnimeNub / Animex",
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            OutlinedButton(
+              onClick = {
+                viewModel.dismissKeyProtectedNinja()
+                val target = if (info.watchUrl.contains("#")) info.watchUrl else "${info.watchUrl}#video"
+                runCatching {
+                  val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(target))
+                  context.startActivity(intent)
+                }.onFailure {
+                  viewModel.showStatusMessage("باز کردن مرورگر ممکن نشد.")
+                }
+              },
+              border = BorderStroke(1.dp, extColors.divider),
+              shape = RoundedCornerShape(12.dp),
+              modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("ninja_open_browser_video_btn"),
+            ) {
+              Text(
+                text = "▶ باز کردن مستقیم ویدیو در مرورگر",
+                color = extColors.textPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+              )
+            }
+            if (info.subtitleUrl.isNotBlank()) {
+              OutlinedButton(
+                onClick = {
+                  val subUrl = info.subtitleUrl
+                  val safeName = info.animeTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(40)
+                  val fileName = "${safeName}_S${info.stream.season}_E${info.stream.episode}_fa.vtt"
+                  viewModel.dismissKeyProtectedNinja()
+                  viewModel.showStatusMessage("دانلود زیرنویس فارسی آغاز شد.")
+                  scope.launch {
+                    val res = downloadManager.download(
+                      url = subUrl,
+                      suggestedFileName = fileName,
+                      category = com.example.data.media.DownloadCategory.FILE,
+                      chatTitle = info.animeTitle,
+                    )
+                    when (res) {
+                      is com.example.data.media.DownloadState.Completed -> viewModel.showStatusMessage("زیرنویس فارسی دانلود شد.")
+                      is com.example.data.media.DownloadState.Failed -> viewModel.showStatusMessage(res.message)
+                      else -> Unit
+                    }
+                  }
+                },
+                border = BorderStroke(1.dp, OnlineEmerald.copy(alpha = 0.55f)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("ninja_download_vtt_btn"),
+              ) {
+                Text(
+                  text = "💬 دانلود زیرنویس فارسی (.vtt)",
+                  color = OnlineEmerald,
+                  fontSize = 12.sp,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1,
+                )
+              }
+            }
+          }
+        },
+        confirmButton = {},
+        dismissButton = {
+          TextButton(onClick = { viewModel.dismissKeyProtectedNinja() }) {
+            Text("بستن", color = extColors.textSecondary)
+          }
+        },
       )
     }
 
@@ -646,7 +769,7 @@ private fun AnimeHubTabsRow(
   Row(
     modifier = Modifier
       .fillMaxWidth()
-      .padding(horizontal = 12.dp, vertical = 6.dp),
+      .padding(horizontal = 16.dp, vertical = 8.dp),
     horizontalArrangement = Arrangement.spacedBy(8.dp),
   ) {
     TabPill(
@@ -683,17 +806,18 @@ private fun TabPill(
     shape = RoundedCornerShape(14.dp),
     color = Color.Transparent,
     border = if (selected) null else BorderStroke(0.5.dp, extColors.divider),
-    modifier = modifier.heightIn(min = 48.dp),
+    modifier = modifier.height(44.dp),
   ) {
     Box(
       contentAlignment = Alignment.Center,
       modifier = Modifier
-        .fillMaxSize()
+        .fillMaxWidth()
+        .height(44.dp)
         .background(
           if (selected) Brush.horizontalGradient(listOf(PremiumRedStart, PremiumRedEnd))
           else Brush.horizontalGradient(listOf(surfaceColor, surfaceColor))
         )
-        .padding(horizontal = 10.dp),
+        .padding(horizontal = 12.dp),
     ) {
       Text(
         text = label,

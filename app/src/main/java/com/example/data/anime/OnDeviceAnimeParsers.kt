@@ -787,7 +787,49 @@ object OnDeviceAnimeParsers {
   // ==================== 4) F2MTV ====================
 
   private val F2MTV_CDN_RE = Regex("""abrtech\.top|dadenegar\.top|//dl\d*\.|/dl/|[?&]dl=""", RegexOption.IGNORE_CASE)
-  private val F2MTV_BAD_RE = Regex("""/profile/|\?playit=|/trailer|\.apk($|\?)|subzone\.ir|t\.me/|instagram\.com""", RegexOption.IGNORE_CASE)
+  private val F2MTV_BAD_RE = Regex(
+    """/profile/|[?&]playit=|trailer|teaser|preview|\.apk($|\?)|subzone\.ir|t\.me/|instagram\.com|kmplayer\.png""",
+    RegexOption.IGNORE_CASE,
+  )
+  private val F2MTV_TRAILER_URL_RE = Regex("""trailer|teaser|preview""", RegexOption.IGNORE_CASE)
+  private val F2MTV_TRAILER_TEXT_RE = Regex("""تریلر|تیزر|پیش‌نمایش|پیش\s*نمایش""", RegexOption.IGNORE_CASE)
+  private val F2MTV_MEDIA_EXT_RE = Regex("""\.(?:mkv|mp4|avi|mov|webm|mka|m3u8)(?:\?|$)""", RegexOption.IGNORE_CASE)
+  private val F2MTV_AUDIO_EXT_RE = Regex("""\.(?:mka|mp3|aac)(?:\?|$)""", RegexOption.IGNORE_CASE)
+  private val F2MTV_ONCLICK_URL_RE = Regex("""handleDownloadClick\(\s*['"](https?://[^'"]+)['"]""", RegexOption.IGNORE_CASE)
+  private val F2MTV_EP_PARAM_RE = Regex("""[?&]episode=(\d+)""", RegexOption.IGNORE_CASE)
+
+  internal fun isF2mTrailer(url: String, contextText: String): Boolean {
+    return F2MTV_TRAILER_URL_RE.containsMatchIn(url) || F2MTV_TRAILER_TEXT_RE.containsMatchIn(contextText)
+  }
+
+  private fun isInsideF2mTrailerContainer(el: org.jsoup.nodes.Element): Boolean {
+    var cur: org.jsoup.nodes.Element? = el
+    while (cur != null) {
+      val tag = cur.tagName().lowercase()
+      if (tag == "video") return true
+      val cls = cur.className().lowercase()
+      val id = cur.id().lowercase()
+      if (cls.contains("trailer") || id.contains("trailer") ||
+        cls.contains("entry-trailer") || cls.contains("video-trailer")
+      ) {
+        return true
+      }
+      cur = cur.parent()
+    }
+    return false
+  }
+
+  private fun extractF2mOnClickUrl(el: org.jsoup.nodes.Element): String {
+    val onclick = el.attr("onclick")
+    if (onclick.isBlank()) return ""
+    return F2MTV_ONCLICK_URL_RE.find(onclick)?.groupValues?.get(1)?.trim().orEmpty()
+  }
+
+  private fun extractF2mMetaValue(li: org.jsoup.nodes.Element, keyFa: String): String {
+    return li.select("span")
+      .firstOrNull { it.text().contains(keyFa) }
+      ?.nextElementSibling()?.text()?.trim().orEmpty()
+  }
 
   private fun parseF2mtvList(site: AnimeSiteDto, html: String, page: Int): AnimeListResult {
     val doc = Jsoup.parse(html, site.baseUrl)
@@ -856,29 +898,49 @@ object OnDeviceAnimeParsers {
     val streams = mutableListOf<AnimeStreamLink>()
     val seen = HashSet<String>()
 
-    fun recordLink(href: String, rowContext: String, qualityOverride: String = "", sectionHint: String = "") {
+    fun recordLink(
+      rawHref: String,
+      rowContext: String,
+      seasonOverride: Int = 0,
+      episodeOverride: Int = 0,
+      qualityOverride: String = "",
+      encoderOverride: String = "",
+      sizeOverride: String = "",
+      editionOverride: String = "",
+    ) {
+      val href = AnimeSiteHelpers.resolveUrl(base, rawHref)
       if (href.isBlank() || F2MTV_BAD_RE.containsMatchIn(href)) return
       if (!href.startsWith("http://", true) && !href.startsWith("https://", true)) return
+      if (isF2mTrailer(href, rowContext)) return
       if (!seen.add(href)) return
 
-      val fullCtx = "$sectionHint $rowContext $href"
-      val season = AnimeSiteHelpers.extractSeason(fullCtx, fallback = 1)
-      val episode = AnimeSiteHelpers.extractEpisode("$rowContext $href", fallback = 0)
+      val fullCtx = "$editionOverride $rowContext $href"
+      val season = if (seasonOverride > 0) seasonOverride else AnimeSiteHelpers.extractSeason(fullCtx, fallback = 1)
+      val episode = if (episodeOverride > 0) episodeOverride else AnimeSiteHelpers.extractEpisode("$rowContext $href", fallback = 0)
       val quality = if (qualityOverride.isNotBlank()) {
         AnimeSiteHelpers.extractQuality(qualityOverride, fallback = qualityOverride.trim())
       } else {
         AnimeSiteHelpers.extractQuality(fullCtx)
       }
-      val size = AnimeSiteHelpers.extractSize(rowContext)
-      val subType = AnimeSiteHelpers.extractSubType(fullCtx)
+      val size = sizeOverride.ifBlank { AnimeSiteHelpers.extractSize(rowContext) }
+      val subType = editionOverride.ifBlank { AnimeSiteHelpers.extractSubType(fullCtx) }
+      val cleanEncoder = encoderOverride.trim().takeIf {
+        it.isNotBlank() &&
+          !it.equals(quality, ignoreCase = true) &&
+          !it.equals("Film2Media", ignoreCase = true)
+      }.orEmpty()
+      val isAudioOnly = F2MTV_AUDIO_EXT_RE.containsMatchIn(href) ||
+        quality.contains("صوت دوبله", ignoreCase = true) ||
+        rowContext.contains("صوت دوبله", ignoreCase = true)
+      val isDirectFile = VIDEO_EXT_RE.containsMatchIn(href) || F2MTV_CDN_RE.containsMatchIn(href)
       val sLabel = AnimeSiteHelpers.seasonLabel(season)
       val eLabel = AnimeSiteHelpers.episodeLabel(episode)
-      val isDirectFile = VIDEO_EXT_RE.containsMatchIn(href) || F2MTV_CDN_RE.containsMatchIn(href)
 
       downloads.add(
         AnimeDownloadLink(
           label = buildString {
             append("$sLabel • $eLabel ($quality)")
+            if (cleanEncoder.isNotBlank()) append(" • $cleanEncoder")
             if (size.isNotBlank()) append(" — $size")
             if (subType.isNotBlank()) append(" • $subType")
           },
@@ -892,74 +954,214 @@ object OnDeviceAnimeParsers {
           url = href,
         )
       )
-      streams.add(
-        AnimeStreamLink(
-          label = "$sLabel • $eLabel — پخش آنلاین ($quality)",
-          quality = quality,
-          season = season,
-          seasonLabel = sLabel,
-          episode = episode,
-          episodeLabel = eLabel,
-          thumbnail = poster,
-          url = href,
-          playerType = if (isDirectFile) "video" else "web",
+      if (!isAudioOnly) {
+        streams.add(
+          AnimeStreamLink(
+            label = "$sLabel • $eLabel — پخش آنلاین ($quality)",
+            quality = quality,
+            season = season,
+            seasonLabel = sLabel,
+            episode = episode,
+            episodeLabel = eLabel,
+            thumbnail = poster,
+            url = href,
+            playerType = if (isDirectFile) "video" else "web",
+          )
         )
-      )
+      }
     }
 
-    // Layer 1: Primary Film2Media / F2MTV .download-list structure
-    for (box in doc.select(".download-list, .dl-box, .download-box, [class*=download-list], [class*=dlbox]")) {
-      val sectionTitle = box.selectFirst(".title, h2, h3, h4, summary, .head")?.text()?.trim().orEmpty()
-      val rows = box.select("li, tr, .dl-row, .item")
-      val rowIter = if (rows.isNotEmpty()) rows else listOf(box)
-      for (row in rowIter) {
-        val qLabelFromSpan = row.select("span")
-          .firstOrNull { it.text().contains("کیفیت") }
-          ?.nextElementSibling()?.text()?.trim().orEmpty()
-        val rowText = row.text()
-        for (a in row.select("a[href]")) {
-          val href = AnimeSiteHelpers.resolveUrl(base, a.attr("href"))
-          val aText = a.text().trim()
-          val hasDownloadAttr = a.hasAttr("download")
-          val looksDownload = hasDownloadAttr ||
-            VIDEO_EXT_RE.containsMatchIn(href) ||
-            F2MTV_CDN_RE.containsMatchIn(href) ||
-            aText.contains("دانلود") ||
-            aText.contains("لینک مستقیم") ||
-            aText.contains("کیفیت")
-          if (!looksDownload) continue
-          recordLink(href, "$rowText $aText", qualityOverride = qLabelFromSpan, sectionHint = sectionTitle)
+    fun detectEdition(dlList: org.jsoup.nodes.Element): String {
+      val headText = dlList.selectFirst("p.title, .title, h2, h3, h4")?.text()?.trim().orEmpty()
+      val cls = dlList.className().lowercase()
+      return when {
+        headText.contains("دوبله") || cls.contains("dubbled") || cls.contains("dub") -> "دوبله فارسی"
+        headText.contains("زیرنویس") || cls.contains("hardsub") -> "زیرنویس فارسی چسبیده"
+        headText.isNotBlank() -> AnimeSiteHelpers.extractSubType(headText)
+        else -> ""
+      }
+    }
+
+    // Layer 1: Dedicated Film2Media series structure (div.download-season -> .download-list -> li -> .series-downloaditems -> .d-flex)
+    val processedLists = HashSet<org.jsoup.nodes.Element>()
+    val seasonBlocks = doc.select("div.download-season, [class*=download-season]")
+    for ((sIdx, seasonEl) in seasonBlocks.withIndex()) {
+      if (isInsideF2mTrailerContainer(seasonEl)) continue
+      val seasonHeadText = (
+        seasonEl.children().firstOrNull {
+          it.tagName().equals("button", true) ||
+            (it.tagName().equals("a", true) && it.hasAttr("aria-controls"))
+        } ?: seasonEl.selectFirst("button[data-bs-toggle=collapse], .season-title, h2, h3, button")
+      )?.text()?.trim().orEmpty()
+      val seasonNum = AnimeSiteHelpers.extractSeason(seasonHeadText, fallback = sIdx + 1)
+
+      for (dlList in seasonEl.select(".download-list")) {
+        if (isInsideF2mTrailerContainer(dlList)) continue
+        processedLists.add(dlList)
+        val edition = detectEdition(dlList)
+
+        for (li in dlList.select("li")) {
+          if (isInsideF2mTrailerContainer(li)) continue
+          val qVal = extractF2mMetaValue(li, "کیفیت")
+          val encVal = extractF2mMetaValue(li, "انکودر")
+          val sizeVal = extractF2mMetaValue(li, "حجم")
+          val liText = li.text()
+          var foundInLi = false
+
+          val seriesItemsBox = li.selectFirst(".series-downloaditems")
+          if (seriesItemsBox != null) {
+            val flexRows = seriesItemsBox.select(".d-flex")
+            for (row in flexRows) {
+              if (isInsideF2mTrailerContainer(row)) continue
+              var fallbackEp = 0
+              val loginLink = row.selectFirst("a.require-login[href]")
+              if (loginLink != null) {
+                val epRaw = F2MTV_EP_PARAM_RE.find(loginLink.attr("href"))?.groupValues?.get(1)?.toIntOrNull()
+                if (epRaw != null && epRaw >= 0) fallbackEp = epRaw + 1
+              }
+              val rowText = row.text()
+              for (a in row.select("a")) {
+                if (a.hasClass("require-login")) continue
+                val rawHrefAttr = a.attr("href").trim()
+                val candidateUrl = if (rawHrefAttr.isBlank() || rawHrefAttr == "#" || rawHrefAttr.startsWith("javascript:", true)) {
+                  extractF2mOnClickUrl(a)
+                } else {
+                  rawHrefAttr
+                }
+                if (candidateUrl.isBlank()) continue
+                val isMedia = F2MTV_MEDIA_EXT_RE.containsMatchIn(candidateUrl) || F2MTV_CDN_RE.containsMatchIn(candidateUrl)
+                if (!isMedia) continue
+                val resolvedCandidate = AnimeSiteHelpers.resolveUrl(base, candidateUrl)
+                val epNum = AnimeSiteHelpers.extractEpisode("$rowText ${a.text()} $resolvedCandidate", fallback = fallbackEp)
+                recordLink(
+                  rawHref = candidateUrl,
+                  rowContext = "$seasonHeadText $rowText ${a.text()}",
+                  seasonOverride = seasonNum,
+                  episodeOverride = epNum,
+                  qualityOverride = qVal,
+                  encoderOverride = encVal,
+                  sizeOverride = sizeVal,
+                  editionOverride = edition,
+                )
+                foundInLi = true
+              }
+            }
+          } else {
+            for (a in li.select("a")) {
+              if (a.hasClass("require-login") || isInsideF2mTrailerContainer(a)) continue
+              val rawHrefAttr = a.attr("href").trim()
+              val candidateUrl = if (rawHrefAttr.isBlank() || rawHrefAttr == "#" || rawHrefAttr.startsWith("javascript:", true)) {
+                extractF2mOnClickUrl(a)
+              } else {
+                rawHrefAttr
+              }
+              if (candidateUrl.isBlank()) continue
+              val isMedia = F2MTV_MEDIA_EXT_RE.containsMatchIn(candidateUrl) || F2MTV_CDN_RE.containsMatchIn(candidateUrl) || a.hasAttr("download")
+              if (!isMedia) continue
+              recordLink(
+                rawHref = candidateUrl,
+                rowContext = "$seasonHeadText $liText ${a.text()}",
+                seasonOverride = seasonNum,
+                qualityOverride = qVal,
+                encoderOverride = encVal,
+                sizeOverride = sizeVal,
+                editionOverride = edition,
+              )
+              foundInLi = true
+            }
+          }
+
+          if (!foundInLi) {
+            val textarea = li.selectFirst("label.bulkcopy_series textarea, textarea")
+            val bulkText = textarea?.text().orEmpty().ifBlank { textarea?.`val`().orEmpty() }
+            if (bulkText.isNotBlank()) {
+              bulkText.lineSequence().map { it.trim() }.filter { it.startsWith("http", true) }.forEachIndexed { idx, lineUrl ->
+                val epNum = AnimeSiteHelpers.extractEpisode(lineUrl, fallback = idx + 1)
+                recordLink(
+                  rawHref = lineUrl,
+                  rowContext = "$seasonHeadText $edition $lineUrl",
+                  seasonOverride = seasonNum,
+                  episodeOverride = epNum,
+                  qualityOverride = qVal,
+                  encoderOverride = encVal,
+                  sizeOverride = sizeVal,
+                  editionOverride = edition,
+                )
+              }
+            }
+          }
         }
       }
     }
 
-    // Layer 2: Broad page scan (a[download], CDN hosts, direct links, data-* attributes)
-    for (el in doc.select("a[href], [data-url], [data-href], [data-link]")) {
-      val rawHref = el.attr("href").ifBlank { null }
-        ?: el.attr("data-url").ifBlank { null }
-        ?: el.attr("data-href").ifBlank { null }
-        ?: el.attr("data-link").orEmpty()
-      val href = AnimeSiteHelpers.resolveUrl(base, rawHref)
-      if (href.isBlank() || F2MTV_BAD_RE.containsMatchIn(href)) continue
-      val elText = el.text().trim()
-      val matches = el.hasAttr("download") ||
-        VIDEO_EXT_RE.containsMatchIn(href) ||
-        F2MTV_CDN_RE.containsMatchIn(href) ||
-        elText.contains("لینک مستقیم") ||
-        elText.contains("دانلود قسمت") ||
-        elText.contains("دانلود با کیفیت")
-      if (!matches) continue
-      val rowContext = (el.closest("li, tr, .dl-row, .item, div")?.text().orEmpty() + " " + elText)
-      recordLink(href, rowContext)
+    // Layer 2: Movies & standalone .download-list blocks outside .download-season
+    for (dlList in doc.select(".download-list, .dl-box, .download-box, [class*=download-list], [class*=dlbox]")) {
+      if (dlList in processedLists || isInsideF2mTrailerContainer(dlList)) continue
+      val edition = detectEdition(dlList)
+      val rows = dlList.select("li, tr, .dl-row, .item")
+      val rowIter = if (rows.isNotEmpty()) rows else listOf(dlList)
+      for (row in rowIter) {
+        if (isInsideF2mTrailerContainer(row)) continue
+        val qVal = extractF2mMetaValue(row, "کیفیت")
+        val encVal = extractF2mMetaValue(row, "انکودر")
+        val sizeVal = extractF2mMetaValue(row, "حجم")
+        val rowText = row.text()
+        for (a in row.select("a")) {
+          if (a.hasClass("require-login") || isInsideF2mTrailerContainer(a)) continue
+          val rawHrefAttr = a.attr("href").trim()
+          val candidateUrl = if (rawHrefAttr.isBlank() || rawHrefAttr == "#" || rawHrefAttr.startsWith("javascript:", true)) {
+            extractF2mOnClickUrl(a)
+          } else {
+            rawHrefAttr
+          }
+          if (candidateUrl.isBlank()) continue
+          val aText = a.text().trim()
+          val isMedia = a.hasAttr("download") ||
+            F2MTV_MEDIA_EXT_RE.containsMatchIn(candidateUrl) ||
+            F2MTV_CDN_RE.containsMatchIn(candidateUrl) ||
+            aText.contains("دانلود") ||
+            aText.contains("لینک مستقیم")
+          if (!isMedia) continue
+          recordLink(
+            rawHref = candidateUrl,
+            rowContext = "$edition $rowText $aText",
+            qualityOverride = qVal,
+            encoderOverride = encVal,
+            sizeOverride = sizeVal,
+            editionOverride = edition,
+          )
+        }
+      }
     }
 
-    // Layer 3: Raw HTML / Script fallback
-    if (downloads.isEmpty() && streams.isEmpty()) {
-      val unescaped = html.replace("\\/", "/")
-      (M3U8_IN_HTML_RE.findAll(unescaped) + MP4_IN_HTML_RE.findAll(unescaped)).take(30).forEach { m ->
-        val found = AnimeSiteHelpers.fixDoubleSlash(m.value)
-        recordLink(found, found)
+    // Layer 3: Safe non-trailer fallback ONLY when structured extraction returned nothing
+    if (downloads.isEmpty()) {
+      for (el in doc.select("a[href], [data-url], [data-href], [data-link], [onclick*=handleDownloadClick]")) {
+        if (el.hasClass("require-login") || isInsideF2mTrailerContainer(el)) continue
+        val rawHref = el.attr("href").trim().takeIf { it.isNotBlank() && it != "#" && !it.startsWith("javascript:", true) }
+          ?: extractF2mOnClickUrl(el).takeIf { it.isNotBlank() }
+          ?: el.attr("data-url").ifBlank { null }
+          ?: el.attr("data-href").ifBlank { null }
+          ?: el.attr("data-link").orEmpty()
+        if (rawHref.isBlank()) continue
+        val elText = el.text().trim()
+        val matches = el.hasAttr("download") ||
+          F2MTV_MEDIA_EXT_RE.containsMatchIn(rawHref) ||
+          F2MTV_CDN_RE.containsMatchIn(rawHref)
+        if (!matches) continue
+        val rowContext = (el.closest("li, tr, .dl-row, .item, div")?.text().orEmpty() + " " + elText)
+        recordLink(rawHref, rowContext)
       }
+    }
+
+    // Layer 4: Clear notice if page requires login (never emit trailers!)
+    val hasRequireLogin = doc.selectFirst("a.require-login") != null ||
+      html.contains("require-login", ignoreCase = true) ||
+      html.contains("ورود / ثبت‌نام")
+    val notice = if (downloads.isEmpty() && hasRequireLogin) {
+      "لینک‌های دانلود این عنوان در F2MTV ممکن است نیازمند ورود به حساب کاربری در سایت مبدا باشند — برای بررسی صفحه اصلی منبع را باز کنید."
+    } else {
+      ""
     }
 
     return AnimeDetailResult(
@@ -972,6 +1174,7 @@ object OnDeviceAnimeParsers {
       year = AnimeSiteHelpers.extractYear(title),
       rating = AnimeSiteHelpers.cleanValidRating(AnimeSiteHelpers.extractRating(doc.text())),
       genres = genres,
+      notice = notice,
       downloads = downloads.sortedWith(compareBy<AnimeDownloadLink> { it.season }.thenBy { it.episode }),
       streams = streams.sortedWith(compareBy<AnimeStreamLink> { it.season }.thenBy { it.episode }),
       seasons = AnimeSiteHelpers.buildSeasonBuckets(downloads, streams),

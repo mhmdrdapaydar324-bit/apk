@@ -210,6 +210,7 @@ object AnimeSiteHelpers {
     "s1.anilist.co",
     "vod.ninjaotaku.com",
     "vod2.anime-ninja.org",
+    "vod.anime-ninja.com",
   )
 
   private val PHOTON_SHARD_RE = Regex(

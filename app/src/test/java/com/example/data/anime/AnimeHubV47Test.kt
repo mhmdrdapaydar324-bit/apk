@@ -31,8 +31,8 @@ class AnimeHubV47Test {
           <div class="download-list">
             <a href="https://dl1.abrtech.top/series/Test.S01E01.1080p.mkv">قسمت 1 کیفیت 1080p</a>
             <a href="https://dl1.dadenegar.top/series/Test.S01E02.720p.mp4" download>قسمت 2 کیفیت 720p</a>
+            <a href="https://cdn.abrtech.top/series/Test.S01E03.1080p.mp4" download>دانلود قسمت 3</a>
           </div>
-          <a href="https://cdn.abrtech.top/series/Test.S01E03.1080p.mp4" download>دانلود قسمت 3</a>
         </body>
       </html>
     """.trimIndent()

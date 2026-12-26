@@ -103,9 +103,11 @@ fun AnimeVideoPlayerDialog(
       .build()
 
     val effectiveReferer = when {
-      refererUrl.isNotBlank() -> refererUrl.trimEnd('/') + "/"
-      streamUrl.contains("anime-ninja", ignoreCase = true) ||
+      streamUrl.contains("vod.anime-ninja.com", ignoreCase = true) ||
+        streamUrl.contains("vod2.anime-ninja.org", ignoreCase = true) ||
+        streamUrl.contains("anime-ninja", ignoreCase = true) ||
         streamUrl.contains("ninjaotaku", ignoreCase = true) -> "https://www.anime-ninja.com/"
+      refererUrl.isNotBlank() -> refererUrl.trimEnd('/') + "/"
       else -> ""
     }
     val effectiveOrigin = if (effectiveReferer.isNotBlank()) effectiveReferer.trimEnd('/') else ""

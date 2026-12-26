@@ -64,8 +64,17 @@ data class AnimeHubUiState(
   val extractingDirUrls: Set<String> = emptySet(),
   val activePlayerStream: AnimeStreamLink? = null,
   val activeWebViewStream: AnimeStreamLink? = null,
+  val keyProtectedNinjaInfo: KeyProtectedNinjaInfo? = null,
   val isResolvingStream: Boolean = false,
   val statusMessage: String? = null,
+)
+
+data class KeyProtectedNinjaInfo(
+  val stream: AnimeStreamLink,
+  val animeTitle: String,
+  val subtitleUrl: String,
+  val watchUrl: String,
+  val keyProtected: Boolean,
 )
 
 class AnimeHubViewModel(
@@ -772,7 +781,8 @@ class AnimeHubViewModel(
         val resolved = OnDeviceAnimeEngine.resolveAnimeNinjaStream(stream.url)
         val playableUrl = resolved?.directMp4Url?.takeIf { it.isNotBlank() }
           ?: resolved?.m3u8Url?.takeIf { it.isNotBlank() }
-        if (!playableUrl.isNullOrBlank()) {
+        val isKeyProtected = resolved?.keyProtected == true
+        if (!playableUrl.isNullOrBlank() && !isKeyProtected) {
           _uiState.update {
             it.copy(
               isResolvingStream = false,
@@ -784,11 +794,18 @@ class AnimeHubViewModel(
             )
           }
         } else {
+          val fallbackTitle = _uiState.value.selectedDetail?.title?.ifBlank { null }
+            ?: _uiState.value.detailFallbackTitle.ifBlank { stream.label }
           _uiState.update {
             it.copy(
               isResolvingStream = false,
-              activeWebViewStream = stream,
-              statusMessage = "پخش مستقیم در دسترس نبود؛ در مرورگر داخلی باز شد.",
+              keyProtectedNinjaInfo = KeyProtectedNinjaInfo(
+                stream = stream,
+                animeTitle = fallbackTitle,
+                subtitleUrl = resolved?.subtitleUrl.orEmpty(),
+                watchUrl = stream.url,
+                keyProtected = isKeyProtected,
+              ),
             )
           }
         }
@@ -796,6 +813,39 @@ class AnimeHubViewModel(
       return
     }
     _uiState.update { it.copy(activePlayerStream = stream) }
+  }
+
+  fun dismissKeyProtectedNinja() {
+    _uiState.update { it.copy(keyProtectedNinjaInfo = null) }
+  }
+
+  fun showKeyProtectedNinjaDialog(info: KeyProtectedNinjaInfo) {
+    _uiState.update { it.copy(keyProtectedNinjaInfo = info) }
+  }
+
+  fun searchAlternativeSitesForTitle(rawTitle: String, watchUrl: String = "") {
+    val slugQuery = runCatching {
+      val path = android.net.Uri.parse(watchUrl).path.orEmpty()
+      val seg = path.split('/').filter { it.isNotBlank() }.firstOrNull { !it.equals("watch", true) && !it.equals("anime", true) && !it.all(Char::isDigit) }.orEmpty()
+      seg.replace('-', ' ').trim()
+    }.getOrDefault("")
+    val cleaned = rawTitle
+      .replace(Regex("""\(.*?\)"""), " ")
+      .replace(Regex("""[•|—–].*$"""), " ")
+      .trim()
+      .ifBlank { slugQuery }
+    _uiState.update {
+      it.copy(
+        keyProtectedNinjaInfo = null,
+        isDetailOpen = false,
+        selectedDetail = null,
+        searchAllSites = true,
+        activeTab = AnimeHubTab.BROWSE,
+      )
+    }
+    if (cleaned.length >= 2) {
+      submitSearch(cleaned, page = 1)
+    }
   }
 
   fun closeNativePlayer() {

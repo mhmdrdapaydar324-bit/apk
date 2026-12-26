@@ -21,6 +21,7 @@ data class ResolvedNinjaStream(
   val m3u8Url: String,
   val subtitleUrl: String = "",
   val directMp4Url: String = "",
+  val keyProtected: Boolean = false,
 )
 
 /**
@@ -224,8 +225,8 @@ object OnDeviceAnimeEngine {
     OnDeviceAnimeParsers.parseAnimexDirectory(dirUrl, html, fallbackSeason, fallbackQuality)
   }
 
-  private val NINJA_VOD_M3U8_RE = Regex(
-    """https?://vod2\.anime-ninja\.org/[^\s"'<>\\]+?\.m3u8(?:\?[^\s"'<>\\]*)?""",
+  internal val NINJA_VOD_M3U8_RE = Regex(
+    """https?://vod\d*\.anime-ninja\.(?:com|org)/[^\s"'<>\\]+?\.m3u8(?:\?[^\s"'<>\\]*)?""",
     RegexOption.IGNORE_CASE,
   )
   private val GENERIC_M3U8_RE = Regex(
@@ -240,6 +241,21 @@ object OnDeviceAnimeEngine {
     """https?://[^\s"'<>\\]+?\.vtt(?:\?[^\s"'<>\\]*)?""",
     RegexOption.IGNORE_CASE,
   )
+
+  private suspend fun checkNinjaHlsKeyProtected(m3u8Url: String): Boolean {
+    if (m3u8Url.isBlank()) return false
+    val ninjaReferer = "https://www.anime-ninja.com/"
+    val master = fetchHtml(m3u8Url, referer = ninjaReferer).getOrNull() ?: return false
+    if (master.contains("animeninja-key://", ignoreCase = true)) return true
+    val firstVariantLine = master.lineSequence()
+      .map { it.trim() }
+      .firstOrNull { it.isNotEmpty() && !it.startsWith("#") && it.contains(".m3u8", ignoreCase = true) }
+      ?: return false
+    val variantUrl = AnimeSiteHelpers.resolveUrl(m3u8Url, firstVariantLine)
+    if (variantUrl.isBlank() || variantUrl == m3u8Url) return false
+    val variant = fetchHtml(variantUrl, referer = ninjaReferer).getOrNull() ?: return false
+    return variant.contains("animeninja-key://", ignoreCase = true)
+  }
 
   suspend fun resolveAnimeNinjaStream(watchUrl: String): ResolvedNinjaStream? = withContext(Dispatchers.IO) {
     val cleanUrl = watchUrl.trim()
@@ -271,10 +287,17 @@ object OnDeviceAnimeEngine {
           !it.contains("storyboard", true)
       }
       .orEmpty()
+    val fixedM3u8 = m3u8?.let { AnimeSiteHelpers.fixDoubleSlash(it) }.orEmpty()
+    val isKeyProtected = if (directMp4.isBlank() && fixedM3u8.isNotBlank()) {
+      checkNinjaHlsKeyProtected(fixedM3u8)
+    } else {
+      false
+    }
     ResolvedNinjaStream(
-      m3u8Url = m3u8?.let { AnimeSiteHelpers.fixDoubleSlash(it) }.orEmpty(),
+      m3u8Url = fixedM3u8,
       subtitleUrl = if (vtt.isNotBlank()) AnimeSiteHelpers.fixDoubleSlash(vtt) else "",
       directMp4Url = if (directMp4.isNotBlank()) AnimeSiteHelpers.fixDoubleSlash(directMp4) else "",
+      keyProtected = isKeyProtected,
     )
   }
 

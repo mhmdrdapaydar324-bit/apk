@@ -71,6 +71,7 @@ fun AnimeDetailOverlay(
   onShare: (AnimeDetailResult) -> Unit,
   onExtractAllAndCopy: ((List<String>) -> Unit) -> Unit,
   onResolveNinjaAction: (AnimeStreamLink, (com.example.data.anime.ResolvedNinjaStream?) -> Unit) -> Unit,
+  onNinjaKeyProtected: (com.example.ui.viewmodel.KeyProtectedNinjaInfo) -> Unit,
   onShowMessage: (String) -> Unit,
 ) {
   BackHandler(onBack = onBack)
@@ -795,8 +796,16 @@ fun AnimeDetailOverlay(
                 onResolveNinjaAction(stream) { resolved ->
                   val directUrl = resolved?.directMp4Url?.takeIf { it.isNotBlank() }
                     ?: resolved?.m3u8Url?.takeIf { it.isNotBlank() }
-                  if (directUrl.isNullOrBlank()) {
-                    onShowMessage("لینک مستقیم این قسمت دریافت نشد.")
+                  if (directUrl.isNullOrBlank() || resolved?.keyProtected == true) {
+                    onNinjaKeyProtected(
+                      com.example.ui.viewmodel.KeyProtectedNinjaInfo(
+                        stream = stream,
+                        animeTitle = heroTitle.ifBlank { stream.label },
+                        subtitleUrl = resolved?.subtitleUrl.orEmpty(),
+                        watchUrl = stream.url,
+                        keyProtected = resolved?.keyProtected == true,
+                      )
+                    )
                   } else {
                     clipboard.setText(AnnotatedString(directUrl))
                     if (directUrl.contains(".mp4", ignoreCase = true) && !directUrl.contains(".m3u8", ignoreCase = true)) {
