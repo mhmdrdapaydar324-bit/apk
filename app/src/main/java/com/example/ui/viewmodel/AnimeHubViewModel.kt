@@ -63,6 +63,9 @@ data class AnimeHubUiState(
   val selectedQualityFilter: String = "all",
   val extractingDirUrls: Set<String> = emptySet(),
   val activePlayerStream: AnimeStreamLink? = null,
+  val activePlayerGuestKeys: Map<Int, ByteArray> = emptyMap(),
+  val activePlayerAccess: String = "full",
+  val activePlayerWatchUrl: String = "",
   val activeWebViewStream: AnimeStreamLink? = null,
   val keyProtectedNinjaInfo: KeyProtectedNinjaInfo? = null,
   val isResolvingStream: Boolean = false,
@@ -87,9 +90,90 @@ class AnimeHubViewModel(
   private var listJob: Job? = null
   private var detailJob: Job? = null
   private var bootJob: Job? = null
+  private var listReqSeq: Long = 0L
+  private var detailReqSeq: Long = 0L
+  private var lastMetaSyncMs: Long = 0L
+  private var bootFinished: Boolean = false
 
   init {
     boot()
+  }
+
+  companion object {
+    private const val META_CACHE_TTL_MS = 5L * 60L * 1000L
+
+    private val MIRROR_FAMILY_PATTERNS: List<Pair<Regex, String>> = listOf(
+      Regex("""(?:f2mtv|f2mn|f2medi|f2mb|myf2ms|my-f2m|f2mhd|film2med|film2media|myf2mi|tejaratban|mihanafzar|fardabin|kovir|dadenegar)""", RegexOption.IGNORE_CASE) to "f2mtv",
+      Regex("""(?:anime-ninja|ninjaotaku)""", RegexOption.IGNORE_CASE) to "anime_ninja",
+      Regex("""animster""", RegexOption.IGNORE_CASE) to "animster",
+      Regex("""animenub""", RegexOption.IGNORE_CASE) to "animenub",
+      Regex("""animex""", RegexOption.IGNORE_CASE) to "animex",
+      Regex("""zardfilm""", RegexOption.IGNORE_CASE) to "zardfilm",
+      Regex("""hexdl""", RegexOption.IGNORE_CASE) to "hexdl",
+    )
+
+    private fun extractHost(rawUrl: String): String {
+      return runCatching {
+        java.net.URI(rawUrl.trim()).host.orEmpty().lowercase().removePrefix("www.")
+      }.getOrDefault("")
+    }
+
+    private fun extractOrigin(rawUrl: String): String {
+      return runCatching {
+        val u = java.net.URI(rawUrl.trim())
+        if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) "${u.scheme}://${u.host}" else ""
+      }.getOrDefault("")
+    }
+
+    internal fun inferSiteKeyFromHost(host: String): String {
+      if (host.isBlank()) return ""
+      for ((re, key) in MIRROR_FAMILY_PATTERNS) {
+        if (re.containsMatchIn(host)) return key
+      }
+      return ""
+    }
+
+    /**
+     * 4-step resilient site resolver so shared anime cards (including mirror domains
+     * or different casing from web) NEVER silently drop when tapped in chat.
+     */
+    fun resolveSiteForCard(
+      sites: List<AnimeSiteDto>,
+      siteKey: String,
+      url: String,
+      siteName: String = "",
+    ): AnimeSiteDto {
+      val cleanKey = siteKey.trim()
+      // 1. Exact case-insensitive siteKey match
+      if (cleanKey.isNotBlank()) {
+        sites.firstOrNull { it.siteKey.equals(cleanKey, ignoreCase = true) }?.let { return it }
+      }
+      val urlHost = extractHost(url)
+      // 2. Hostname match (ignoring leading www.)
+      if (urlHost.isNotBlank()) {
+        sites.firstOrNull { extractHost(it.baseUrl) == urlHost }?.let { return it }
+      }
+      // 3. Mirror/family hostname match
+      val inferredKey = inferSiteKeyFromHost(urlHost)
+      if (inferredKey.isNotBlank()) {
+        sites.firstOrNull { it.siteKey.equals(inferredKey, ignoreCase = true) }?.let { return it }
+      }
+      // 4. Last-resort synthetic AnimeSiteDto built from the card URL
+      val origin = extractOrigin(url).ifBlank { url.trimEnd('/') }
+      return AnimeSiteDto(
+        id = -1,
+        siteKey = inferredKey.ifBlank { cleanKey.ifBlank { "custom" } },
+        name = siteName.ifBlank { urlHost.ifBlank { "منبع انیمه" } },
+        domain = urlHost,
+        baseUrl = origin,
+      )
+    }
+
+    internal fun shouldWaitForPendingSharedCard(state: AnimeHubUiState, bootFinished: Boolean): Boolean {
+      if (state.isCheckingAccess) return true
+      if (state.hasAccess && state.sites.isEmpty() && !bootFinished) return true
+      return false
+    }
   }
 
   private fun isRedBadgeDenied(err: ApiResult.Error): Boolean =
@@ -117,6 +201,17 @@ class AnimeHubViewModel(
   }
 
   fun boot(forceRefresh: Boolean = false) {
+    val cur = _uiState.value
+    if (!forceRefresh &&
+      cur.hasAccess &&
+      cur.sites.isNotEmpty() &&
+      lastMetaSyncMs > 0L &&
+      System.currentTimeMillis() - lastMetaSyncMs < META_CACHE_TTL_MS
+    ) {
+      if (cur.isCheckingAccess) _uiState.update { it.copy(isCheckingAccess = false) }
+      consumePendingSharedAnime()
+      return
+    }
     bootJob?.cancel()
     bootJob = viewModelScope.launch {
       if (forceRefresh) OnDeviceAnimeEngine.clearCache()
@@ -130,6 +225,7 @@ class AnimeHubViewModel(
       // ONLY lightweight server calls: anime/access, anime/sites, anime/bookmarks
       when (val accessRes = repo.getAnimeAccess()) {
         is ApiResult.Error -> {
+          bootFinished = true
           if (isRedBadgeDenied(accessRes)) handleRedBadgeDenied(accessRes)
           else _uiState.update {
             it.copy(
@@ -147,6 +243,7 @@ class AnimeHubViewModel(
             if (access.redBadgeRemainingDays > 0) access.redBadgeRemainingDays
             else Formatters.formatRemainingDays(access.redBadgeExpiresAt) ?: 0
           if (!allowed) {
+            bootFinished = true
             _uiState.update {
               it.copy(
                 isCheckingAccess = false,
@@ -181,18 +278,23 @@ class AnimeHubViewModel(
               )
             }
           } else if (bookmarksRes is ApiResult.Error && isRedBadgeDenied(bookmarksRes)) {
+            bootFinished = true
             handleRedBadgeDenied(bookmarksRes)
             return@launch
           }
 
           when (sitesRes) {
             is ApiResult.Error -> {
+              bootFinished = true
               if (isRedBadgeDenied(sitesRes)) handleRedBadgeDenied(sitesRes)
-              else _uiState.update {
-                it.copy(
-                  isCheckingAccess = false,
-                  errorMessage = sitesRes.message,
-                )
+              else {
+                _uiState.update {
+                  it.copy(
+                    isCheckingAccess = false,
+                    errorMessage = sitesRes.message,
+                  )
+                }
+                consumePendingSharedAnime()
               }
             }
             is ApiResult.Success -> {
@@ -206,6 +308,8 @@ class AnimeHubViewModel(
               val updatedDays =
                 if (sitesRes.data.redBadgeRemainingDays > 0) sitesRes.data.redBadgeRemainingDays
                 else days
+              lastMetaSyncMs = System.currentTimeMillis()
+              bootFinished = true
               _uiState.update {
                 it.copy(
                   isCheckingAccess = false,
@@ -215,6 +319,8 @@ class AnimeHubViewModel(
                   expiresAt = sitesRes.data.redBadgeExpiresAt ?: it.expiresAt,
                 )
               }
+              // Immediately open any pending shared anime card now that sites are ready!
+              consumePendingSharedAnime()
               val siteObj = filteredSites.firstOrNull { it.siteKey == nextKey }
               if (siteObj != null) {
                 loadSiteContent(siteObj, genreKey = "all", page = 1, mode = AnimeBrowseMode.SHOWCASE, forceRefresh = forceRefresh)
@@ -324,6 +430,7 @@ class AnimeHubViewModel(
       return
     }
     listJob?.cancel()
+    val reqId = ++listReqSeq
     _uiState.update {
       it.copy(
         activeTab = AnimeHubTab.BROWSE,
@@ -346,6 +453,7 @@ class AnimeHubViewModel(
           val siteObj = currentSite() ?: return@launch
           OnDeviceAnimeEngine.searchSite(siteObj, q, page)
         }
+      if (reqId != listReqSeq) return@launch
       val bookmarked = _uiState.value.bookmarkedUrls
       val mapped = res.items.map { it.copy(isBookmarked = it.url in bookmarked) }
       _uiState.update {
@@ -414,6 +522,7 @@ class AnimeHubViewModel(
     forceRefresh: Boolean = false,
   ) {
     listJob?.cancel()
+    val reqId = ++listReqSeq
     _uiState.update {
       it.copy(
         isLoadingItems = true,
@@ -424,6 +533,7 @@ class AnimeHubViewModel(
     }
     listJob = viewModelScope.launch {
       val mainRes = OnDeviceAnimeEngine.fetchList(site, page, genreKey, forceRefresh)
+      if (reqId != listReqSeq) return@launch
       val popularList =
         if (mode == AnimeBrowseMode.SHOWCASE && page == 1 && genreKey == "all") {
           val popGenre = if (site.siteKey.equals("anime_ninja", true)) "popular" else "action"
@@ -432,6 +542,7 @@ class AnimeHubViewModel(
         } else {
           emptyList()
         }
+      if (reqId != listReqSeq) return@launch
       val bookmarked = _uiState.value.bookmarkedUrls
       val mappedMain = mainRes.items.map { it.copy(isBookmarked = it.url in bookmarked) }
       val mappedPop = popularList.map { it.copy(isBookmarked = it.url in bookmarked) }
@@ -572,13 +683,16 @@ class AnimeHubViewModel(
     fallbackTitle: String = "",
     fallbackPoster: String? = null,
     forceRefresh: Boolean = false,
+    siteOverride: AnimeSiteDto? = null,
   ) {
-    val siteObj = currentSite(siteKey) ?: return
+    if (url.isBlank()) return
+    val siteObj = siteOverride ?: resolveSiteForCard(_uiState.value.sites, siteKey, url)
     detailJob?.cancel()
+    val reqId = ++detailReqSeq
     _uiState.update {
       it.copy(
         isDetailOpen = true,
-        detailSiteKey = siteKey,
+        detailSiteKey = siteObj.siteKey,
         detailUrl = url,
         detailFallbackTitle = fallbackTitle,
         detailFallbackPoster = fallbackPoster,
@@ -590,14 +704,28 @@ class AnimeHubViewModel(
     }
     detailJob = viewModelScope.launch {
       val res = OnDeviceAnimeEngine.fetchDetail(siteObj, url, forceRefresh)
+      if (reqId != detailReqSeq) return@launch
       res.fold(
         onSuccess = { detail ->
           val isBm = detail.url in _uiState.value.bookmarkedUrls
           val firstSeason = detail.seasons.firstOrNull()?.season ?: 1
+          // Preserve portrait list poster for Anime-Ninja when detail og:image is a wide /banner/ image
+          val effectivePoster = if (
+            detail.siteKey.equals("anime_ninja", ignoreCase = true) &&
+            detail.poster.contains("/banner/", ignoreCase = true) &&
+            !fallbackPoster.isNullOrBlank()
+          ) {
+            fallbackPoster
+          } else {
+            detail.poster.ifBlank { fallbackPoster.orEmpty() }
+          }
           _uiState.update {
             it.copy(
               isLoadingDetail = false,
-              selectedDetail = detail.copy(isBookmarked = isBm),
+              selectedDetail = detail.copy(
+                poster = effectivePoster,
+                isBookmarked = isBm,
+              ),
               selectedSeason = firstSeason,
               detailError = null,
             )
@@ -732,27 +860,52 @@ class AnimeHubViewModel(
   }
 
   fun consumePendingSharedAnime() {
+    val state = _uiState.value
     val pending = com.example.data.anime.AnimeShareCodec.pendingSharedAnimeToOpen ?: return
+    if (shouldWaitForPendingSharedCard(state, bootFinished)) return
+    // Atomically pop only when ready to resolve & open
     com.example.data.anime.AnimeShareCodec.pendingSharedAnimeToOpen = null
-    if (pending.siteKey.isNotBlank() && pending.url.isNotBlank()) {
-      openDetail(
-        siteKey = pending.siteKey,
-        url = pending.url,
-        fallbackTitle = pending.title,
-        fallbackPoster = pending.poster,
+    if (pending.url.isBlank()) return
+    val resolvedSite = resolveSiteForCard(
+      sites = state.sites,
+      siteKey = pending.siteKey,
+      url = pending.url,
+      siteName = pending.siteName,
+    )
+    _uiState.update { cur ->
+      val hasInSites = cur.sites.any { it.siteKey == resolvedSite.siteKey }
+      cur.copy(
+        activeTab = AnimeHubTab.BROWSE,
+        selectedSiteKey = if (hasInSites) resolvedSite.siteKey else cur.selectedSiteKey,
       )
     }
+    openDetail(
+      siteKey = resolvedSite.siteKey,
+      url = pending.url,
+      fallbackTitle = pending.title,
+      fallbackPoster = pending.poster,
+      siteOverride = resolvedSite,
+    )
   }
 
   fun refreshDetail() {
     val s = _uiState.value
-    if (s.detailSiteKey.isNotBlank() && s.detailUrl.isNotBlank()) {
-      openDetail(s.detailSiteKey, s.detailUrl, s.selectedDetail?.title ?: s.detailFallbackTitle, s.selectedDetail?.poster ?: s.detailFallbackPoster, forceRefresh = true)
+    if (s.detailUrl.isNotBlank()) {
+      openDetail(
+        siteKey = s.detailSiteKey,
+        url = s.detailUrl,
+        fallbackTitle = s.selectedDetail?.title ?: s.detailFallbackTitle,
+        fallbackPoster = s.selectedDetail?.poster ?: s.detailFallbackPoster,
+        forceRefresh = true,
+      )
     }
   }
 
   fun closeDetail() {
     detailJob?.cancel()
+    detailReqSeq++
+    val shouldLoadBg = _uiState.value.items.isEmpty() && !_uiState.value.isLoadingItems
+    val bgSite = currentSite()
     _uiState.update {
       it.copy(
         isDetailOpen = false,
@@ -761,6 +914,9 @@ class AnimeHubViewModel(
         selectedDetail = null,
         selectedQualityFilter = "all",
       )
+    }
+    if (shouldLoadBg && bgSite != null) {
+      loadSiteContent(bgSite, _uiState.value.selectedGenreKey, page = 1, mode = _uiState.value.browseMode)
     }
   }
 
@@ -782,7 +938,8 @@ class AnimeHubViewModel(
         val playableUrl = resolved?.directMp4Url?.takeIf { it.isNotBlank() }
           ?: resolved?.m3u8Url?.takeIf { it.isNotBlank() }
         val isKeyProtected = resolved?.keyProtected == true
-        if (!playableUrl.isNullOrBlank() && !isKeyProtected) {
+        val hasGuestKeys = resolved?.guestKeyBytes?.isNotEmpty() == true
+        if (!playableUrl.isNullOrBlank() && (!isKeyProtected || hasGuestKeys)) {
           _uiState.update {
             it.copy(
               isResolvingStream = false,
@@ -791,6 +948,9 @@ class AnimeHubViewModel(
                 subtitleUrl = resolved?.subtitleUrl.orEmpty(),
                 playerType = "video",
               ),
+              activePlayerGuestKeys = resolved?.guestKeyBytes.orEmpty(),
+              activePlayerAccess = resolved?.playbackAccess ?: "full",
+              activePlayerWatchUrl = stream.url,
             )
           }
         } else {
@@ -812,7 +972,14 @@ class AnimeHubViewModel(
       }
       return
     }
-    _uiState.update { it.copy(activePlayerStream = stream) }
+    _uiState.update {
+      it.copy(
+        activePlayerStream = stream,
+        activePlayerGuestKeys = emptyMap(),
+        activePlayerAccess = "full",
+        activePlayerWatchUrl = "",
+      )
+    }
   }
 
   fun dismissKeyProtectedNinja() {
@@ -849,7 +1016,14 @@ class AnimeHubViewModel(
   }
 
   fun closeNativePlayer() {
-    _uiState.update { it.copy(activePlayerStream = null) }
+    _uiState.update {
+      it.copy(
+        activePlayerStream = null,
+        activePlayerGuestKeys = emptyMap(),
+        activePlayerAccess = "full",
+        activePlayerWatchUrl = "",
+      )
+    }
   }
 
   fun openWebViewPlayer(stream: AnimeStreamLink) {

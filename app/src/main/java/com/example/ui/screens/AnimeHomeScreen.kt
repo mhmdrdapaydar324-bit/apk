@@ -102,8 +102,14 @@ fun AnimeHomeScreen(
   val keyboardController = LocalSoftwareKeyboardController.current
   var shareTarget by remember { mutableStateOf<SharedAnimeCard?>(null) }
 
-  LaunchedEffect(state.hasAccess) {
-    if (state.hasAccess) {
+  LaunchedEffect(Unit) {
+    if (state.hasAccess && state.sites.isNotEmpty()) {
+      viewModel.consumePendingSharedAnime()
+    }
+  }
+
+  LaunchedEffect(state.hasAccess, state.isCheckingAccess, state.sites.size) {
+    if (state.hasAccess && !state.isCheckingAccess) {
       viewModel.consumePendingSharedAnime()
     }
   }
@@ -191,11 +197,12 @@ fun AnimeHomeScreen(
                   border = BorderStroke(0.5.dp, OnlineEmerald.copy(alpha = 0.4f)),
                 ) {
                   Text(
-                    text = "⚡ استخراج مستقیم",
+                    text = "⚡ استخراج روی گوشی • ۰٪ فشار روی هاست",
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     color = OnlineEmerald,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                   )
                 }
@@ -465,18 +472,37 @@ fun AnimeHomeScreen(
       )
     }
 
-    // Native ExoPlayer (MP4 / HLS + VTT / MKV)
+    // Native ExoPlayer (MP4 / HLS + VTT / MKV + official guest-key Anime-Ninja HLS)
     state.activePlayerStream?.let { stream ->
       val playerSiteBase = (sitesByKey[state.detailSiteKey] ?: activeSite)?.baseUrl.orEmpty()
+      val watchUrl = state.activePlayerWatchUrl
+      val currentTitle = state.selectedDetail?.title?.ifBlank { null } ?: stream.label
       AnimeVideoPlayerDialog(
         streamUrl = stream.url,
         title = stream.label.ifBlank { state.selectedDetail?.title.orEmpty() },
         isHls = stream.isHls(),
         subtitleUrl = stream.subtitleUrl,
         refererUrl = playerSiteBase,
+        guestKeyBytes = state.activePlayerGuestKeys,
+        playbackAccess = state.activePlayerAccess,
         onOpenInWebView = {
           viewModel.closeNativePlayer()
           viewModel.openWebViewPlayer(stream)
+        },
+        onOpenInBrowser = if (watchUrl.startsWith("http")) {
+          {
+            val target = if (watchUrl.contains("#")) watchUrl else "$watchUrl#video"
+            runCatching {
+              context.startActivity(
+                android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(target))
+              )
+            }.onFailure {
+              viewModel.showStatusMessage("باز کردن مرورگر ممکن نشد.")
+            }
+          }
+        } else null,
+        onSearchAlternatives = {
+          viewModel.searchAlternativeSitesForTitle(currentTitle, watchUrl)
         },
         onDismiss = { viewModel.closeNativePlayer() },
       )
@@ -1440,20 +1466,11 @@ private fun AnimeGridView(
     }
 
     when {
-      state.isLoadingItems -> {
-        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-          Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-          ) {
-            CircularProgressIndicator(color = PremiumRedMid)
-            Text(
-              text = if (state.isSearchMode && state.searchAllSites) "در حال جست‌وجو در همه سایت‌ها…" else "در حال بارگذاری…",
-              style = MaterialTheme.typography.bodyMedium,
-              color = extColors.textSecondary,
-            )
-          }
-        }
+      state.isLoadingItems && state.items.isEmpty() -> {
+        AnimeGridSkeleton(
+          statusText = if (state.isSearchMode && state.searchAllSites) "در حال جست‌وجو در همه سایت‌ها…" else "در حال استخراج مستقیم روی گوشی…",
+          modifier = Modifier.weight(1f).fillMaxWidth(),
+        )
       }
 
       state.errorMessage != null && state.items.isEmpty() -> {
@@ -1878,6 +1895,72 @@ private fun AnimeShowcaseSkeleton(siteName: String) {
             .clip(RoundedCornerShape(14.dp))
             .background(blockColor),
         )
+      }
+    }
+  }
+}
+
+@Composable
+private fun AnimeGridSkeleton(
+  statusText: String,
+  modifier: Modifier = Modifier,
+) {
+  val extColors = LocalCardinalColors.current
+  val blockColor = if (CardinalApplication.effectiveUltraLowEnd) {
+    Color(0xFF1F2436)
+  } else {
+    extColors.groupedBackground
+  }
+  Column(
+    modifier = modifier
+      .verticalScroll(rememberScrollState())
+      .padding(horizontal = 12.dp, vertical = 8.dp),
+    verticalArrangement = Arrangement.spacedBy(12.dp),
+  ) {
+    Row(
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      CircularProgressIndicator(color = PremiumRedMid, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+      Text(text = statusText, fontSize = 12.sp, color = extColors.textSecondary)
+    }
+    repeat(3) {
+      Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        repeat(2) {
+          Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = blockColor,
+            modifier = Modifier.weight(1f),
+          ) {
+            Column {
+              Box(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .aspectRatio(0.70f)
+                  .background(blockColor.copy(alpha = 0.7f)),
+              )
+              Column(
+                modifier = Modifier.padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Box(
+                  modifier = Modifier
+                    .fillMaxWidth(0.85f)
+                    .height(11.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(extColors.divider.copy(alpha = 0.45f)),
+                )
+                Box(
+                  modifier = Modifier
+                    .fillMaxWidth(0.5f)
+                    .height(9.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(extColors.divider.copy(alpha = 0.35f)),
+                )
+              }
+            }
+          }
+        }
       }
     }
   }

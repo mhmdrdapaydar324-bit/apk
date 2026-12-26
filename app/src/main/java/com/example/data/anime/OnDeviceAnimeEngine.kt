@@ -1,40 +1,58 @@
 package com.example.data.anime
 
+import android.content.Context
 import android.util.LruCache
 import com.example.data.model.AnimeCardItem
 import com.example.data.model.AnimeDetailResult
 import com.example.data.model.AnimeDownloadLink
 import com.example.data.model.AnimeListResult
 import com.example.data.model.AnimeSiteDto
+import com.example.data.model.AnimeStreamLink
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-
-import com.example.data.model.AnimeStreamLink
 
 data class ResolvedNinjaStream(
   val m3u8Url: String,
   val subtitleUrl: String = "",
   val directMp4Url: String = "",
   val keyProtected: Boolean = false,
+  val playbackAccess: String = "full", // "full" | "preview" | "locked"
+  val guestKeyBytes: Map<Int, ByteArray> = emptyMap(),
 )
 
 /**
- * 100% On-Device Anime Extraction Engine.
+ * 100% On-Device Anime Extraction Engine with 2-Tier Cache (RAM + Disk) & In-Flight Coalescing.
  * NEVER touches best-zone.ir — all requests go directly from the user's phone IP
  * with zero Cardinal Authorization header, Chrome UA, and Iranian Accept-Language.
  */
 object OnDeviceAnimeEngine {
 
-  private const val LIST_CACHE_TTL_MS = 4L * 60L * 1000L
-  private const val DETAIL_CACHE_TTL_MS = 10L * 60L * 1000L
+  private const val LIST_CACHE_TTL_MS = 20L * 60L * 1000L
+  private const val DETAIL_CACHE_TTL_MS = 60L * 60L * 1000L
+  private const val DISK_CACHE_DIR_NAME = "cardinal_anime_cache_v48"
+  private const val DISK_CACHE_MAX_FILES = 60
+  private const val DISK_CACHE_MAX_BYTES = 250 * 1024
   private const val CHROME_UA =
     "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
+  private class HttpStatusException(val code: Int, message: String) : IllegalStateException(message)
+
+  private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
   private val client: OkHttpClient by lazy {
     OkHttpClient.Builder()
@@ -46,14 +64,320 @@ object OnDeviceAnimeEngine {
       .build()
   }
 
-  private val listCache = LruCache<String, Pair<Long, AnimeListResult>>(24)
-  private val detailCache = LruCache<String, Pair<Long, AnimeDetailResult>>(20)
+  private val listCache = LruCache<String, Pair<Long, AnimeListResult>>(40)
+  private val detailCache = LruCache<String, Pair<Long, AnimeDetailResult>>(35)
+  private val inFlightLists = ConcurrentHashMap<String, Deferred<AnimeListResult>>()
+  private val inFlightDetails = ConcurrentHashMap<String, Deferred<Result<AnimeDetailResult>>>()
+  private val diskLock = Any()
 
-  private fun fetchHtml(url: String, referer: String? = null): Result<String> = runCatching {
+  @Volatile
+  private var diskCacheDir: File? = null
+
+  fun init(context: Context) {
+    initDiskCacheDir(File(context.applicationContext.cacheDir, DISK_CACHE_DIR_NAME))
+  }
+
+  internal fun initDiskCacheDir(dir: File) {
+    synchronized(diskLock) {
+      if (!dir.exists()) {
+        runCatching { dir.mkdirs() }
+      }
+      diskCacheDir = dir
+    }
+  }
+
+  private fun sha256Hex(key: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+    val sb = StringBuilder(digest.size * 2)
+    for (b in digest) {
+      val v = b.toInt() and 0xFF
+      sb.append("0123456789abcdef"[v ushr 4])
+      sb.append("0123456789abcdef"[v and 0x0F])
+    }
+    return sb.toString()
+  }
+
+  private fun diskFileFor(key: String): File? {
+    val dir = diskCacheDir ?: return null
+    return File(dir, "${sha256Hex(key)}.json")
+  }
+
+  private fun enforceDiskCacheLimitLocked(dir: File) {
+    val files = dir.listFiles()?.filter { it.isFile } ?: return
+    if (files.size <= DISK_CACHE_MAX_FILES) return
+    val toDelete = files.sortedBy { it.lastModified() }.take(files.size - DISK_CACHE_MAX_FILES)
+    toDelete.forEach { runCatching { it.delete() } }
+  }
+
+  private fun writeDiskEnvelope(key: String, data: JSONObject) {
+    val dir = diskCacheDir ?: return
+    val payload = JSONObject()
+      .put("ts", System.currentTimeMillis())
+      .put("data", data)
+      .toString()
+    val bytes = payload.toByteArray(Charsets.UTF_8)
+    if (bytes.size > DISK_CACHE_MAX_BYTES) return
+    synchronized(diskLock) {
+      runCatching {
+        if (!dir.exists()) dir.mkdirs()
+        val f = File(dir, "${sha256Hex(key)}.json")
+        f.writeBytes(bytes)
+        enforceDiskCacheLimitLocked(dir)
+      }
+    }
+  }
+
+  private fun readDiskEnvelope(key: String, ttlMs: Long): JSONObject? {
+    val f = diskFileFor(key) ?: return null
+    if (!f.exists() || !f.isFile) return null
+    return runCatching {
+      val obj = JSONObject(f.readText(Charsets.UTF_8))
+      val ts = obj.optLong("ts", 0L)
+      if (ts <= 0L || System.currentTimeMillis() - ts >= ttlMs) {
+        runCatching { f.delete() }
+        return null
+      }
+      obj.optJSONObject("data")
+    }.getOrNull()
+  }
+
+  internal fun serializeListResult(result: AnimeListResult): JSONObject {
+    val arr = JSONArray()
+    for (item in result.items) {
+      arr.put(
+        JSONObject()
+          .put("siteKey", item.siteKey)
+          .put("siteName", item.siteName)
+          .put("title", item.title)
+          .put("url", item.url)
+          .put("poster", item.poster)
+          .put("year", item.year)
+          .put("rating", item.rating)
+          .put("badge", item.badge)
+          .put("meta", item.meta)
+          .put("genres", JSONArray(item.genres))
+          .put("isBookmarked", item.isBookmarked)
+      )
+    }
+    return JSONObject()
+      .put("page", result.page)
+      .put("hasNext", result.hasNext)
+      .put("items", arr)
+  }
+
+  internal fun deserializeListResult(obj: JSONObject): AnimeListResult {
+    val items = mutableListOf<AnimeCardItem>()
+    val arr = obj.optJSONArray("items")
+    if (arr != null) {
+      for (i in 0 until arr.length()) {
+        val it = arr.optJSONObject(i) ?: continue
+        val gArr = it.optJSONArray("genres")
+        val genres = mutableListOf<String>()
+        if (gArr != null) {
+          for (j in 0 until gArr.length()) {
+            val g = gArr.optString(j)
+            if (g.isNotBlank()) genres.add(g)
+          }
+        }
+        items.add(
+          AnimeCardItem(
+            siteKey = it.optString("siteKey"),
+            siteName = it.optString("siteName"),
+            title = it.optString("title"),
+            url = it.optString("url"),
+            poster = it.optString("poster"),
+            year = it.optString("year"),
+            rating = it.optString("rating"),
+            badge = it.optString("badge"),
+            meta = it.optString("meta"),
+            genres = genres,
+            isBookmarked = it.optBoolean("isBookmarked", false),
+          )
+        )
+      }
+    }
+    return AnimeListResult(
+      items = items,
+      page = obj.optInt("page", 1),
+      hasNext = obj.optBoolean("hasNext", false),
+    )
+  }
+
+  internal fun serializeDetailResult(detail: AnimeDetailResult): JSONObject {
+    val dlArr = JSONArray()
+    for (dl in detail.downloads) {
+      dlArr.put(
+        JSONObject()
+          .put("label", dl.label)
+          .put("quality", dl.quality)
+          .put("size", dl.size)
+          .put("subType", dl.subType)
+          .put("season", dl.season)
+          .put("seasonLabel", dl.seasonLabel)
+          .put("episode", dl.episode)
+          .put("episodeLabel", dl.episodeLabel)
+          .put("url", dl.url)
+          .put("isDir", dl.isDir)
+      )
+    }
+    val stArr = JSONArray()
+    for (st in detail.streams) {
+      stArr.put(
+        JSONObject()
+          .put("label", st.label)
+          .put("quality", st.quality)
+          .put("season", st.season)
+          .put("seasonLabel", st.seasonLabel)
+          .put("episode", st.episode)
+          .put("episodeLabel", st.episodeLabel)
+          .put("thumbnail", st.thumbnail)
+          .put("url", st.url)
+          .put("playerType", st.playerType)
+          .put("isVip", st.isVip)
+          .put("subtitleUrl", st.subtitleUrl)
+      )
+    }
+    val grpArr = JSONArray()
+    for ((lbl, u) in detail.episodeGroups) {
+      grpArr.put(JSONObject().put("label", lbl).put("url", u))
+    }
+    return JSONObject()
+      .put("siteKey", detail.siteKey)
+      .put("siteName", detail.siteName)
+      .put("url", detail.url)
+      .put("title", detail.title)
+      .put("poster", detail.poster)
+      .put("description", detail.description)
+      .put("year", detail.year)
+      .put("rating", detail.rating)
+      .put("genres", JSONArray(detail.genres))
+      .put("downloads", dlArr)
+      .put("streams", stArr)
+      .put("episodeGroups", grpArr)
+      .put("notice", detail.notice)
+      .put("isBookmarked", detail.isBookmarked)
+  }
+
+  internal fun deserializeDetailResult(obj: JSONObject): AnimeDetailResult {
+    val genres = mutableListOf<String>()
+    obj.optJSONArray("genres")?.let { gArr ->
+      for (i in 0 until gArr.length()) {
+        val g = gArr.optString(i)
+        if (g.isNotBlank()) genres.add(g)
+      }
+    }
+    val downloads = mutableListOf<AnimeDownloadLink>()
+    obj.optJSONArray("downloads")?.let { dArr ->
+      for (i in 0 until dArr.length()) {
+        val d = dArr.optJSONObject(i) ?: continue
+        downloads.add(
+          AnimeDownloadLink(
+            label = d.optString("label"),
+            quality = d.optString("quality"),
+            size = d.optString("size"),
+            subType = d.optString("subType"),
+            season = d.optInt("season", 1),
+            seasonLabel = d.optString("seasonLabel", "فصل ۱"),
+            episode = d.optInt("episode", 0),
+            episodeLabel = d.optString("episodeLabel", "نسخه کامل"),
+            url = d.optString("url"),
+            isDir = d.optBoolean("isDir", false),
+          )
+        )
+      }
+    }
+    val streams = mutableListOf<AnimeStreamLink>()
+    obj.optJSONArray("streams")?.let { sArr ->
+      for (i in 0 until sArr.length()) {
+        val s = sArr.optJSONObject(i) ?: continue
+        streams.add(
+          AnimeStreamLink(
+            label = s.optString("label"),
+            quality = s.optString("quality"),
+            season = s.optInt("season", 1),
+            seasonLabel = s.optString("seasonLabel", "فصل ۱"),
+            episode = s.optInt("episode", 0),
+            episodeLabel = s.optString("episodeLabel", "نسخه کامل"),
+            thumbnail = s.optString("thumbnail"),
+            url = s.optString("url"),
+            playerType = s.optString("playerType", "web"),
+            isVip = s.optBoolean("isVip", false),
+            subtitleUrl = s.optString("subtitleUrl"),
+          )
+        )
+      }
+    }
+    val groups = mutableListOf<Pair<String, String>>()
+    obj.optJSONArray("episodeGroups")?.let { gArr ->
+      for (i in 0 until gArr.length()) {
+        val g = gArr.optJSONObject(i) ?: continue
+        val l = g.optString("label")
+        val u = g.optString("url")
+        if (u.isNotBlank()) groups.add(l to u)
+      }
+    }
+    return AnimeDetailResult(
+      siteKey = obj.optString("siteKey"),
+      siteName = obj.optString("siteName"),
+      url = obj.optString("url"),
+      title = obj.optString("title"),
+      poster = obj.optString("poster"),
+      description = obj.optString("description"),
+      year = obj.optString("year"),
+      rating = obj.optString("rating"),
+      genres = genres,
+      downloads = downloads,
+      streams = streams,
+      seasons = AnimeSiteHelpers.buildSeasonBuckets(downloads, streams),
+      episodeGroups = groups,
+      notice = obj.optString("notice"),
+      isBookmarked = obj.optBoolean("isBookmarked", false),
+    )
+  }
+
+  internal fun writeListCacheForTesting(cacheKey: String, result: AnimeListResult) {
+    if (result.error != null || result.items.isEmpty()) return
+    listCache.put(cacheKey, System.currentTimeMillis() to result)
+    writeDiskEnvelope("list|$cacheKey", serializeListResult(result))
+  }
+
+  internal fun readListCache(cacheKey: String): AnimeListResult? {
+    listCache.get(cacheKey)?.let { (ts, cached) ->
+      if (System.currentTimeMillis() - ts < LIST_CACHE_TTL_MS) return cached
+    }
+    val diskObj = readDiskEnvelope("list|$cacheKey", LIST_CACHE_TTL_MS) ?: return null
+    val parsed = runCatching { deserializeListResult(diskObj) }.getOrNull() ?: return null
+    if (parsed.items.isEmpty()) return null
+    listCache.put(cacheKey, System.currentTimeMillis() to parsed)
+    return parsed
+  }
+
+  internal fun writeDetailCacheForTesting(url: String, detail: AnimeDetailResult) {
+    if (OnDeviceAnimeParsers.isBotChallengeNotice(detail.notice)) return
+    detailCache.put(url, System.currentTimeMillis() to detail)
+    writeDiskEnvelope("detail|$url", serializeDetailResult(detail))
+  }
+
+  internal fun readDetailCache(url: String): AnimeDetailResult? {
+    detailCache.get(url)?.let { (ts, cached) ->
+      if (System.currentTimeMillis() - ts < DETAIL_CACHE_TTL_MS) return cached
+    }
+    val diskObj = readDiskEnvelope("detail|$url", DETAIL_CACHE_TTL_MS) ?: return null
+    val parsed = runCatching { deserializeDetailResult(diskObj) }.getOrNull() ?: return null
+    if (OnDeviceAnimeParsers.isBotChallengeNotice(parsed.notice)) return null
+    detailCache.put(url, System.currentTimeMillis() to parsed)
+    return parsed
+  }
+
+  private fun fetchHtml(
+    url: String,
+    referer: String? = null,
+    accept: String = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  ): Result<String> = runCatching {
     val req = Request.Builder()
       .url(url)
       .header("User-Agent", CHROME_UA)
-      .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+      .header("Accept", accept)
       .header("Accept-Language", "fa-IR,fa;q=0.9,en;q=0.8")
       .apply {
         if (!referer.isNullOrBlank()) header("Referer", referer)
@@ -63,11 +387,28 @@ object OnDeviceAnimeEngine {
 
     client.newCall(req).execute().use { resp ->
       if (!resp.isSuccessful) {
-        throw IllegalStateException("خطای سرور سایت (کد ${resp.code})")
+        throw HttpStatusException(resp.code, "خطای سرور سایت (کد ${resp.code})")
       }
       resp.body?.string().orEmpty()
     }
   }
+
+  private fun fetchBytes(url: String, referer: String? = null): ByteArray? = runCatching {
+    val req = Request.Builder()
+      .url(url)
+      .header("User-Agent", CHROME_UA)
+      .header("Accept", "*/*")
+      .apply {
+        if (!referer.isNullOrBlank()) header("Referer", referer)
+      }
+      .get()
+      .build()
+
+    client.newCall(req).execute().use { resp ->
+      if (!resp.isSuccessful) return@runCatching null
+      resp.body?.bytes()
+    }
+  }.getOrNull()
 
   suspend fun fetchList(
     site: AnimeSiteDto,
@@ -77,27 +418,50 @@ object OnDeviceAnimeEngine {
   ): AnimeListResult = withContext(Dispatchers.IO) {
     val cacheKey = "${site.siteKey}|$genreKey|$page"
     if (!forceRefresh) {
-      listCache.get(cacheKey)?.let { (ts, cached) ->
-        if (System.currentTimeMillis() - ts < LIST_CACHE_TTL_MS) return@withContext cached
+      readListCache(cacheKey)?.let { return@withContext it }
+    }
+    val existing = inFlightLists[cacheKey]
+    if (existing != null && !forceRefresh) {
+      return@withContext existing.await()
+    }
+    val deferred = engineScope.async {
+      try {
+        val targetUrl = AnimeSiteHelpers.buildListUrl(site, page, genreKey)
+        val referer = site.baseUrl.trimEnd('/') + "/"
+        var htmlRes = fetchHtml(targetUrl, referer = referer)
+
+        // ZardFilm HTTP 451 fallback: automatically retry WP-JSON REST API when user leaves VPN ON
+        val err = htmlRes.exceptionOrNull()
+        if (site.siteKey.equals("zardfilm", ignoreCase = true) && err is HttpStatusException && err.code == 451) {
+          val base = site.baseUrl.trimEnd('/')
+          val wpJsonUrl = "$base/wp-json/wp/v2/posts?categories=46675,48&per_page=20&page=${page.coerceAtLeast(1)}&_embed"
+          htmlRes = fetchHtml(wpJsonUrl, referer = referer, accept = "application/json,*/*;q=0.8")
+        }
+
+        htmlRes.fold(
+          onSuccess = { body ->
+            val parsed = OnDeviceAnimeParsers.parseList(site, body, page, isSearch = false)
+            if (parsed.error == null && parsed.items.isNotEmpty()) {
+              listCache.put(cacheKey, System.currentTimeMillis() to parsed)
+              writeDiskEnvelope("list|$cacheKey", serializeListResult(parsed))
+            }
+            parsed
+          },
+          onFailure = { e ->
+            AnimeListResult(
+              items = emptyList(),
+              page = page,
+              hasNext = false,
+              error = e.message ?: "اتصال به سایت ${site.name} برقرار نشد.",
+            )
+          },
+        )
+      } finally {
+        inFlightLists.remove(cacheKey)
       }
     }
-    val targetUrl = AnimeSiteHelpers.buildListUrl(site, page, genreKey)
-    val htmlRes = fetchHtml(targetUrl, referer = site.baseUrl.trimEnd('/') + "/")
-    htmlRes.fold(
-      onSuccess = { html ->
-        val parsed = OnDeviceAnimeParsers.parseList(site, html, page, isSearch = false)
-        listCache.put(cacheKey, System.currentTimeMillis() to parsed)
-        parsed
-      },
-      onFailure = { err ->
-        AnimeListResult(
-          items = emptyList(),
-          page = page,
-          hasNext = false,
-          error = err.message ?: "اتصال به سایت ${site.name} برقرار نشد.",
-        )
-      },
-    )
+    inFlightLists[cacheKey] = deferred
+    deferred.await()
   }
 
   suspend fun searchSite(
@@ -108,27 +472,45 @@ object OnDeviceAnimeEngine {
   ): AnimeListResult = withContext(Dispatchers.IO) {
     val cacheKey = "search|${site.siteKey}|$query|$page"
     if (!forceRefresh) {
-      listCache.get(cacheKey)?.let { (ts, cached) ->
-        if (System.currentTimeMillis() - ts < LIST_CACHE_TTL_MS) return@withContext cached
+      readListCache(cacheKey)?.let { return@withContext it }
+    }
+    val existing = inFlightLists[cacheKey]
+    if (existing != null && !forceRefresh) {
+      return@withContext existing.await()
+    }
+    val deferred = engineScope.async {
+      try {
+        val targetUrl = AnimeSiteHelpers.buildSearchUrl(site, query, page)
+        val isJsonEndpoint = targetUrl.contains("/api/search", true) || targetUrl.contains("/wp-json/", true)
+        val htmlRes = fetchHtml(
+          url = targetUrl,
+          referer = site.baseUrl.trimEnd('/') + "/",
+          accept = if (isJsonEndpoint) "application/json,*/*;q=0.8" else "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        htmlRes.fold(
+          onSuccess = { body ->
+            val parsed = OnDeviceAnimeParsers.parseList(site, body, page, isSearch = true)
+            if (parsed.error == null && parsed.items.isNotEmpty()) {
+              listCache.put(cacheKey, System.currentTimeMillis() to parsed)
+              writeDiskEnvelope("list|$cacheKey", serializeListResult(parsed))
+            }
+            parsed
+          },
+          onFailure = { err ->
+            AnimeListResult(
+              items = emptyList(),
+              page = page,
+              hasNext = false,
+              error = err.message ?: "جست‌وجو در ${site.name} ناموفق بود.",
+            )
+          },
+        )
+      } finally {
+        inFlightLists.remove(cacheKey)
       }
     }
-    val targetUrl = AnimeSiteHelpers.buildSearchUrl(site, query, page)
-    val htmlRes = fetchHtml(targetUrl, referer = site.baseUrl.trimEnd('/') + "/")
-    htmlRes.fold(
-      onSuccess = { html ->
-        val parsed = OnDeviceAnimeParsers.parseList(site, html, page, isSearch = true)
-        listCache.put(cacheKey, System.currentTimeMillis() to parsed)
-        parsed
-      },
-      onFailure = { err ->
-        AnimeListResult(
-          items = emptyList(),
-          page = page,
-          hasNext = false,
-          error = err.message ?: "جست‌وجو در ${site.name} ناموفق بود.",
-        )
-      },
-    )
+    inFlightLists[cacheKey] = deferred
+    deferred.await()
   }
 
   suspend fun searchAllSites(
@@ -165,55 +547,71 @@ object OnDeviceAnimeEngine {
     forceRefresh: Boolean = false,
   ): Result<AnimeDetailResult> = withContext(Dispatchers.IO) {
     if (!forceRefresh) {
-      detailCache.get(url)?.let { (ts, cached) ->
-        if (System.currentTimeMillis() - ts < DETAIL_CACHE_TTL_MS) return@withContext Result.success(cached)
-      }
+      readDetailCache(url)?.let { return@withContext Result.success(it) }
     }
-    val htmlRes = fetchHtml(url, referer = site.baseUrl.trimEnd('/') + "/")
-    val html = htmlRes.getOrElse { return@withContext Result.failure(it) }
-    var parsed = OnDeviceAnimeParsers.parseDetail(site, url, html)
+    val existing = inFlightDetails[url]
+    if (existing != null && !forceRefresh) {
+      return@withContext existing.await()
+    }
+    val deferred = engineScope.async {
+      try {
+        val htmlRes = fetchHtml(url, referer = site.baseUrl.trimEnd('/') + "/")
+        val html = htmlRes.getOrElse { return@async Result.failure(it) }
+        var parsed = OnDeviceAnimeParsers.parseDetail(site, url, html)
 
-    // Auto-extract up to 3 Animex ?dir= directories in parallel directly on the user's phone
-    if (site.siteKey.equals("animex", ignoreCase = true)) {
-      val dirLinks = parsed.downloads.filter { it.isDir }.take(3)
-      if (dirLinks.isNotEmpty()) {
-        val extracted = coroutineScope {
-          dirLinks.map { dir ->
-            async(Dispatchers.IO) {
-              fetchAnimexDirectory(dir.url, dir.season, dir.quality)
-            }
-          }.awaitAll().flatten()
+        // Never cache bot-challenge pages (Anubis / Cloudflare)
+        if (OnDeviceAnimeParsers.isBotChallengeNotice(parsed.notice)) {
+          return@async Result.success(parsed)
         }
-        if (extracted.isNotEmpty()) {
-          val combinedDl = (parsed.downloads + extracted).distinctBy { it.url }
-          val existingStreamUrls = parsed.streams.map { it.url }.toHashSet()
-          val extraStreams = extracted
-            .filter { !it.isDir && it.url !in existingStreamUrls }
-            .map { dl ->
-              AnimeStreamLink(
-                label = "${dl.seasonLabel} • ${dl.episodeLabel} — پخش مستقیم (${dl.quality})",
-                quality = dl.quality,
-                season = dl.season,
-                seasonLabel = dl.seasonLabel,
-                episode = dl.episode,
-                episodeLabel = dl.episodeLabel,
-                thumbnail = parsed.poster,
-                url = dl.url,
-                playerType = "video",
+
+        // Auto-extract up to 3 Animex ?dir= directories in parallel directly on the user's phone
+        if (site.siteKey.equals("animex", ignoreCase = true)) {
+          val dirLinks = parsed.downloads.filter { it.isDir }.take(3)
+          if (dirLinks.isNotEmpty()) {
+            val extracted = coroutineScope {
+              dirLinks.map { dir ->
+                async(Dispatchers.IO) {
+                  fetchAnimexDirectory(dir.url, dir.season, dir.quality)
+                }
+              }.awaitAll().flatten()
+            }
+            if (extracted.isNotEmpty()) {
+              val combinedDl = (parsed.downloads + extracted).distinctBy { it.url }
+              val existingStreamUrls = parsed.streams.map { it.url }.toHashSet()
+              val extraStreams = extracted
+                .filter { !it.isDir && it.url !in existingStreamUrls }
+                .map { dl ->
+                  AnimeStreamLink(
+                    label = "${dl.seasonLabel} • ${dl.episodeLabel} — پخش مستقیم (${dl.quality})",
+                    quality = dl.quality,
+                    season = dl.season,
+                    seasonLabel = dl.seasonLabel,
+                    episode = dl.episode,
+                    episodeLabel = dl.episodeLabel,
+                    thumbnail = parsed.poster,
+                    url = dl.url,
+                    playerType = "video",
+                  )
+                }
+              val combinedSt = (parsed.streams + extraStreams).distinctBy { it.url }
+              parsed = parsed.copy(
+                downloads = combinedDl,
+                streams = combinedSt,
+                seasons = AnimeSiteHelpers.buildSeasonBuckets(combinedDl, combinedSt),
               )
             }
-          val combinedSt = (parsed.streams + extraStreams).distinctBy { it.url }
-          parsed = parsed.copy(
-            downloads = combinedDl,
-            streams = combinedSt,
-            seasons = AnimeSiteHelpers.buildSeasonBuckets(combinedDl, combinedSt),
-          )
+          }
         }
+
+        detailCache.put(url, System.currentTimeMillis() to parsed)
+        writeDiskEnvelope("detail|$url", serializeDetailResult(parsed))
+        Result.success(parsed)
+      } finally {
+        inFlightDetails.remove(url)
       }
     }
-
-    detailCache.put(url, System.currentTimeMillis() to parsed)
-    Result.success(parsed)
+    inFlightDetails[url] = deferred
+    deferred.await()
   }
 
   suspend fun fetchAnimexDirectory(
@@ -229,6 +627,10 @@ object OnDeviceAnimeEngine {
     """https?://vod\d*\.anime-ninja\.(?:com|org)/[^\s"'<>\\]+?\.m3u8(?:\?[^\s"'<>\\]*)?""",
     RegexOption.IGNORE_CASE,
   )
+  internal val NINJA_VOD_UUID_RE = Regex(
+    """/stream/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/master\.m3u8""",
+    RegexOption.IGNORE_CASE,
+  )
   private val GENERIC_M3U8_RE = Regex(
     """https?://[^\s"'<>\\]+?\.m3u8(?:\?[^\s"'<>\\]*)?""",
     RegexOption.IGNORE_CASE,
@@ -242,7 +644,25 @@ object OnDeviceAnimeEngine {
     RegexOption.IGNORE_CASE,
   )
 
-  private suspend fun checkNinjaHlsKeyProtected(m3u8Url: String): Boolean {
+  internal fun parseNinjaKeyTokensJson(jsonText: String): Pair<String, List<String>> {
+    return runCatching {
+      val obj = JSONObject(jsonText.trim())
+      val access = obj.optString("playback_access", "preview").trim().ifBlank { "preview" }
+      val arr = obj.optJSONArray("keys")
+      val tokens = mutableListOf<String>()
+      if (arr != null) {
+        for (i in 0 until arr.length()) {
+          val t = arr.optString(i).trim()
+          if (t.isNotBlank() && !t.equals("null", true)) {
+            tokens.add(t)
+          }
+        }
+      }
+      access to tokens
+    }.getOrDefault("locked" to emptyList())
+  }
+
+  private fun checkNinjaHlsKeyProtected(m3u8Url: String): Boolean {
     if (m3u8Url.isBlank()) return false
     val ninjaReferer = "https://www.anime-ninja.com/"
     val master = fetchHtml(m3u8Url, referer = ninjaReferer).getOrNull() ?: return false
@@ -262,10 +682,11 @@ object OnDeviceAnimeEngine {
     if (!cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true)) {
       return@withContext null
     }
-    val referer = runCatching {
-      val uri = android.net.Uri.parse(cleanUrl)
-      if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) "${uri.scheme}://${uri.host}/" else null
+    val origin = runCatching {
+      val uri = java.net.URI(cleanUrl)
+      if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) "${uri.scheme}://${uri.host}" else null
     }.getOrNull()
+    val referer = origin?.let { "$it/" }
     val html = fetchHtml(cleanUrl, referer = referer).getOrNull() ?: return@withContext null
     val unescaped = html
       .replace("\\/", "/")
@@ -293,16 +714,57 @@ object OnDeviceAnimeEngine {
     } else {
       false
     }
+
+    var playbackAccess = "full"
+    val guestKeyBytes = linkedMapOf<Int, ByteArray>()
+    if (isKeyProtected && !origin.isNullOrBlank()) {
+      val videoUuid = NINJA_VOD_UUID_RE.find(fixedM3u8)?.groupValues?.get(1).orEmpty()
+      if (videoUuid.isNotBlank()) {
+        val tokensJson = fetchHtml(
+          url = "$origin/api/vod/$videoUuid/key-tokens",
+          referer = cleanUrl,
+          accept = "application/json",
+        ).getOrNull()
+        if (!tokensJson.isNullOrBlank()) {
+          val (access, tokens) = parseNinjaKeyTokensJson(tokensJson)
+          playbackAccess = access
+          // Strictly fetch ONLY keys officially returned to guest users (never bypass member-only keys)
+          tokens.forEachIndexed { idx, token ->
+            val encoded = URLEncoder.encode(token, "UTF-8")
+            val keyBytes = fetchBytes("$origin/api/vod-key?t=$encoded", referer = cleanUrl)
+            if (keyBytes != null && keyBytes.size == 16) {
+              guestKeyBytes[idx] = keyBytes
+            }
+          }
+          if (guestKeyBytes.isEmpty()) {
+            playbackAccess = "locked"
+          }
+        } else {
+          playbackAccess = "locked"
+        }
+      } else {
+        playbackAccess = "locked"
+      }
+    }
+
     ResolvedNinjaStream(
       m3u8Url = fixedM3u8,
       subtitleUrl = if (vtt.isNotBlank()) AnimeSiteHelpers.fixDoubleSlash(vtt) else "",
       directMp4Url = if (directMp4.isNotBlank()) AnimeSiteHelpers.fixDoubleSlash(directMp4) else "",
       keyProtected = isKeyProtected,
+      playbackAccess = playbackAccess,
+      guestKeyBytes = guestKeyBytes,
     )
   }
 
   fun clearCache() {
     listCache.evictAll()
     detailCache.evictAll()
+    val dir = diskCacheDir ?: return
+    synchronized(diskLock) {
+      runCatching {
+        dir.listFiles()?.forEach { runCatching { it.delete() } }
+      }
+    }
   }
 }

@@ -167,6 +167,7 @@ class CardinalApplication : Application(), ImageLoaderFactory {
           ?: "auto"
       }.getOrDefault("auto")
     Coil.setImageLoader(this)
+    runCatching { com.example.data.anime.OnDeviceAnimeEngine.init(this) }
     runCatching { CardinalNotificationHelper.ensureChannels(this) }
     repository = CardinalRepository(this)
     syncEngine = CardinalSyncEngine(repository)

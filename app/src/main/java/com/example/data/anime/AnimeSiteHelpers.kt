@@ -54,7 +54,7 @@ object AnimeSiteHelpers {
     "romance" to "عاشقانه",
     "isekai" to "ایسکای",
     "drama" to "درام",
-    "supernatural" to "ماوراءطبیعی",
+    "supernatural" to "ماورا-طبیعی",
     "mystery" to "رازآلود",
     "sci_fi" to "علمی-تخیلی",
     "horror" to "ترسناک",
@@ -152,7 +152,11 @@ object AnimeSiteHelpers {
       }
       "hexdl", "zardfilm" -> {
         if (g == "all") {
-          if (safePage <= 1) "$base/anime/" else "$base/anime/page/$safePage/"
+          val defaultPath = if (key == "zardfilm") "/series/category/anime/" else "/category/anime/"
+          val lp = site.listPath.trim()
+            .let { if (it.isBlank() || it == "/") defaultPath else if (it.startsWith("/")) it else "/$it" }
+            .trimEnd('/')
+          if (safePage <= 1) "$base$lp/" else "$base$lp/page/$safePage/"
         } else {
           val slug = genreEnSlug(key, g)
           if (safePage <= 1) "$base/genre/$slug/" else "$base/genre/$slug/page/$safePage/"
@@ -180,10 +184,9 @@ object AnimeSiteHelpers {
         if (safePage <= 1) "$base/?s=$q&post_type=anime"
         else "$base/page/$safePage/?s=$q&post_type=anime"
       }
-      "anime_ninja" -> {
-        if (safePage <= 1) "$base/search?q=$q"
-        else "$base/search?q=$q&page=$safePage"
-      }
+      "anime_ninja" -> "$base/api/search?q=$q"
+      "hexdl" -> "$base/wp-json/wp/v2/posts?search=$q&per_page=20&page=$safePage&_embed"
+      "zardfilm" -> "$base/wp-json/wp/v2/posts?categories=46675,48&search=$q&per_page=20&page=$safePage&_embed"
       else -> {
         if (site.searchPattern.isNotBlank()) {
           site.searchPattern
@@ -468,15 +471,18 @@ object AnimeSiteHelpers {
     if (episode > 0) "قسمت ${toPersianDigits(episode)}" else "نسخه کامل"
 
   fun cleanTitle(raw: String): String {
-    var t = raw.replace(Regex("\\s+"), " ").trim()
+    val unescaped = runCatching { org.jsoup.parser.Parser.unescapeEntities(raw, false) }.getOrDefault(raw)
+    var t = unescaped.replace(Regex("\\s+"), " ").trim()
     val stripPrefixes = listOf(
       "دانلود انیمه ",
+      "دانلود انمیه ",
       "دانلود سریال انیمه ",
       "دانلود سریال ",
       "دانلود فیلم انیمه ",
       "دانلود فیلم ",
       "تماشای آنلاین انیمه ",
       "تماشای آنلاین ",
+      "دانلود ",
     )
     for (p in stripPrefixes) {
       if (t.startsWith(p)) t = t.removePrefix(p).trim()
@@ -493,7 +499,7 @@ object AnimeSiteHelpers {
     for (p in stripPhrases) {
       t = t.replace(p, "").trim()
     }
-    return t.trim('-', '–', '—', '|', '•', ' ').ifBlank { raw.trim() }
+    return t.trim('-', '–', '—', '|', '•', ' ').ifBlank { unescaped.trim() }
   }
 
   fun buildSeasonBuckets(

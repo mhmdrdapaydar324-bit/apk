@@ -43,10 +43,13 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.ByteArrayDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import com.example.CardinalApplication
@@ -54,6 +57,7 @@ import com.example.ui.theme.PremiumRedMid
 import com.example.ui.theme.PremiumRedStart
 import kotlinx.coroutines.delay
 import java.io.File
+import java.io.IOException
 
 private fun formatPlayerDuration(ms: Long): String {
   val totalSec = (ms / 1000L).coerceAtLeast(0L)
@@ -64,6 +68,66 @@ private fun formatPlayerDuration(ms: Long): String {
   else String.format("%02d:%02d", min, sec)
 }
 
+/**
+ * Intercepts Media3 HLS key requests for `animeninja-key://{idx}` using ONLY
+ * official guest keys returned by `/api/vod/{uuid}/key-tokens`. Never bypasses
+ * member-only keys (`MEMBER_KEY_REQUIRED`).
+ */
+@OptIn(UnstableApi::class)
+private class AnimeNinjaKeyAwareDataSource(
+  private val httpDataSource: DataSource,
+  private val guestKeyBytes: Map<Int, ByteArray>,
+) : DataSource {
+  private var activeDelegate: DataSource = httpDataSource
+  private val pendingListeners = mutableListOf<TransferListener>()
+
+  override fun addTransferListener(transferListener: TransferListener) {
+    pendingListeners.add(transferListener)
+    httpDataSource.addTransferListener(transferListener)
+  }
+
+  override fun open(dataSpec: DataSpec): Long {
+    val uri = dataSpec.uri
+    if (uri.scheme.equals("animeninja-key", ignoreCase = true)) {
+      val idx = uri.host?.toIntOrNull()
+        ?: uri.path?.trim('/')?.toIntOrNull()
+      val keyBytes = if (idx != null) guestKeyBytes[idx] else null
+      if (keyBytes != null && keyBytes.size == 16) {
+        val memDs = ByteArrayDataSource(keyBytes)
+        pendingListeners.forEach { memDs.addTransferListener(it) }
+        activeDelegate = memDs
+        return memDs.open(dataSpec)
+      }
+      throw IOException("MEMBER_KEY_REQUIRED")
+    }
+    activeDelegate = httpDataSource
+    return httpDataSource.open(dataSpec)
+  }
+
+  override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+    return activeDelegate.read(buffer, offset, length)
+  }
+
+  override fun getUri(): Uri? = activeDelegate.uri
+
+  override fun getResponseHeaders(): Map<String, List<String>> = activeDelegate.responseHeaders
+
+  override fun close() {
+    activeDelegate.close()
+  }
+}
+
+private fun hasMemberKeyCause(err: Throwable?): Boolean {
+  var cur = err
+  var depth = 0
+  while (cur != null && depth < 8) {
+    if (cur.message?.contains("MEMBER_KEY_REQUIRED") == true) return true
+    cur = cur.cause
+    depth++
+  }
+  return false
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 fun AnimeVideoPlayerDialog(
@@ -72,7 +136,11 @@ fun AnimeVideoPlayerDialog(
   isHls: Boolean,
   subtitleUrl: String = "",
   refererUrl: String = "",
+  guestKeyBytes: Map<Int, ByteArray> = emptyMap(),
+  playbackAccess: String = "full",
   onOpenInWebView: (() -> Unit)? = null,
+  onOpenInBrowser: (() -> Unit)? = null,
+  onSearchAlternatives: (() -> Unit)? = null,
   onDismiss: () -> Unit,
 ) {
   val context = LocalContext.current
@@ -82,6 +150,7 @@ fun AnimeVideoPlayerDialog(
   var isPlaying by remember { mutableStateOf(true) }
   var isBuffering by remember { mutableStateOf(true) }
   var playerError by remember { mutableStateOf<String?>(null) }
+  var isMemberKeyError by remember { mutableStateOf(false) }
   var positionMs by remember { mutableLongStateOf(0L) }
   var durationMs by remember { mutableLongStateOf(0L) }
   var playbackSpeed by remember { mutableFloatStateOf(1f) }
@@ -120,14 +189,23 @@ fun AnimeVideoPlayerDialog(
     }
 
     val httpFactory = DefaultHttpDataSource.Factory()
-      .setUserAgent("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36 Cardinal/4.7")
+      .setUserAgent("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36 Cardinal/4.8")
       .setAllowCrossProtocolRedirects(true)
       .setConnectTimeoutMs(18_000)
       .setReadTimeoutMs(25_000)
       .setDefaultRequestProperties(headers)
 
+    val dataSourceFactory: DataSource.Factory =
+      if (guestKeyBytes.isNotEmpty() || streamUrl.contains("anime-ninja", ignoreCase = true)) {
+        DataSource.Factory {
+          AnimeNinjaKeyAwareDataSource(httpFactory.createDataSource(), guestKeyBytes)
+        }
+      } else {
+        httpFactory
+      }
+
     val mediaSourceFactory = DefaultMediaSourceFactory(context)
-      .setDataSourceFactory(httpFactory)
+      .setDataSourceFactory(dataSourceFactory)
 
     ExoPlayer.Builder(context)
       .setLoadControl(loadControl)
@@ -175,15 +253,21 @@ fun AnimeVideoPlayerDialog(
 
       override fun onPlayerError(error: PlaybackException) {
         isBuffering = false
+        val memberKeyReq = hasMemberKeyCause(error) || hasMemberKeyCause(error.cause)
+        isMemberKeyError = memberKeyReq
         playerError =
-          when (error.errorCode) {
-            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
-              "اتصال به سرور ویدیو برقرار نشد. اینترنت را بررسی کنید یا از پلیر خارجی استفاده کنید."
-            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
-              "لینک ویدیو در حال حاضر در دسترس نیست یا منقضی شده است."
-            else ->
-              "پخش این فرمت ویدیویی در پلیر داخلی انجام نشد. می‌توانید آن را در مرورگر داخلی یا پلیر خارجی (MX Player / VLC) باز کنید."
+          if (memberKeyReq) {
+            "پخش مهمان تا نیمه قسمت در دسترس است — برای ادامه می‌توانید ویدیو را در مرورگر باز کنید یا در Animster / Animex / AnimeNub جست‌وجو کنید"
+          } else {
+            when (error.errorCode) {
+              PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+              PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+                "اتصال به سرور ویدیو برقرار نشد. اینترنت را بررسی کنید یا از پلیر خارجی استفاده کنید."
+              PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
+                "لینک ویدیو در حال حاضر در دسترس نیست یا منقضی شده است."
+              else ->
+                "پخش این فرمت ویدیویی در پلیر داخلی انجام نشد. می‌توانید آن را در مرورگر داخلی یا پلیر خارجی (MX Player / VLC) باز کنید."
+            }
           }
       }
     }
@@ -283,24 +367,55 @@ fun AnimeVideoPlayerDialog(
               style = MaterialTheme.typography.bodyMedium,
               textAlign = TextAlign.Center,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-              if (onOpenInWebView != null && !isLocalFile) {
-                OutlinedButton(
-                  onClick = {
-                    onDismiss()
-                    onOpenInWebView()
-                  },
-                  modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                  Text("🌐 مرورگر داخلی", color = Color.White)
+            if (isMemberKeyError) {
+              Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                if (onSearchAlternatives != null) {
+                  Button(
+                    onClick = {
+                      onDismiss()
+                      onSearchAlternatives()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = PremiumRedMid),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("player_search_alternatives_btn"),
+                  ) {
+                    Text("جست‌وجو در سایت‌های جایگزین", color = Color.White, fontWeight = FontWeight.Bold)
+                  }
+                }
+                if (onOpenInBrowser != null) {
+                  OutlinedButton(
+                    onClick = {
+                      onDismiss()
+                      onOpenInBrowser()
+                    },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("player_open_browser_btn"),
+                  ) {
+                    Text("باز کردن در مرورگر", color = Color.White, fontWeight = FontWeight.Bold)
+                  }
                 }
               }
-              Button(
-                onClick = { openExternalPlayer() },
-                colors = ButtonDefaults.buttonColors(containerColor = PremiumRedMid),
-                modifier = Modifier.heightIn(min = 48.dp),
-              ) {
-                Text("پلیر خارجی (MX / VLC)", color = Color.White)
+            } else {
+              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (onOpenInWebView != null && !isLocalFile) {
+                  OutlinedButton(
+                    onClick = {
+                      onDismiss()
+                      onOpenInWebView()
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                  ) {
+                    Text("🌐 مرورگر داخلی", color = Color.White)
+                  }
+                }
+                Button(
+                  onClick = { openExternalPlayer() },
+                  colors = ButtonDefaults.buttonColors(containerColor = PremiumRedMid),
+                  modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                  Text("پلیر خارجی (MX / VLC)", color = Color.White)
+                }
               }
             }
           }
@@ -330,15 +445,35 @@ fun AnimeVideoPlayerDialog(
               tint = Color.White,
             )
           }
-          Text(
-            text = title.ifBlank { "پخش ویدیو" },
-            color = Color.White,
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+          Column(
             modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
-          )
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+          ) {
+            Text(
+              text = title.ifBlank { "پخش ویدیو" },
+              color = Color.White,
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            if (playbackAccess == "preview") {
+              Surface(
+                color = Color(0x99F59E0B),
+                shape = RoundedCornerShape(999.dp),
+                modifier = Modifier.testTag("player_guest_preview_pill"),
+              ) {
+                Text(
+                  text = "پیش‌نمایش مهمان (تا نیمه قسمت)",
+                  color = Color.White,
+                  fontSize = 10.sp,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                )
+              }
+            }
+          }
           IconButton(onClick = { openExternalPlayer() }) {
             Icon(
               Icons.AutoMirrored.Rounded.OpenInNew,
