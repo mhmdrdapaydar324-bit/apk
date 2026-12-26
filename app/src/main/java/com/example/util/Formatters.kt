@@ -15,7 +15,7 @@ object Formatters {
   private val TEHRAN_TZ: TimeZone = TimeZone.getTimeZone("Asia/Tehran")
   private val UTC_TZ: TimeZone = TimeZone.getTimeZone("UTC")
   private val isoMillisCache = LruCache<String, Long>(2048)
-  private val messageTimeCache = LruCache<String, String>(512)
+  private val messageTimeCache = LruCache<String, String>(1024)
   private val shortDateTimeCache = LruCache<String, String>(512)
   private val dayKeyCache = LruCache<String, String>(2048)
   private val dayHeaderCache = LruCache<String, String>(512)
@@ -105,7 +105,10 @@ object Formatters {
     return sb.toString()
   }
 
-  fun formatInt(value: Int): String = toPersianDigits(value.toString())
+  private val persianIntCache: Array<String> = Array(257) { n -> toPersianDigits(n.toString()) }
+
+  fun formatInt(value: Int): String =
+    if (value in 0..256) persianIntCache[value] else toPersianDigits(value.toString())
 
   fun parseHexColor(hex: String?, fallback: Color = Color(0xFF0284C7)): Color {
     if (hex.isNullOrBlank()) return fallback

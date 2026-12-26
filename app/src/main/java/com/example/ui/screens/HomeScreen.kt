@@ -1165,6 +1165,10 @@ fun HomeScreen(
                     )
                   }
                 )
+                val homeScrollQuery = remember(chatListState) { { chatListState.isScrollInProgress } }
+                CompositionLocalProvider(
+                  com.example.ui.components.LocalIsChatScrolling provides homeScrollQuery
+                ) {
                 LazyColumn(
                   state = chatListState,
                   modifier =
@@ -1233,6 +1237,7 @@ fun HomeScreen(
                       CardinalRowDivider(startIndent = 81.dp)
                     }
                   }
+                }
                 }
               }
             }
@@ -2412,9 +2417,13 @@ private fun ChatListRow(
     remember(redRaw, redExpiry) {
       Formatters.isRedBadgeActive(redRaw, redExpiry)
     }
-  val hasVipOrOfficial = isVerifiedBlue || isPremiumYellow || isPremiumRed || (chat.peer?.hasVipOrOfficialBadge() == true)
+  val rawStatusEmoji =
+    if (!isSaved) (liveBadge?.statusEmoji ?: chat.peer?.statusEmoji)?.takeIf { it.isNotBlank() } else null
   val statusEmoji =
-    if (hasVipOrOfficial && !isSaved) (liveBadge?.statusEmoji ?: chat.peer?.statusEmoji)?.takeIf { it.isNotBlank() } else null
+    if (rawStatusEmoji != null &&
+      (isVerifiedBlue || isPremiumYellow || isPremiumRed ||
+        (liveBadge == null && chat.peer?.hasVipOrOfficialBadge() == true))
+    ) rawStatusEmoji else null
   val lastMsg = chat.lastMessage
   val timeRaw = lastMsg?.createdAt ?: chat.lastMessageAt ?: chat.createdAt
   val timeText = remember(timeRaw) { Formatters.formatShortDateTime(timeRaw) }
@@ -2472,6 +2481,7 @@ private fun ChatListRow(
           isSupportBot = isSupportBot,
         ),
         size = 54.dp,
+        compactListMode = true,
         onlineBorderColor = if (chat.isPinned) extColors.topBarBackground else extColors.listBackground,
       )
       if (isSelected) {

@@ -310,6 +310,7 @@ fun SearchAndDiscoverScreen(
                 ringStyle = resolveAvatarRingStyle(user.isVerifiedBlue, user.isPremiumYellow),
                 onlineBorderColor = extColors.listBackground,
                 size = 48.dp,
+                compactListMode = true,
               )
               Column(modifier = Modifier.weight(1f)) {
                 Row(
@@ -470,6 +471,7 @@ private fun DiscoverRow(
         avatarIsHeavy = item.avatarIsHeavy,
         ringStyle = resolveAvatarRingStyle(item.isVerifiedBlue, item.isPremiumYellow),
         size = 48.dp,
+        compactListMode = true,
       )
       Column(modifier = Modifier.weight(1f)) {
         Row(

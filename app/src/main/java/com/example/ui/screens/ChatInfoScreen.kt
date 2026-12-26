@@ -1083,6 +1083,7 @@ fun ChatInfoScreen(
                         isSupportBot = member.isSupportBot,
                       ),
                       size = 44.dp,
+                      compactListMode = true,
                     )
                     Column(
                       modifier = Modifier.weight(1f),
@@ -1436,6 +1437,7 @@ fun ChatInfoScreen(
                     avatarColor = contact.avatarColor,
                     avatarIsHeavy = contact.avatarIsHeavy,
                     size = 34.dp,
+                    compactListMode = true,
                   )
                   Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -1560,6 +1562,7 @@ fun ChatInfoScreen(
               isSupportBot = actionMember.isSupportBot,
             ),
             size = 44.dp,
+            compactListMode = true,
           )
           Column(modifier = Modifier.weight(1f)) {
             Row(

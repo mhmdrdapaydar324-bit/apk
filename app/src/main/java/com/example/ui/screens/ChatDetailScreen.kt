@@ -75,7 +75,9 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -102,6 +104,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
@@ -2433,6 +2436,29 @@ fun ChatDetailScreen(
           }
         }
 
+        val richTextCallbacks =
+          remember(bubbleActions) {
+            RichTextCallbacks(
+              onUsernameClick = bubbleActions::onUsernameClick,
+              onHashtagClick = bubbleActions::onHashtagClick,
+              onPermalinkClick = bubbleActions::onPermalinkClick,
+              onInviteCodeClick = bubbleActions::onInviteCodeClick,
+              onUrlClick = bubbleActions::onUrlClick,
+            )
+          }
+        val typography = MaterialTheme.typography
+        val bubbleTextStyles =
+          remember(typography) {
+            BubbleTextStyles(
+              systemPill = typography.labelSmall.copy(fontSize = 12.sp),
+              datePill = typography.labelSmall.copy(fontSize = 11.5.sp),
+              senderName = typography.labelMedium.copy(fontSize = 13.sp),
+              replySender = typography.labelSmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
+              replyBody = typography.bodySmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
+              statusEmoji = TextStyle(fontSize = 12.5.sp),
+            )
+          }
+
         val swipeReplyState = remember(effectiveChatId) { SwipeReplyState() }
         val swipeTriggerPx = remember(density) { with(density) { 54.dp.toPx() } }
         val swipeMaxDragPx = remember(density) { with(density) { 82.dp.toPx() } }
@@ -2703,10 +2729,31 @@ fun ChatDetailScreen(
           itemsIndexed(
             items = displayedMessages,
             key = { _, msg -> msg.id },
-            contentType = { _, msg ->
+            contentType = { index, msg ->
+              val isGroupChat = chat?.type == "group"
               when {
                 msg.messageType == "system" -> 0
                 msg.isDeleted || msg.messageType == "deleted" -> 1
+                msg.messageType == "text" && isGroupChat -> {
+                  val first = firstInGroupByIndex.getOrElse(index) { true }
+                  val last = lastInGroupByIndex.getOrElse(index) { true }
+                  val msgSenderIdHint = msg.senderId ?: msg.sender?.id
+                  val badgeHint = msgSenderIdHint?.let { id -> mainState.activeChatSenderBadges[id] ?: state.senderBadges[id] }
+                  val hasVipBorderHint =
+                    !msg.isMine &&
+                      ((badgeHint?.isVerifiedBlue ?: (msg.sender?.isVerifiedBlue == true)) ||
+                        (badgeHint?.isPremiumYellow ?: (msg.sender?.isPremiumYellow == true)))
+                  val baseType =
+                    when {
+                      msg.isMine && last -> 2
+                      msg.isMine -> 11
+                      first && last -> 3
+                      first -> 12
+                      last -> 13
+                      else -> 14
+                    }
+                  if (hasVipBorderHint) baseType + 20 else baseType
+                }
                 msg.messageType == "text" && msg.isMine -> 2
                 msg.messageType == "text" -> 3
                 msg.messageType == "image" || msg.messageType == "image_link" -> 4
@@ -2725,10 +2772,10 @@ fun ChatDetailScreen(
             val showUnreadDivider = unreadDividerMessageId == msg.id && state.sessionUnreadCount > 0
             val needsHeaderWrapper = dayLabel.isNotEmpty() || showUnreadDivider
             val itemTopPad = if (dayLabel.isNotEmpty()) 0.dp else if (isFirstInGroup) 10.dp else 3.dp
+            val rawReactions = mainState.activeChatReactions[msg.id] ?: msg.reactions
             val liveReactions =
-              remember(mainState.activeChatReactions[msg.id], msg.reactions) {
-                val raw = mainState.activeChatReactions[msg.id] ?: msg.reactions
-                if (raw.isNullOrEmpty()) ImmutableReactions.Empty else ImmutableReactions(raw)
+              remember(rawReactions) {
+                if (rawReactions.isNullOrEmpty()) ImmutableReactions.Empty else ImmutableReactions(rawReactions)
               }
             val msgSenderId = msg.senderId ?: msg.sender?.id
             val liveSenderBadge =
@@ -2751,7 +2798,7 @@ fun ChatDetailScreen(
                 chat?.myRole == "admin"
             val curUser = mainState.currentUser
 
-            val bubbleContent: @Composable (Modifier) -> Unit = { bubbleMod ->
+            if (!needsHeaderWrapper) {
               MessageBubbleItem(
                 message = effectiveMsg,
                 reactions = liveReactions,
@@ -2794,69 +2841,111 @@ fun ChatDetailScreen(
                 isGifSavedOverride = null,
                 downloadPrefsOverride = screenDownloadPrefs,
                 actions = bubbleActions,
-                modifier = bubbleMod,
+                richTextCallbacks = richTextCallbacks,
+                textStyles = bubbleTextStyles,
+                modifier = Modifier.padding(top = itemTopPad),
               )
-            }
-
-            if (!needsHeaderWrapper) {
-              bubbleContent(Modifier.padding(top = itemTopPad))
             } else {
-            Column(
-              modifier = Modifier.fillMaxWidth().padding(top = itemTopPad)
-            ) {
-              if (dayLabel.isNotEmpty()) {
-                Box(
-                  modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                  contentAlignment = Alignment.Center,
-                ) {
+              Column(
+                modifier = Modifier.fillMaxWidth().padding(top = itemTopPad)
+              ) {
+                if (dayLabel.isNotEmpty()) {
                   Box(
-                    modifier =
-                      Modifier
-                        .background(extColors.datePillBg, PillShape)
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
                   ) {
-                    Text(
-                      text = dayLabel,
-                      style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
-                      fontWeight = FontWeight.Medium,
-                      color = Color.White,
+                    Box(
+                      modifier =
+                        Modifier
+                          .background(extColors.datePillBg, PillShape)
+                          .padding(horizontal = 12.dp, vertical = 4.dp),
+                    ) {
+                      Text(
+                        text = dayLabel,
+                        style = bubbleTextStyles.datePill,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White,
+                      )
+                    }
+                  }
+                }
+                if (showUnreadDivider) {
+                  Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp, horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    HorizontalDivider(
+                      modifier = Modifier.weight(1f),
+                      thickness = 0.75.dp,
+                      color = extColors.accent.copy(alpha = 0.4f),
+                    )
+                    Surface(
+                      color = extColors.accentSoft,
+                      shape = PillShape,
+                      border = BorderStroke(0.5.dp, extColors.accent.copy(alpha = 0.35f)),
+                    ) {
+                      Text(
+                        text = "${Formatters.formatInt(state.sessionUnreadCount)} پیام جدید",
+                        style = bubbleTextStyles.datePill,
+                        fontWeight = FontWeight.SemiBold,
+                        color = extColors.accentText,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                      )
+                    }
+                    HorizontalDivider(
+                      modifier = Modifier.weight(1f),
+                      thickness = 0.75.dp,
+                      color = extColors.accent.copy(alpha = 0.4f),
                     )
                   }
                 }
+                MessageBubbleItem(
+                  message = effectiveMsg,
+                  reactions = liveReactions,
+                  chatType = chat?.type ?: "private",
+                  themeKey = activeThemeKey,
+                  outgoingBrush = hoistedOutgoingBrush,
+                  outgoingTextColor = hoistedOutgoingTextColor,
+                  outgoingMetaColor = hoistedOutgoingMetaColor,
+                  messageFontSizeSp = messageFontSize,
+                  signMessages = chat?.signMessages == true,
+                  allowGlassMessages = chat?.allowGlassMessages == true,
+                  protectContent = chat?.protectContent == true,
+                  canReply = canSendMessage && !isSupportBot && msg.id > 0L,
+                  canClosePoll = canClosePoll,
+                  canQuickReact = !state.isPreview && msg.id > 0L && !msg.isDeleted && quickReactEmoji != null,
+                  canQuickForward = !state.isPreview && chat?.type == "channel" && !msg.isDeleted && chat.protectContent != true && msg.id > 0L,
+                  isFirstInGroup = isFirstInGroup,
+                  isLastInGroup = isLastInGroup,
+                  maxBubbleWidth = bubbleMaxWidth,
+                  liveSenderBadge = liveSenderBadge,
+                  currentUserName = curUser?.fullName,
+                  currentUserAvatarUrl = curUser?.avatarUrl,
+                  currentUserAvatarColor = curUser?.avatarColor,
+                  currentUserAvatarIsHeavy = curUser?.avatarIsHeavy == true,
+                  currentUserIsSupportBot = curUser?.isSupportBot == true,
+                  currentUserIsVerifiedBlue = hoistedCurrentUserIsVerifiedBlue,
+                  currentUserIsPremiumYellow = hoistedCurrentUserIsPremiumYellow,
+                  currentUserIsPremiumRed = hoistedCurrentUserIsPremiumRed,
+                  peerMaxReadId = peerMaxReadId,
+                  peerMaxDeliveredId = peerMaxDeliveredId,
+                  isSelectionMode = isSelectionMode,
+                  isSelected = msg.id in selectedMessageIds,
+                  isHighlighted = highlightedMessageId == msg.id,
+                  highlightUsername = hoistedHighlightUsername,
+                  swipeReplyState = swipeReplyState,
+                  swipeTriggerPx = swipeTriggerPx,
+                  pendingUpload = pendingUploads[msg.id],
+                  downloadedRecordOverride = null,
+                  downloadTaskStateOverride = null,
+                  isGifSavedOverride = null,
+                  downloadPrefsOverride = screenDownloadPrefs,
+                  actions = bubbleActions,
+                  richTextCallbacks = richTextCallbacks,
+                  textStyles = bubbleTextStyles,
+                )
               }
-              if (unreadDividerMessageId == msg.id && state.sessionUnreadCount > 0) {
-                Row(
-                  modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp, horizontal = 4.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                  HorizontalDivider(
-                    modifier = Modifier.weight(1f),
-                    thickness = 0.75.dp,
-                    color = extColors.accent.copy(alpha = 0.4f),
-                  )
-                  Surface(
-                    color = extColors.accentSoft,
-                    shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(0.5.dp, extColors.accent.copy(alpha = 0.35f)),
-                  ) {
-                    Text(
-                      text = "${Formatters.formatInt(state.sessionUnreadCount)} پیام جدید",
-                      style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
-                      fontWeight = FontWeight.SemiBold,
-                      color = extColors.accentText,
-                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                    )
-                  }
-                  HorizontalDivider(
-                    modifier = Modifier.weight(1f),
-                    thickness = 0.75.dp,
-                    color = extColors.accent.copy(alpha = 0.4f),
-                  )
-                }
-              }
-              bubbleContent(Modifier)
-            }
             }
           }
           if (state.isLoadingOlder) {
@@ -4064,6 +4153,25 @@ private interface MessageBubbleActions {
   fun onSharedAnimeClick(card: com.example.data.anime.SharedAnimeCard)
 }
 
+@Immutable
+private class RichTextCallbacks(
+  val onUsernameClick: (String) -> Unit,
+  val onHashtagClick: (String) -> Unit,
+  val onPermalinkClick: (String, Long) -> Unit,
+  val onInviteCodeClick: (String) -> Unit,
+  val onUrlClick: (String) -> Unit,
+)
+
+@Immutable
+private data class BubbleTextStyles(
+  val systemPill: TextStyle,
+  val datePill: TextStyle,
+  val senderName: TextStyle,
+  val replySender: TextStyle,
+  val replyBody: TextStyle,
+  val statusEmoji: TextStyle,
+)
+
 @Composable
 private fun ChatBottomFloatingBadges(
   mainViewModel: MainViewModel,
@@ -4400,11 +4508,102 @@ private fun UnifiedInputTray(
   }
 }
 
-private val GOLD_BADGE_BORDER_BRUSH =
-  Brush.linearGradient(listOf(PremiumGoldStart, PremiumGoldEnd))
-private val DUAL_BADGE_BORDER_BRUSH =
-  Brush.linearGradient(listOf(Color(0xFF2AABEE), Color(0xFFF59E0B)))
+private val GOLD_BADGE_BORDER_COLORS = listOf(PremiumGoldStart, PremiumGoldEnd)
+private val DUAL_BADGE_BORDER_COLORS = listOf(Color(0xFF2AABEE), Color(0xFFF59E0B))
+private val DUAL_BADGE_BORDER_SOLID = Color(0xFFF59E0B)
 private val BLUE_BADGE_BORDER_SOLID = VerifiedBlue
+
+private data class BubbleCornerRadii(
+  val topStartDp: Float,
+  val topEndDp: Float,
+  val bottomEndDp: Float,
+  val bottomStartDp: Float,
+)
+
+private val BubbleRadiiMineSingle = BubbleCornerRadii(16f, 16f, 16f, 4f)
+private val BubbleRadiiMineFirst = BubbleCornerRadii(16f, 16f, 16f, 6f)
+private val BubbleRadiiMineMiddle = BubbleCornerRadii(6f, 16f, 16f, 6f)
+private val BubbleRadiiMineLast = BubbleCornerRadii(6f, 16f, 16f, 4f)
+private val BubbleRadiiPeerSingle = BubbleCornerRadii(16f, 16f, 4f, 16f)
+private val BubbleRadiiPeerFirst = BubbleCornerRadii(16f, 16f, 6f, 16f)
+private val BubbleRadiiPeerMiddle = BubbleCornerRadii(16f, 6f, 6f, 16f)
+private val BubbleRadiiPeerLast = BubbleCornerRadii(16f, 6f, 4f, 16f)
+
+private fun Modifier.drawVipBubbleSurface(
+  bgBrush: Brush?,
+  bgColor: Color,
+  radii: BubbleCornerRadii,
+  borderTier: Int, // 1 = blue, 2 = gold, 3 = dual
+): Modifier = drawWithCache {
+  val w = size.width
+  val h = size.height
+  val strokePx = 1.25.dp.toPx()
+  val half = strokePx * 0.5f
+  val isLtr = layoutDirection == LayoutDirection.Ltr
+  val tl = (if (isLtr) radii.topStartDp else radii.topEndDp).dp.toPx()
+  val tr = (if (isLtr) radii.topEndDp else radii.topStartDp).dp.toPx()
+  val br = (if (isLtr) radii.bottomEndDp else radii.bottomStartDp).dp.toPx()
+  val bl = (if (isLtr) radii.bottomStartDp else radii.bottomEndDp).dp.toPx()
+  val bgPath =
+    Path().apply {
+      addRoundRect(
+        RoundRect(
+          left = 0f,
+          top = 0f,
+          right = w,
+          bottom = h,
+          topLeftCornerRadius = CornerRadius(tl, tl),
+          topRightCornerRadius = CornerRadius(tr, tr),
+          bottomRightCornerRadius = CornerRadius(br, br),
+          bottomLeftCornerRadius = CornerRadius(bl, bl),
+        )
+      )
+    }
+  val borderPath =
+    Path().apply {
+      addRoundRect(
+        RoundRect(
+          left = half,
+          top = half,
+          right = (w - half).coerceAtLeast(half),
+          bottom = (h - half).coerceAtLeast(half),
+          topLeftCornerRadius = CornerRadius((tl - half).coerceAtLeast(0f)),
+          topRightCornerRadius = CornerRadius((tr - half).coerceAtLeast(0f)),
+          bottomRightCornerRadius = CornerRadius((br - half).coerceAtLeast(0f)),
+          bottomLeftCornerRadius = CornerRadius((bl - half).coerceAtLeast(0f)),
+        )
+      )
+    }
+  val strokeStyle = Stroke(width = strokePx)
+  val useFlatBorder = com.example.CardinalApplication.effectiveLowRam || borderTier == 1
+  val solidBorderColor =
+    when (borderTier) {
+      3 -> DUAL_BADGE_BORDER_SOLID
+      2 -> PremiumGoldStart
+      else -> BLUE_BADGE_BORDER_SOLID
+    }
+  val gradientBorderBrush =
+    if (!useFlatBorder) {
+      Brush.linearGradient(
+        colors = if (borderTier == 3) DUAL_BADGE_BORDER_COLORS else GOLD_BADGE_BORDER_COLORS,
+        start = Offset.Zero,
+        end = Offset(w, h),
+      )
+    } else null
+
+  onDrawBehind {
+    if (bgBrush != null) {
+      drawPath(path = bgPath, brush = bgBrush)
+    } else {
+      drawPath(path = bgPath, color = bgColor)
+    }
+    if (gradientBorderBrush != null) {
+      drawPath(path = borderPath, brush = gradientBorderBrush, style = strokeStyle)
+    } else {
+      drawPath(path = borderPath, color = solidBorderColor, style = strokeStyle)
+    }
+  }
+}
 
 private val BubbleShapeMineSingle =
   RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomEnd = 16.dp, bottomStart = 4.dp)
@@ -4475,6 +4674,8 @@ private fun MessageBubbleItem(
   isGifSavedOverride: Boolean? = null,
   downloadPrefsOverride: DownloadPreferences? = null,
   actions: MessageBubbleActions,
+  richTextCallbacks: RichTextCallbacks,
+  textStyles: BubbleTextStyles,
   modifier: Modifier = Modifier,
 ) {
   val extColors = LocalCardinalColors.current
@@ -4483,21 +4684,7 @@ private fun MessageBubbleItem(
   val formattedTime = remember(message.createdAt) { Formatters.formatMessageTime(message.createdAt) }
   val latestMessage by rememberUpdatedState(message)
   val onMenuClick = remember(message.id, actions) { { actions.onMenuClick(latestMessage) } }
-  val onEnterSelection = remember(message.id, actions) { { actions.onEnterSelection(latestMessage) } }
   val onToggleSelect = remember(message.id, actions) { { actions.onToggleSelect(latestMessage) } }
-  val onQuickReact: (() -> Unit)? =
-    remember(canQuickReact, message.id, actions) {
-      if (canQuickReact) ({ actions.onQuickReact(latestMessage) }) else null
-    }
-  val onQuickForward: (() -> Unit)? =
-    remember(canQuickForward, message.id, actions) {
-      if (canQuickForward) ({ actions.onQuickForward(latestMessage) }) else null
-    }
-  val onSeenByClick = remember(message.id, actions) { { actions.onSeenByClick(message.id) } }
-  val onVotePoll: (List<Int>) -> Unit = remember(message.id, actions) { { actions.onVotePoll(message.id, it) } }
-  val onViewPollVoters = remember(message.id, actions) { { actions.onViewPollVoters(message.id) } }
-  val onClosePoll = remember(message.id, actions) { { actions.onClosePoll(message.id) } }
-  val onReactionToggle: (String) -> Unit = remember(message.id, actions) { { actions.onReactionToggle(message.id, it) } }
 
   if (message.messageType == "system") {
     Box(
@@ -4517,7 +4704,7 @@ private fun MessageBubbleItem(
       ) {
         Text(
           text = message.body.orEmpty(),
-          style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
+          style = textStyles.systemPill,
           color = Color.White,
         )
       }
@@ -4565,24 +4752,33 @@ private fun MessageBubbleItem(
   val senderIsPremiumYellow =
     liveSenderBadge?.isPremiumYellow
       ?: if (isMine) currentUserIsPremiumYellow else (message.sender?.isPremiumYellow == true)
+  val needsRedBadgeLookup = chatType != "channel" && isFirstInGroup
   val senderIsPremiumRed =
-    chatType != "channel" &&
+    needsRedBadgeLookup &&
       Formatters.isRedBadgeActive(
         liveSenderBadge?.isPremiumRed
           ?: liveSenderBadge?.canAccessAnimeHome
           ?: if (isMine) currentUserIsPremiumRed else ((message.sender?.isPremiumRed == true) || (message.sender?.canAccessAnimeHome == true)),
         liveSenderBadge?.redBadgeExpiresAt ?: message.sender?.redBadgeExpiresAt,
       )
-  val senderHasVip =
-    senderIsVerifiedBlue || senderIsPremiumYellow || senderIsPremiumRed || (message.sender?.hasVipOrOfficialBadge() == true)
+  val rawStatusEmoji =
+    if (isFirstInGroup) {
+      (liveSenderBadge?.statusEmoji ?: message.sender?.statusEmoji)?.takeIf { it.isNotBlank() }
+    } else null
   val senderStatusEmoji =
-    if (senderHasVip) (liveSenderBadge?.statusEmoji ?: message.sender?.statusEmoji)?.takeIf { it.isNotBlank() } else null
-  val isGroupBubbleWithDualBadge =
-    chatType == "group" && senderIsVerifiedBlue && senderIsPremiumYellow
-  val isGroupBubbleWithGoldBadge =
-    chatType == "group" && senderIsPremiumYellow && !senderIsVerifiedBlue
-  val isGroupBubbleWithBlueBadge =
-    chatType == "group" && senderIsVerifiedBlue && !senderIsPremiumYellow
+    if (rawStatusEmoji != null &&
+      (senderIsVerifiedBlue || senderIsPremiumYellow || senderIsPremiumRed ||
+        (liveSenderBadge == null && message.sender?.hasVipOrOfficialBadge() == true))
+    ) rawStatusEmoji else null
+  val groupBadgeBorderTier =
+    if (chatType == "group") {
+      when {
+        senderIsVerifiedBlue && senderIsPremiumYellow -> 3
+        senderIsPremiumYellow -> 2
+        senderIsVerifiedBlue -> 1
+        else -> 0
+      }
+    } else 0
   val textColor = if (isMine) outgoingTextColor else extColors.incomingText
   val metaColor = if (isMine) outgoingMetaColor else extColors.textDim
   val linkColor = if (isMine) {
@@ -4628,12 +4824,12 @@ private fun MessageBubbleItem(
       { if (isSelectionMode) onToggleSelect() else onMenuClick() }
     }
   val onBubbleDoubleTap: (() -> Unit)? =
-    remember(isSelectionMode, message.isDeleted, message.id, onQuickReact, bubbleHaptic) {
-      if (!isSelectionMode && !message.isDeleted && message.id > 0L && onQuickReact != null) {
+    remember(isSelectionMode, message.isDeleted, message.id, canQuickReact, actions, bubbleHaptic) {
+      if (!isSelectionMode && !message.isDeleted && message.id > 0L && canQuickReact) {
         {
           bubbleHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
           heartBurstTrigger++
-          onQuickReact()
+          actions.onQuickReact(latestMessage)
         }
       } else null
     }
@@ -4646,7 +4842,7 @@ private fun MessageBubbleItem(
         .let { base ->
           if (isSelectable) {
             base.clickable(
-              interactionSource = remember { MutableInteractionSource() },
+              interactionSource = null,
               indication = null,
               onClick = onBubbleTap,
             )
@@ -4775,7 +4971,7 @@ private fun MessageBubbleItem(
         !message.isDeleted &&
         !protectContent &&
         message.messageType != "system" &&
-        onQuickForward != null
+        canQuickForward
     if (showChannelQuickForward) {
       Box(
         modifier =
@@ -4787,7 +4983,7 @@ private fun MessageBubbleItem(
               if (extColors.isDark) Color(0xFF1F2633).copy(alpha = 0.78f)
               else Color.Black.copy(alpha = 0.28f)
             )
-            .clickable { onQuickForward?.invoke() }
+            .clickable { actions.onQuickForward(latestMessage) }
             .testTag("channel_quick_forward_${message.id}"),
         contentAlignment = Alignment.Center,
       ) {
@@ -4810,29 +5006,36 @@ private fun MessageBubbleItem(
             Modifier.widthIn(min = if (isJumboEmoji) 56.dp else 72.dp, max = effectiveMaxWidth)
               .let { mod ->
                 if (isJumboEmoji) return@let mod
-                val withBg =
+                if (groupBadgeBorderTier > 0) {
+                  val radii =
+                    if (isMine) {
+                      when {
+                        isFirstInGroup && isLastInGroup -> BubbleRadiiMineSingle
+                        isFirstInGroup -> BubbleRadiiMineFirst
+                        isLastInGroup -> BubbleRadiiMineLast
+                        else -> BubbleRadiiMineMiddle
+                      }
+                    } else {
+                      when {
+                        isFirstInGroup && isLastInGroup -> BubbleRadiiPeerSingle
+                        isFirstInGroup -> BubbleRadiiPeerFirst
+                        isLastInGroup -> BubbleRadiiPeerLast
+                        else -> BubbleRadiiPeerMiddle
+                      }
+                    }
+                  mod.drawVipBubbleSurface(
+                    bgBrush = if (isMine) outgoingBrush else null,
+                    bgColor = extColors.incomingBubble,
+                    radii = radii,
+                    borderTier = groupBadgeBorderTier,
+                  )
+                } else {
                   if (isMine) mod.background(outgoingBrush, bubbleShape)
                   else mod.background(extColors.incomingBubble, bubbleShape)
-                when {
-                  isGroupBubbleWithDualBadge ->
-                    if (com.example.CardinalApplication.effectiveLowRam) {
-                      withBg.border(1.25.dp, Color(0xFFF59E0B), bubbleShape)
-                    } else {
-                      withBg.border(1.25.dp, DUAL_BADGE_BORDER_BRUSH, bubbleShape)
-                    }
-                    isGroupBubbleWithGoldBadge ->
-                      if (com.example.CardinalApplication.effectiveLowRam) {
-                        withBg.border(1.25.dp, PremiumGoldStart, bubbleShape)
-                      } else {
-                        withBg.border(1.25.dp, GOLD_BADGE_BORDER_BRUSH, bubbleShape)
-                      }
-                    isGroupBubbleWithBlueBadge ->
-                      withBg.border(1.25.dp, BLUE_BADGE_BORDER_SOLID, bubbleShape)
-                    else -> withBg
-                  }
                 }
+              }
                 .combinedClickable(
-                  interactionSource = remember { MutableInteractionSource() },
+                  interactionSource = null,
                   indication = null,
                   onClick = onBubbleTap,
                   onLongClick = null,
@@ -4879,7 +5082,7 @@ private fun MessageBubbleItem(
               ) {
                 Text(
                   text = message.sender.fullName,
-                  style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp),
+                  style = textStyles.senderName,
                   fontWeight = FontWeight.SemiBold,
                   color = senderColor,
                   maxLines = 1,
@@ -4892,7 +5095,7 @@ private fun MessageBubbleItem(
                   isPremiumRed = senderIsPremiumRed,
                 )
                 if (senderStatusEmoji != null) {
-                  Text(text = senderStatusEmoji, fontSize = 12.5.sp)
+                  Text(text = senderStatusEmoji, style = textStyles.statusEmoji, maxLines = 1)
                 }
               }
             }
@@ -4955,7 +5158,7 @@ private fun MessageBubbleItem(
                 ) {
                   Text(
                     text = message.replyTo.senderName ?: "پیام",
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
+                    style = textStyles.replySender,
                     color = if (isMine) extColors.outgoingReplyBar else extColors.accentText,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -4967,7 +5170,7 @@ private fun MessageBubbleItem(
                     }
                   Text(
                     text = replyPreviewText,
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp, lineHeight = 14.sp),
+                    style = textStyles.replyBody,
                     color = textColor.copy(alpha = 0.85f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -5078,6 +5281,9 @@ private fun MessageBubbleItem(
             }
 
             if (message.poll != null) {
+              val onVotePoll = remember(message.id, actions) { { idxs: List<Int> -> actions.onVotePoll(message.id, idxs) } }
+              val onViewPollVoters = remember(message.id, actions) { { actions.onViewPollVoters(message.id) } }
+              val onClosePoll = remember(message.id, actions) { { actions.onClosePoll(message.id) } }
               PollBubbleCard(
                 poll = message.poll,
                 textColor = textColor,
@@ -5090,9 +5296,12 @@ private fun MessageBubbleItem(
                 modifier = Modifier.widthIn(min = 210.dp, max = effectiveMaxWidth).padding(bottom = 4.dp),
               )
             } else if (!message.body.isNullOrBlank() && message.messageType != "contact") {
-              val sharedAnimeCard = remember(message.body) {
-                com.example.data.anime.AnimeShareCodec.decodeOrNull(message.body)
-              }
+              val sharedAnimeCard =
+                if (message.body.contains(com.example.data.anime.AnimeShareCodec.OPEN_TAG)) {
+                  remember(message.body) {
+                    com.example.data.anime.AnimeShareCodec.decodeOrNull(message.body)
+                  }
+                } else null
               val bodyTextToRender = parsedGlass?.cleanText ?: message.body
               if (sharedAnimeCard != null) {
                 com.example.ui.components.SharedAnimeMessageCard(
@@ -5111,22 +5320,17 @@ private fun MessageBubbleItem(
                   lineHeight = 52.sp,
                 )
               } else if (bodyTextToRender.isNotBlank()) {
-                val onUsernameClickRef = remember(actions) { actions::onUsernameClick }
-                val onHashtagClickRef = remember(actions) { actions::onHashtagClick }
-                val onPermalinkClickRef = remember(actions) { actions::onPermalinkClick }
-                val onInviteCodeClickRef = remember(actions) { actions::onInviteCodeClick }
-                val onUrlClickRef = remember(actions) { actions::onUrlClick }
                 RichMessageText(
                   text = bodyTextToRender,
                   textColor = textColor,
                   linkColor = linkColor,
                   fontSize = messageFontSizeSp.sp,
                   highlightUsername = highlightUsername,
-                  onUsernameClick = onUsernameClickRef,
-                  onHashtagClick = onHashtagClickRef,
-                  onPermalinkClick = onPermalinkClickRef,
-                  onInviteCodeClick = onInviteCodeClickRef,
-                  onUrlClick = onUrlClickRef,
+                  onUsernameClick = richTextCallbacks.onUsernameClick,
+                  onHashtagClick = richTextCallbacks.onHashtagClick,
+                  onPermalinkClick = richTextCallbacks.onPermalinkClick,
+                  onInviteCodeClick = richTextCallbacks.onInviteCodeClick,
+                  onUrlClick = richTextCallbacks.onUrlClick,
                   onPlainTextClick = onBubbleTap,
                   onLongPress = null,
                   onDoubleTap = onBubbleDoubleTap,
@@ -5333,7 +5537,7 @@ private fun MessageBubbleItem(
                 val tickClick =
                   when {
                     status == "failed" -> onMenuClick
-                    chatType == "group" && message.id > 0L -> onSeenByClick
+                    chatType == "group" && message.id > 0L -> remember(message.id, actions) { { actions.onSeenByClick(message.id) } }
                     else -> null
                   }
                 if (tickClick != null) {
@@ -5371,38 +5575,20 @@ private fun MessageBubbleItem(
 
       val reactionItems = reactions.items
       if (reactionItems.isNotEmpty()) {
-        val renderReactionChip: @Composable (ReactionDto) -> Unit = { reaction ->
-          val chipBg =
-            if (reaction.reactedByMe) extColors.accentSoft
-            else if (extColors.isDark) Color(0xFF1F2530)
-            else Color.White.copy(alpha = 0.94f)
-          val chipBorderColor =
-            if (reaction.reactedByMe) extColors.accent.copy(alpha = 0.65f)
-            else extColors.divider
-          val chipBorderWidth = if (reaction.reactedByMe) 0.9.dp else 0.5.dp
+        val onReactionToggle =
+          remember(message.id, actions) { { emoji: String -> actions.onReactionToggle(message.id, emoji) } }
+        if (reactionItems.size <= 3) {
           Row(
-            modifier =
-              Modifier
-                .height(26.dp)
-                .background(chipBg, ReactionChipShape)
-                .border(chipBorderWidth, chipBorderColor, ReactionChipShape)
-                .clickable { onReactionToggle(reaction.emoji) }
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(top = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
           ) {
-            Text(text = reaction.emoji, fontSize = 13.sp)
-            Text(
-              text = Formatters.formatInt(reaction.count),
-              style = MaterialTheme.typography.labelSmall,
-              color = if (reaction.reactedByMe) extColors.accentText else extColors.textPrimary,
-              fontWeight = FontWeight.SemiBold,
-            )
-          }
-        }
-        if (reactionItems.size == 1) {
-          Row(modifier = Modifier.padding(top = 4.dp)) {
-            renderReactionChip(reactionItems[0])
+            for (i in reactionItems.indices) {
+              ReactionChip(
+                reaction = reactionItems[i],
+                extColors = extColors,
+                onToggle = onReactionToggle,
+              )
+            }
           }
         } else {
           FlowRow(
@@ -5410,7 +5596,13 @@ private fun MessageBubbleItem(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
           ) {
-            reactionItems.forEach { reaction -> renderReactionChip(reaction) }
+            for (i in reactionItems.indices) {
+              ReactionChip(
+                reaction = reactionItems[i],
+                extColors = extColors,
+                onToggle = onReactionToggle,
+              )
+            }
           }
         }
       }
@@ -5445,6 +5637,41 @@ private fun MessageBubbleItem(
     }
   }
   }
+  }
+}
+
+@Composable
+private fun ReactionChip(
+  reaction: ReactionDto,
+  extColors: CardinalExtendedColors,
+  onToggle: (String) -> Unit,
+) {
+  val chipBg =
+    if (reaction.reactedByMe) extColors.accentSoft
+    else if (extColors.isDark) Color(0xFF1F2530)
+    else Color.White.copy(alpha = 0.94f)
+  val chipBorderColor =
+    if (reaction.reactedByMe) extColors.accent.copy(alpha = 0.65f)
+    else extColors.divider
+  val chipBorderWidth = if (reaction.reactedByMe) 0.9.dp else 0.5.dp
+  Row(
+    modifier =
+      Modifier
+        .height(26.dp)
+        .background(chipBg, ReactionChipShape)
+        .border(chipBorderWidth, chipBorderColor, ReactionChipShape)
+        .clickable { onToggle(reaction.emoji) }
+        .padding(horizontal = 8.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(4.dp),
+  ) {
+    Text(text = reaction.emoji, fontSize = 13.sp)
+    Text(
+      text = Formatters.formatInt(reaction.count),
+      style = MaterialTheme.typography.labelSmall,
+      color = if (reaction.reactedByMe) extColors.accentText else extColors.textPrimary,
+      fontWeight = FontWeight.SemiBold,
+    )
   }
 }
 
@@ -5853,7 +6080,7 @@ private fun ChatComposerBar(
   val isVoiceMode = !hasAnyChar && !isEditing && waitSec == 0
   val canTapSend = draftTextSnapshot.isNotBlank() && waitSec == 0
   var isSendPressed by remember { mutableStateOf(false) }
-  val isUltraLiteComposer = CardinalApplication.effectiveUltraLowEnd
+  val isUltraLiteComposer = CardinalApplication.effectiveLowRam
   val targetSendScale = if (isSendPressed) 0.90f else 1f
   val targetSendBg =
     when {

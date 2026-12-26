@@ -1128,7 +1128,11 @@ private fun AnimeShowcaseView(
               contentPadding = PaddingValues(horizontal = 12.dp),
               horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-              items(state.items.take(16), key = { "latest_${it.url}" }) { item ->
+              items(
+                items = state.items.take(16),
+                key = { "latest_${it.url}" },
+                contentType = { "anime_poster" },
+              ) { item ->
                 AnimePosterCard(
                   item = item,
                   siteBaseUrl = siteBaseUrl,
@@ -1153,7 +1157,11 @@ private fun AnimeShowcaseView(
               contentPadding = PaddingValues(horizontal = 12.dp),
               horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-              items(spotlightCards, key = { "gcard_${it.key}" }) { genre ->
+              items(
+                items = spotlightCards,
+                key = { "gcard_${it.key}" },
+                contentType = { "genre_card" },
+              ) { genre ->
                 val colors = remember(genre.key) { genreGradient(genre.key) }
                 Surface(
                   onClick = { onSelectGenre(genre.key) },
@@ -1203,7 +1211,11 @@ private fun AnimeShowcaseView(
                 contentPadding = PaddingValues(horizontal = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
               ) {
-                items(state.popularItems, key = { "pop_${it.url}" }) { item ->
+                items(
+                  items = state.popularItems,
+                  key = { "pop_${it.url}" },
+                  contentType = { "anime_poster" },
+                ) { item ->
                   AnimePosterCard(
                     item = item,
                     siteBaseUrl = siteBaseUrl,
@@ -1533,7 +1545,11 @@ private fun AnimeGridView(
           verticalArrangement = Arrangement.spacedBy(10.dp),
           modifier = Modifier.weight(1f).fillMaxWidth(),
         ) {
-          items(state.items, key = { "${it.siteKey}_${it.url}" }) { item ->
+          items(
+            items = state.items,
+            key = { "${it.siteKey}_${it.url}" },
+            contentType = { "anime_poster" },
+          ) { item ->
             val baseUrl = sitesByKey[item.siteKey]?.baseUrl ?: activeSite?.baseUrl.orEmpty()
             AnimePosterCard(
               item = item,
@@ -1615,7 +1631,11 @@ private fun AnimeBookmarksGrid(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier.fillMaxSize(),
       ) {
-        items(bookmarks, key = { "${it.siteKey}_${it.url}" }) { bm ->
+        items(
+          items = bookmarks,
+          key = { "${it.siteKey}_${it.url}" },
+          contentType = { "anime_bookmark" },
+        ) { bm ->
           val card = remember(bm) {
             AnimeCardItem(
               siteKey = bm.siteKey,

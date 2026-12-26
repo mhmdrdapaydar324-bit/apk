@@ -46,20 +46,20 @@ fun AnimePosterImage(
 ) {
   val context = LocalContext.current
   val lowRam = CardinalApplication.effectiveLowRam
-  val chain = remember(url, widthPx) {
+  val effectiveW = if (lowRam) widthPx.coerceAtMost(240) else widthPx
+  val effectiveH = if (lowRam) heightPx.coerceAtMost(360) else heightPx
+  val chain = remember(url, effectiveW) {
     if (url.isBlank()) emptyList()
-    else AnimeSiteHelpers.posterFallbackChain(url, width = widthPx.coerceAtLeast(320))
+    else AnimeSiteHelpers.posterFallbackChain(url, width = effectiveW.coerceAtLeast(240))
   }
   var attemptIdx by remember(url) { mutableIntStateOf(0) }
   val latestAttemptIdx by rememberUpdatedState(attemptIdx)
   val currentUrl = chain.getOrElse(attemptIdx) { "" }
 
   Box(
-    modifier = modifier.background(
-      Brush.linearGradient(
-        listOf(Color(0xFF1F2436), Color(0xFF141824))
-      )
-    ),
+    modifier =
+      if (lowRam) modifier.background(Color(0xFF1A1F2E))
+      else modifier.background(POSTER_PLACEHOLDER_BRUSH),
     contentAlignment = Alignment.Center,
   ) {
     Icon(
@@ -73,11 +73,11 @@ fun AnimePosterImage(
         val referer = remember(currentUrl, siteBaseUrl) {
           AnimeSiteHelpers.refererForPoster(currentUrl, siteBaseUrl)
         }
-        val request = remember(currentUrl, referer, widthPx, heightPx, lowRam) {
+        val request = remember(currentUrl, referer, effectiveW, effectiveH, lowRam) {
           ImageRequest.Builder(context)
             .data(currentUrl)
             .apply { referer?.let { addHeader("Referer", it) } }
-            .size(widthPx, heightPx)
+            .size(effectiveW, effectiveH)
             .crossfade(0)
             .bitmapConfig(if (lowRam) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
             .build()
@@ -98,3 +98,6 @@ fun AnimePosterImage(
     }
   }
 }
+
+private val POSTER_PLACEHOLDER_BRUSH =
+  Brush.linearGradient(listOf(Color(0xFF1F2436), Color(0xFF141824)))

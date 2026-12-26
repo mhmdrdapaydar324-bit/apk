@@ -146,6 +146,7 @@ class CardinalApplication : Application(), ImageLoaderFactory {
           am.isLowRamDevice ||
             am.memoryClass <= 256 ||
             totalGb in 0.1..4.3 ||
+            Build.VERSION.SDK_INT <= Build.VERSION_CODES.P ||
             (cores <= 4 && totalGb <= 6.5) ||
             (Build.VERSION.SDK_INT <= Build.VERSION_CODES.R && totalGb <= 6.2)
         val ultra =
@@ -295,7 +296,7 @@ class CardinalApplication : Application(), ImageLoaderFactory {
         }
         add(VideoFrameDecoder.Factory())
       }
-      .allowHardware(Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && !effectiveUltraLowEnd)
+      .allowHardware(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !effectiveUltraLowEnd)
       .allowRgb565(true)
       .bitmapConfig(if (effectiveLowRam) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
       .bitmapFactoryMaxParallelism(
@@ -309,12 +310,12 @@ class CardinalApplication : Application(), ImageLoaderFactory {
         MemoryCache.Builder(this)
           .maxSizePercent(
             when {
-              effectiveUltraLowEnd -> 0.05
-              effectiveLowRam -> 0.08
-              else -> 0.15
+              effectiveUltraLowEnd -> 0.08
+              effectiveLowRam -> 0.12
+              else -> 0.16
             }
           )
-          .weakReferencesEnabled(!effectiveLowRam)
+          .weakReferencesEnabled(!effectiveUltraLowEnd)
           .build()
       }
       .diskCache {

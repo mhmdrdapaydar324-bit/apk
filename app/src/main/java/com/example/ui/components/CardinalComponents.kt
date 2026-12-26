@@ -64,6 +64,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -105,6 +106,8 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextGeometricTransform
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -116,8 +119,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.Coil
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
+import coil.memory.MemoryCache
 import coil.request.ImageRequest
 import coil.request.repeatCount
 import coil.request.videoFrameMillis
@@ -138,6 +143,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import com.example.ui.theme.*
@@ -152,8 +158,47 @@ import kotlinx.coroutines.withContext
 
 enum class CardinalBadgeKind { BLUE, YELLOW, RED }
 
+private val combinedBadgeBitmapCache = LruCache<Long, ImageBitmap>(32)
+
+private fun renderCombinedBadgeBitmap(
+  mask: Int,
+  px: Int,
+  gapPx: Int,
+): ImageBitmap {
+  val key = (mask.toLong() shl 40) or (px.toLong() shl 16) or gapPx.toLong()
+  combinedBadgeBitmapCache.get(key)?.let { return it }
+  val count = Integer.bitCount(mask).coerceAtLeast(1)
+  val totalW = (count * px + (count - 1) * gapPx).coerceAtLeast(1)
+  val safeH = px.coerceAtLeast(1)
+  val bitmap = ImageBitmap(totalW, safeH)
+  val canvas = Canvas(bitmap)
+  val drawScope = CanvasDrawScope()
+  drawScope.draw(
+    density = androidx.compose.ui.unit.Density(1f),
+    layoutDirection = LayoutDirection.Ltr,
+    canvas = canvas,
+    size = Size(totalW.toFloat(), safeH.toFloat()),
+  ) {
+    var x = 0
+    if ((mask and 1) != 0) {
+      drawImage(renderVerifiedBadgeBitmap(safeH, CardinalBadgeKind.BLUE), dstOffset = IntOffset(x, 0))
+      x += safeH + gapPx
+    }
+    if ((mask and 2) != 0) {
+      drawImage(renderVerifiedBadgeBitmap(safeH, CardinalBadgeKind.YELLOW), dstOffset = IntOffset(x, 0))
+      x += safeH + gapPx
+    }
+    if ((mask and 4) != 0) {
+      drawImage(renderVerifiedBadgeBitmap(safeH, CardinalBadgeKind.RED), dstOffset = IntOffset(x, 0))
+    }
+  }
+  combinedBadgeBitmapCache.put(key, bitmap)
+  return bitmap
+}
+
 /**
- * Displays Blue Official Verification Badge, Yellow Premium Checkmark Badge, and/or Red Badge.
+ * Displays Blue Official Verification Badge, Yellow Premium Checkmark Badge, and/or Red Badge
+ * as a single cached bitmap Image to avoid multi-node Row overhead in fast-scrolling lists.
  */
 @Composable
 fun VerifiedBadgesRow(
@@ -163,22 +208,37 @@ fun VerifiedBadgesRow(
   badgeSize: Dp = 16.dp,
   isPremiumRed: Boolean = false,
 ) {
-  if (!isVerifiedBlue && !isPremiumYellow && !isPremiumRed) return
-  Row(
-    modifier = modifier,
-    horizontalArrangement = Arrangement.spacedBy(3.dp),
-    verticalAlignment = Alignment.CenterVertically,
-  ) {
-    if (isVerifiedBlue) {
-      OfficialBlueBadge(size = badgeSize)
-    }
-    if (isPremiumYellow) {
-      PremiumYellowBadge(size = badgeSize)
-    }
-    if (isPremiumRed) {
-      PremiumRedBadge(size = badgeSize)
-    }
+  val mask =
+    (if (isVerifiedBlue) 1 else 0) or
+      (if (isPremiumYellow) 2 else 0) or
+      (if (isPremiumRed) 4 else 0)
+  if (mask == 0) return
+  val density = LocalDensity.current
+  val px = with(density) { badgeSize.roundToPx().coerceAtLeast(1) }
+  if (Integer.bitCount(mask) == 1) {
+    val kind =
+      when (mask) {
+        1 -> CardinalBadgeKind.BLUE
+        2 -> CardinalBadgeKind.YELLOW
+        else -> CardinalBadgeKind.RED
+      }
+    val bitmap = remember(px, kind) { renderVerifiedBadgeBitmap(px, kind) }
+    Image(
+      bitmap = bitmap,
+      contentDescription = null,
+      modifier = modifier.size(badgeSize),
+    )
+    return
   }
+  val gapPx = with(density) { 3.dp.roundToPx().coerceAtLeast(1) }
+  val count = Integer.bitCount(mask)
+  val totalWidth = badgeSize * count + 3.dp * (count - 1)
+  val combined = remember(mask, px, gapPx) { renderCombinedBadgeBitmap(mask, px, gapPx) }
+  Image(
+    bitmap = combined,
+    contentDescription = null,
+    modifier = modifier.size(width = totalWidth, height = badgeSize),
+  )
 }
 
 private val verifiedBadgeBitmapCache = LruCache<Long, ImageBitmap>(24)
@@ -609,23 +669,24 @@ fun CardinalAvatar(
     } else {
       null
     }
-  var sessionRequestedHeavyLoad by remember(resolvedUrl) { mutableStateOf(false) }
-  val userRequestedHeavyLoad = sessionRequestedHeavyLoad || userRequestedHeavyFromGlobal
+  val sessionHeavyState =
+    if (needsHeavyLookup) remember(resolvedUrl) { mutableStateOf(false) } else null
+  val userRequestedHeavyLoad = (sessionHeavyState?.value == true) || userRequestedHeavyFromGlobal
   val bgColor = remember(avatarColor) { Formatters.parseHexColor(avatarColor, fallback = VerifiedBlue) }
   val useFlatLowRamBg = compactListMode && CardinalApplication.effectiveLowRam
   val avatarBrush =
-    if (useFlatLowRamBg) {
-      remember(bgColor) { SolidColor(bgColor) }
-    } else {
-      remember(bgColor) {
-        val colorKey = bgColor.value.toLong()
-        avatarBrushCache.get(colorKey)
-          ?: Brush.linearGradient(
+    remember(bgColor, useFlatLowRamBg) {
+      val colorKey = (bgColor.value.toLong()) xor (if (useFlatLowRamBg) 1L else 0L)
+      avatarBrushCache.get(colorKey)
+        ?: (if (useFlatLowRamBg) {
+          SolidColor(bgColor)
+        } else {
+          Brush.linearGradient(
             colors = listOf(bgColor, bgColor.copy(alpha = 0.78f)),
             start = Offset.Zero,
             end = Offset(140f, 140f),
-          ).also { avatarBrushCache.put(colorKey, it) }
-      }
+          )
+        }).also { avatarBrushCache.put(colorKey, it) }
     }
   val savedBrush = SAVED_AVATAR_BRUSH
   val supportBotBrush = SUPPORT_BOT_BRUSH
@@ -633,12 +694,7 @@ fun CardinalAvatar(
     if (isSavedMessages || isSupportBot) AvatarRingStyle.BLUE
     else ringStyle
 
-  val ringBrush = when (effectiveRing) {
-    AvatarRingStyle.GOLD -> RING_GOLD_BRUSH
-    AvatarRingStyle.BLUE -> RING_BLUE_BRUSH
-    AvatarRingStyle.DUAL -> RING_DUAL_BRUSH
-    AvatarRingStyle.NONE -> null
-  }
+  val hasRing = effectiveRing != AvatarRingStyle.NONE
 
   val canRequestHeavy =
     onClick == null && !resolvedUrl.isNullOrBlank() && avatarIsHeavy && !userRequestedHeavyLoad
@@ -660,11 +716,11 @@ fun CardinalAvatar(
       Modifier.fillMaxSize()
     }
 
-  val innerRingPad = if (ringBrush != null) (if (size >= 48.dp) 2.5.dp else 2.dp) else 0.dp
+  val innerRingPad = if (hasRing) (if (size >= 48.dp) 2.5.dp else 2.dp) else 0.dp
   val ringStrokeDp = if (size >= 48.dp) 2.2.dp else 1.8.dp
-  val density = LocalDensity.current
   val ringBitmap =
-    if (effectiveRing != AvatarRingStyle.NONE) {
+    if (hasRing) {
+      val density = LocalDensity.current
       val sizePx = with(density) { size.roundToPx().coerceAtLeast(4) }
       val strokePx = with(density) { ringStrokeDp.toPx().coerceAtLeast(1f) }
       remember(effectiveRing, sizePx, strokePx) {
@@ -673,76 +729,51 @@ fun CardinalAvatar(
     } else null
 
   Box(modifier = outerModifier, contentAlignment = Alignment.Center) {
-    Box(modifier = clickLayerModifier, contentAlignment = Alignment.Center) {
-      if (ringBitmap != null) {
-        Image(
-          bitmap = ringBitmap,
-          contentDescription = null,
-          modifier = Modifier.fillMaxSize(),
-        )
-        Box(
-          modifier = Modifier.fillMaxSize().padding(innerRingPad),
-          contentAlignment = Alignment.Center,
-        ) {
-          if (isSavedMessages) {
-            Box(
-              modifier = Modifier.fillMaxSize().clip(CircleShape).background(savedBrush),
-              contentAlignment = Alignment.Center,
-            ) {
-              Icon(
-                imageVector = Icons.Default.Bookmark,
-                contentDescription = "پیام‌های ذخیره‌شده رسمی کاردینال",
-                tint = Color.White,
-                modifier = Modifier.size(size * 0.44f),
+    Box(
+      modifier =
+        if (ringBitmap != null) {
+          clickLayerModifier
+            .drawBehind {
+              drawImage(
+                image = ringBitmap,
+                dstSize = IntSize(this.size.width.toInt(), this.size.height.toInt()),
               )
             }
-          } else {
-            CardinalAvatarInner(
-              title = title,
-              resolvedUrl = resolvedUrl,
-              dataBitmap = dataBitmap,
-              avatarBrush = if (isSupportBot) supportBotBrush else avatarBrush,
-              isSupportBot = isSupportBot,
-              shouldLoadImage = shouldLoadImage,
-              canRequestHeavy = canRequestHeavy,
-              size = size - innerRingPad * 2,
-              compactListMode = compactListMode,
-              onRequestHeavy = {
-                sessionRequestedHeavyLoad = true
-                if (!resolvedUrl.isNullOrBlank()) onMarkHeavyDownloaded?.invoke(resolvedUrl)
-              },
-            )
-          }
+            .padding(innerRingPad)
+        } else {
+          clickLayerModifier
+        },
+      contentAlignment = Alignment.Center,
+    ) {
+      if (isSavedMessages) {
+        Box(
+          modifier = Modifier.fillMaxSize().clip(CircleShape).background(savedBrush),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            imageVector = Icons.Default.Bookmark,
+            contentDescription = "پیام‌های ذخیره‌شده",
+            tint = Color.White,
+            modifier = Modifier.size(size * (if (ringBitmap != null) 0.44f else 0.48f)),
+          )
         }
-    } else if (isSavedMessages) {
-      Box(
-        modifier = Modifier.fillMaxSize().background(savedBrush, CircleShape),
-        contentAlignment = Alignment.Center,
-      ) {
-        Icon(
-          imageVector = Icons.Default.Bookmark,
-          contentDescription = "پیام‌های ذخیره‌شده",
-          tint = Color.White,
-          modifier = Modifier.size(size * 0.48f),
+      } else {
+        CardinalAvatarInner(
+          title = title,
+          resolvedUrl = resolvedUrl,
+          dataBitmap = dataBitmap,
+          avatarBrush = if (isSupportBot) supportBotBrush else avatarBrush,
+          isSupportBot = isSupportBot,
+          shouldLoadImage = shouldLoadImage,
+          canRequestHeavy = canRequestHeavy,
+          size = if (ringBitmap != null) size - innerRingPad * 2 else size,
+          compactListMode = compactListMode,
+          onRequestHeavy = {
+            sessionHeavyState?.value = true
+            if (!resolvedUrl.isNullOrBlank()) onMarkHeavyDownloaded?.invoke(resolvedUrl)
+          },
         )
       }
-    } else {
-      CardinalAvatarInner(
-        title = title,
-        resolvedUrl = resolvedUrl,
-        dataBitmap = dataBitmap,
-        avatarBrush = if (isSupportBot) supportBotBrush else avatarBrush,
-        isSupportBot = isSupportBot,
-        shouldLoadImage = shouldLoadImage,
-        canRequestHeavy = canRequestHeavy,
-        size = size,
-        compactListMode = compactListMode,
-        onRequestHeavy = {
-          sessionRequestedHeavyLoad = true
-          if (!resolvedUrl.isNullOrBlank()) onMarkHeavyDownloaded?.invoke(resolvedUrl)
-        },
-      )
-    }
     }
 
     if (isOnline && !isSavedMessages) {
@@ -823,23 +854,46 @@ private fun CardinalAvatarInner(
           size <= 64.dp -> 144
           else -> decodePx
         }
-      val imageRequest =
-        remember(resolvedUrl, context, targetPx, lowRamOrCompact) {
-          ImageRequest.Builder(context)
-            .data(resolvedUrl)
-            .memoryCacheKey("${resolvedUrl}_${targetPx}")
-            .size(coil.size.Size(targetPx, targetPx))
-            .precision(Precision.EXACT)
-            .bitmapConfig(if (lowRamOrCompact) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
-            .crossfade(false)
-            .build()
+      val cacheKey = "${resolvedUrl}_${targetPx}"
+      val scrollQuery = LocalIsChatScrolling.current
+      val canLoadImmediately =
+        remember(cacheKey, context, lowRamOrCompact) {
+          if (!lowRamOrCompact) {
+            true
+          } else {
+            val isMemCached =
+              Coil.imageLoader(context).memoryCache?.get(MemoryCache.Key(cacheKey)) != null
+            isMemCached || !scrollQuery()
+          }
         }
-      AsyncImage(
-        model = imageRequest,
-        contentDescription = title,
-        contentScale = ContentScale.Crop,
-        modifier = Modifier.fillMaxSize(),
-      )
+      var allowDecode by remember(cacheKey, canLoadImmediately) {
+        mutableStateOf(canLoadImmediately)
+      }
+      if (!allowDecode) {
+        LaunchedEffect(cacheKey, scrollQuery) {
+          snapshotFlow { !scrollQuery() }.first { it }
+          allowDecode = true
+        }
+      }
+      if (allowDecode) {
+        val imageRequest =
+          remember(resolvedUrl, cacheKey, context, targetPx, lowRamOrCompact) {
+            ImageRequest.Builder(context)
+              .data(resolvedUrl)
+              .memoryCacheKey(cacheKey)
+              .size(coil.size.Size(targetPx, targetPx))
+              .precision(Precision.EXACT)
+              .bitmapConfig(if (lowRamOrCompact) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
+              .crossfade(false)
+              .build()
+          }
+        AsyncImage(
+          model = imageRequest,
+          contentDescription = title,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier.fillMaxSize(),
+        )
+      }
     }
 
     if (canRequestHeavy) {
@@ -920,76 +974,163 @@ fun DeliveryTicks(
         }
       }
       if (pillBg != null) {
-        DoubleCheckCanvas(
+        CachedTickImage(
+          isDouble = true,
           color = tickColor,
-          modifier =
-            Modifier
-              .background(pillBg, TickPillShape)
-              .then(if (pillBorder != null) Modifier.border(0.8.dp, pillBorder, TickPillShape) else Modifier)
-              .padding(horizontal = 5.dp, vertical = 1.5.dp),
+          pillBg = pillBg,
+          pillBorder = pillBorder,
         )
       } else {
-        DoubleCheckCanvas(color = tickColor)
+        CachedTickImage(isDouble = true, color = tickColor)
       }
     }
     "delivered" -> {
       val color = if (inOutgoingBubble) {
         if (isDarkTheme) Color(0xD9FFFFFF) else Color(0xFF475569)
       } else tintDefault
-      DoubleCheckCanvas(color = color)
+      CachedTickImage(isDouble = true, color = color)
     }
     "sent" -> {
       val color = if (inOutgoingBubble) {
         if (isDarkTheme) Color(0xC7FFFFFF) else Color(0xFF475569)
       } else tintDefault
-      SingleCheckCanvas(color = color)
+      CachedTickImage(isDouble = false, color = color)
     }
   }
 }
 
-private val TickPillShape = RoundedCornerShape(50)
+private data class DeliveryTickCacheKey(
+  val isDouble: Boolean,
+  val color: Long,
+  val pillBg: Long,
+  val pillBorder: Long,
+  val wPx: Int,
+  val hPx: Int,
+  val borderPx: Int,
+)
 
-@Composable
-private fun SingleCheckCanvas(color: Color, modifier: Modifier = Modifier) {
-  Spacer(
-    modifier =
-      modifier.size(width = 14.dp, height = 13.dp).drawWithCache {
-        val sx = size.width / 16f
-        val sy = size.height / 16f
-        val path = Path().apply {
-          moveTo(2.6f * sx, 8.6f * sy)
-          lineTo(6.4f * sx, 12.4f * sy)
-          lineTo(13.8f * sx, 4.2f * sy)
-        }
-        val stroke = Stroke(width = 2.4f * sx.coerceAtLeast(sy), cap = StrokeCap.Round, join = StrokeJoin.Round)
-        onDrawBehind { drawPath(path = path, color = color, style = stroke) }
-      },
-  )
+private val deliveryTickBitmapCache = LruCache<DeliveryTickCacheKey, ImageBitmap>(32)
+
+private fun renderDeliveryTickBitmap(
+  isDouble: Boolean,
+  color: Color,
+  pillBg: Color?,
+  pillBorder: Color?,
+  wPx: Int,
+  hPx: Int,
+  padHPx: Float,
+  padVPx: Float,
+  borderPx: Float,
+): ImageBitmap {
+  val key =
+    DeliveryTickCacheKey(
+      isDouble = isDouble,
+      color = color.value.toLong(),
+      pillBg = pillBg?.value?.toLong() ?: 0L,
+      pillBorder = pillBorder?.value?.toLong() ?: 0L,
+      wPx = wPx,
+      hPx = hPx,
+      borderPx = borderPx.toInt(),
+    )
+  deliveryTickBitmapCache.get(key)?.let { return it }
+  val safeW = wPx.coerceAtLeast(1)
+  val safeH = hPx.coerceAtLeast(1)
+  val bitmap = ImageBitmap(safeW, safeH)
+  val canvas = Canvas(bitmap)
+  val drawScope = CanvasDrawScope()
+  drawScope.draw(
+    density = androidx.compose.ui.unit.Density(1f),
+    layoutDirection = LayoutDirection.Ltr,
+    canvas = canvas,
+    size = Size(safeW.toFloat(), safeH.toFloat()),
+  ) {
+    val w = size.width
+    val h = size.height
+    if (pillBg != null) {
+      val cr = CornerRadius(h / 2f, h / 2f)
+      drawRoundRect(color = pillBg, cornerRadius = cr)
+      if (pillBorder != null && borderPx > 0f) {
+        val half = borderPx * 0.5f
+        drawRoundRect(
+          color = pillBorder,
+          topLeft = Offset(half, half),
+          size = Size((w - borderPx).coerceAtLeast(1f), (h - borderPx).coerceAtLeast(1f)),
+          cornerRadius = CornerRadius(((h - borderPx) / 2f).coerceAtLeast(0f)),
+          style = Stroke(width = borderPx),
+        )
+      }
+    }
+    val innerW = (w - padHPx * 2f).coerceAtLeast(1f)
+    val innerH = (h - padVPx * 2f).coerceAtLeast(1f)
+    if (isDouble) {
+      val sx = innerW / 24f
+      val sy = innerH / 16f
+      val first = Path().apply {
+        moveTo(padHPx + 1.8f * sx, padVPx + 8.6f * sy)
+        lineTo(padHPx + 5.6f * sx, padVPx + 12.4f * sy)
+        lineTo(padHPx + 13.6f * sx, padVPx + 3.8f * sy)
+      }
+      val second = Path().apply {
+        moveTo(padHPx + 9.8f * sx, padVPx + 9.2f * sy)
+        lineTo(padHPx + 12.8f * sx, padVPx + 12.4f * sy)
+        lineTo(padHPx + 21.4f * sx, padVPx + 3.8f * sy)
+      }
+      val stroke = Stroke(width = 2.35f * minOf(sx, sy), cap = StrokeCap.Round, join = StrokeJoin.Round)
+      drawPath(path = first, color = color, style = stroke)
+      drawPath(path = second, color = color, style = stroke)
+    } else {
+      val sx = innerW / 16f
+      val sy = innerH / 16f
+      val path = Path().apply {
+        moveTo(padHPx + 2.6f * sx, padVPx + 8.6f * sy)
+        lineTo(padHPx + 6.4f * sx, padVPx + 12.4f * sy)
+        lineTo(padHPx + 13.8f * sx, padVPx + 4.2f * sy)
+      }
+      val stroke = Stroke(width = 2.4f * sx.coerceAtLeast(sy), cap = StrokeCap.Round, join = StrokeJoin.Round)
+      drawPath(path = path, color = color, style = stroke)
+    }
+  }
+  deliveryTickBitmapCache.put(key, bitmap)
+  return bitmap
 }
 
 @Composable
-private fun DoubleCheckCanvas(color: Color, modifier: Modifier = Modifier) {
-  Spacer(
-    modifier =
-      modifier.size(width = 20.dp, height = 13.dp).drawWithCache {
-        val sx = size.width / 24f
-        val sy = size.height / 16f
-        val first = Path().apply {
-          moveTo(1.8f * sx, 8.6f * sy)
-          lineTo(5.6f * sx, 12.4f * sy)
-          lineTo(13.6f * sx, 3.8f * sy)
-        }
-        val second = Path().apply {
-          moveTo(9.8f * sx, 9.2f * sy)
-          lineTo(12.8f * sx, 12.4f * sy)
-          lineTo(21.4f * sx, 3.8f * sy)
-        }
-        val stroke = Stroke(width = 2.35f * minOf(sx, sy), cap = StrokeCap.Round, join = StrokeJoin.Round)
-        onDrawBehind {
-          drawPath(path = first, color = color, style = stroke)
-          drawPath(path = second, color = color, style = stroke)
-        }
-      },
+private fun CachedTickImage(
+  isDouble: Boolean,
+  color: Color,
+  pillBg: Color? = null,
+  pillBorder: Color? = null,
+  modifier: Modifier = Modifier,
+) {
+  val density = LocalDensity.current
+  val hasPill = pillBg != null
+  val padH = if (hasPill) 5.dp else 0.dp
+  val padV = if (hasPill) 1.5.dp else 0.dp
+  val totalW = (if (isDouble) 20.dp else 14.dp) + padH * 2
+  val totalH = 13.dp + padV * 2
+  val wPx = with(density) { totalW.roundToPx().coerceAtLeast(1) }
+  val hPx = with(density) { totalH.roundToPx().coerceAtLeast(1) }
+  val padHPx = with(density) { padH.toPx() }
+  val padVPx = with(density) { padV.toPx() }
+  val borderPx = if (pillBorder != null) with(density) { 0.8.dp.toPx() } else 0f
+  val bitmap =
+    remember(isDouble, color, pillBg, pillBorder, wPx, hPx, borderPx) {
+      renderDeliveryTickBitmap(
+        isDouble = isDouble,
+        color = color,
+        pillBg = pillBg,
+        pillBorder = pillBorder,
+        wPx = wPx,
+        hPx = hPx,
+        padHPx = padHPx,
+        padVPx = padVPx,
+        borderPx = borderPx,
+      )
+    }
+  Image(
+    bitmap = bitmap,
+    contentDescription = null,
+    modifier = modifier.size(width = totalW, height = totalH),
   )
 }
 
@@ -1116,7 +1257,7 @@ fun CardinalTypingDots(
   color: Color = MaterialTheme.colorScheme.primary,
   modifier: Modifier = Modifier,
 ) {
-  if (CardinalApplication.effectiveUltraLowEnd) {
+  if (CardinalApplication.effectiveLowRam) {
     var step by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) {
       while (true) {
@@ -1172,10 +1313,10 @@ fun CardinalTypingDots(
 
 @Composable
 fun ShimmerChatListPlaceholder(count: Int = 6) {
-  val ultraLite = CardinalApplication.effectiveUltraLowEnd
+  val lowRamPlaceholder = CardinalApplication.effectiveLowRam
   val shimmerColor = MaterialTheme.colorScheme.surfaceVariant
   val containerModifier =
-    if (ultraLite) {
+    if (lowRamPlaceholder) {
       Modifier.fillMaxWidth()
         .padding(horizontal = 16.dp, vertical = 8.dp)
         .graphicsLayer { this.alpha = 0.45f }
@@ -4265,13 +4406,20 @@ private fun RichTextParagraph(
   val themeBodyLarge = MaterialTheme.typography.bodyLarge
   val baseStyle =
     remember(textColor, fontSize, themeBodyLarge) {
-      themeBodyLarge.copy(
-        color = textColor,
-        fontSize = if (fontSize != TextUnit.Unspecified) fontSize else themeBodyLarge.fontSize,
-        lineHeight = if (fontSize != TextUnit.Unspecified) (fontSize.value * 1.48f).sp else themeBodyLarge.lineHeight,
-      )
+      val key =
+        RichBaseStyleKey(
+          color = textColor.value.toLong(),
+          fontSizeBits = if (fontSize != TextUnit.Unspecified) fontSize.value.toBits() else -1,
+          baseFontSizeBits = themeBodyLarge.fontSize.value.toBits(),
+          baseLineHeightBits = themeBodyLarge.lineHeight.value.toBits(),
+        )
+      RICH_BASE_STYLE_CACHE.get(key)
+        ?: themeBodyLarge.copy(
+          color = textColor,
+          fontSize = if (fontSize != TextUnit.Unspecified) fontSize else themeBodyLarge.fontSize,
+          lineHeight = if (fontSize != TextUnit.Unspecified) (fontSize.value * 1.48f).sp else themeBodyLarge.lineHeight,
+        ).also { RICH_BASE_STYLE_CACHE.put(key, it) }
     }
-  val cleanHighlightUser = highlightUsername?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }
   val isPlainText = remember(text) { !hasPotentialRichTokens(text) }
   if (isPlainText) {
     Text(
@@ -4282,19 +4430,9 @@ private fun RichTextParagraph(
     return
   }
 
+  val cleanHighlightUser = highlightUsername?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }
   var revealedSpoilers by remember(text) { mutableStateOf<Set<Int>>(emptySet()) }
-  val layoutHolder = remember(text) { TextLayoutResultHolder() }
   val codeBg = remember(textColor) { textColor.copy(alpha = 0.13f) }
-
-  val latestOnUsernameClick by rememberUpdatedState(onUsernameClick)
-  val latestOnInviteCodeClick by rememberUpdatedState(onInviteCodeClick)
-  val latestOnUrlClick by rememberUpdatedState(onUrlClick)
-  val latestOnHashtagClick by rememberUpdatedState(onHashtagClick)
-  val latestOnPermalinkClick by rememberUpdatedState(onPermalinkClick)
-  val latestOnPlainTextClick by rememberUpdatedState(onPlainTextClick)
-  val latestOnDoubleTap by rememberUpdatedState(onDoubleTap)
-  val latestOnLongPress by rememberUpdatedState(onLongPress)
-
   val annotated =
     remember(text, revealedSpoilers, textColor, linkColor, cleanHighlightUser, codeBg) {
       buildRichMessageAnnotatedString(
@@ -4306,6 +4444,28 @@ private fun RichTextParagraph(
         highlightUsername = cleanHighlightUser,
       )
     }
+  val hasClickableAnnotations =
+    remember(annotated) {
+      annotated.getStringAnnotations(0, annotated.length).isNotEmpty()
+    }
+  if (!hasClickableAnnotations) {
+    Text(
+      text = annotated,
+      style = baseStyle,
+      modifier = modifier,
+    )
+    return
+  }
+
+  val layoutHolder = remember(text) { TextLayoutResultHolder() }
+  val latestOnUsernameClick by rememberUpdatedState(onUsernameClick)
+  val latestOnInviteCodeClick by rememberUpdatedState(onInviteCodeClick)
+  val latestOnUrlClick by rememberUpdatedState(onUrlClick)
+  val latestOnHashtagClick by rememberUpdatedState(onHashtagClick)
+  val latestOnPermalinkClick by rememberUpdatedState(onPermalinkClick)
+  val latestOnPlainTextClick by rememberUpdatedState(onPlainTextClick)
+  val latestOnDoubleTap by rememberUpdatedState(onDoubleTap)
+  val latestOnLongPress by rememberUpdatedState(onLongPress)
   val latestAnnotated by rememberUpdatedState(annotated)
 
   val onTextLayoutCallback = remember(layoutHolder) { { res: TextLayoutResult -> layoutHolder.value = res } }
@@ -4418,7 +4578,16 @@ private data class RichTextCacheKey(
   val highlightUser: String?,
 )
 
-private val RICH_MESSAGE_CACHE = android.util.LruCache<RichTextCacheKey, AnnotatedString>(400)
+private data class RichBaseStyleKey(
+  val color: Long,
+  val fontSizeBits: Int,
+  val baseFontSizeBits: Int,
+  val baseLineHeightBits: Int,
+)
+
+private val RICH_BASE_STYLE_CACHE = LruCache<RichBaseStyleKey, TextStyle>(32)
+
+private val RICH_MESSAGE_CACHE = android.util.LruCache<RichTextCacheKey, AnnotatedString>(500)
 
 private val BOLD_SPAN_STYLE = SpanStyle(fontWeight = FontWeight.Bold)
 private val STRIKE_SPAN_STYLE = SpanStyle(textDecoration = TextDecoration.LineThrough)

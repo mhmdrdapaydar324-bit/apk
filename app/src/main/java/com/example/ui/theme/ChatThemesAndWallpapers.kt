@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.ImageBitmapConfig
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -107,7 +108,7 @@ object CardinalChatThemes {
 
   fun outgoingBrush(key: String?, isDark: Boolean): Brush {
     val spec = forKey(key)
-    if (com.example.CardinalApplication.effectiveUltraLowEnd) {
+    if (com.example.CardinalApplication.effectiveLowRam) {
       return androidx.compose.ui.graphics.SolidColor(if (isDark) spec.darkStart else spec.lightStart)
     }
     val colors = if (isDark) listOf(spec.darkStart, spec.darkEnd) else listOf(spec.lightStart, spec.lightEnd)
@@ -208,15 +209,19 @@ private fun isPatternedWallpaper(key: String): Boolean =
   }
 
 private fun getOrRenderWallpaperPattern(
-  key: String,
+  spec: WallpaperSpec,
   isDark: Boolean,
   widthPx: Int,
   heightPx: Int,
+  bakeBackground: Boolean,
 ): ImageBitmap {
-  val cacheKey = "${key}_${isDark}_${widthPx}x${heightPx}"
+  val key = spec.key
+  val cacheKey = "${key}_${isDark}_${widthPx}x${heightPx}_$bakeBackground"
   wallpaperPatternCache.get(cacheKey)?.let { return it }
 
-  val bitmap = ImageBitmap(widthPx, heightPx)
+  val bitmap =
+    if (bakeBackground) ImageBitmap(widthPx, heightPx, ImageBitmapConfig.Rgb565)
+    else ImageBitmap(widthPx, heightPx)
   val canvas = Canvas(bitmap)
   val drawScope = CanvasDrawScope()
   val w = widthPx.toFloat()
@@ -229,6 +234,10 @@ private fun getOrRenderWallpaperPattern(
     canvas = canvas,
     size = Size(w, h),
   ) {
+    if (bakeBackground) {
+      val colors = if (isDark) spec.darkColors else spec.lightColors
+      drawRect(brush = Brush.verticalGradient(colors))
+    }
     when (key) {
       "doodle" -> {
         val tint =
@@ -392,6 +401,27 @@ fun ChatWallpaperBackground(
     return
   }
 
+  val lowRam = com.example.CardinalApplication.effectiveLowRam
+  if (lowRam && isPatternedWallpaper(spec.key)) {
+    Spacer(
+      modifier =
+        modifier.fillMaxSize().drawWithCache {
+          val w = size.width.roundToInt().coerceAtLeast(1)
+          val h = size.height.roundToInt().coerceAtLeast(1)
+          val scale = minOf(0.35f, 320f / w, 712f / h)
+          val bw = (w * scale).roundToInt().coerceAtLeast(1)
+          val bh = (h * scale).roundToInt().coerceAtLeast(1)
+          val bakedBitmap =
+            getOrRenderWallpaperPattern(spec, isDark, bw, bh, bakeBackground = true)
+          val dstSize = IntSize(w, h)
+          onDrawBehind {
+            drawImage(image = bakedBitmap, dstSize = dstSize)
+          }
+        }
+    )
+    return
+  }
+
   val bgBrush =
     remember(wallpaperKey, isDark) {
       val colors = if (isDark) spec.darkColors else spec.lightColors
@@ -412,7 +442,8 @@ fun ChatWallpaperBackground(
             val scale = minOf(0.5f, 480f / w, 1066f / h)
             val bw = (w * scale).roundToInt().coerceAtLeast(1)
             val bh = (h * scale).roundToInt().coerceAtLeast(1)
-            val patternBitmap = getOrRenderWallpaperPattern(spec.key, isDark, bw, bh)
+            val patternBitmap =
+              getOrRenderWallpaperPattern(spec, isDark, bw, bh, bakeBackground = false)
             val dstSize = IntSize(w, h)
             onDrawBehind {
               drawImage(image = patternBitmap, dstSize = dstSize)

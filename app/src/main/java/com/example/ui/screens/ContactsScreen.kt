@@ -226,6 +226,7 @@ fun ContactsScreen(
                   ringStyle = resolveAvatarRingStyle(contact.isVerifiedBlue, contact.isPremiumYellow),
                   onlineBorderColor = extColors.listBackground,
                   size = 48.dp,
+                  compactListMode = true,
                 )
                 Column(modifier = Modifier.weight(1f)) {
                   Row(
