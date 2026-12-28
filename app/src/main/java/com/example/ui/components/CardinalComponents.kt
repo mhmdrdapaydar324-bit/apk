@@ -149,6 +149,8 @@ import kotlinx.coroutines.launch
 import com.example.ui.theme.*
 import com.example.util.AdTargetParser
 import com.example.util.Formatters
+import com.example.util.NetworkPolicyHelper
+import com.example.util.rememberCardinalNetworkType
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -1861,6 +1863,8 @@ fun LinkMediaCard(
       metaColor = metaColor,
       chatTitle = chatTitle,
       modifier = modifier,
+      downloadPrefsOverride = downloadPrefsOverride,
+      useHoistedState = useHoistedState,
     )
     return
   }
@@ -1930,21 +1934,12 @@ fun LinkMediaCard(
   val isDownloading = taskState is DownloadState.Downloading
   val downloadingInfo = taskState as? DownloadState.Downloading
   val failedInfo = taskState as? DownloadState.Failed
-  // NEVER auto-open un-downloaded GIFs over the network; images still respect auto-download prefs
-  var isRevealed by remember(media.url) {
-    mutableStateOf(
-      downloadedRecord != null ||
-        (isImage && (downloadPrefs.autoDownloadImagesWifi || downloadPrefs.autoDownloadMobileData))
-    )
-  }
-  if (isImage || isGif) {
-    val shouldAutoReveal =
-      downloadedRecord != null ||
-        (isImage && (downloadPrefs.autoDownloadImagesWifi || downloadPrefs.autoDownloadMobileData))
-    if (shouldAutoReveal && !isRevealed) {
-      isRevealed = true
-    }
-  }
+  val networkType by rememberCardinalNetworkType()
+  // Respect Wi-Fi vs Mobile Data + max MB limit strictly; never auto-open un-downloaded GIFs
+  var userTappedReveal by remember(safeMediaUrl) { mutableStateOf(false) }
+  val canAutoDownloadImg =
+    isImage && NetworkPolicyHelper.shouldAutoDownloadImage(downloadPrefs, networkType, media.sizeBytes)
+  val isRevealed = downloadedRecord != null || userTappedReveal || canAutoDownloadImg
   var showLightbox by remember { mutableStateOf(false) }
   var showVideoPlayer by remember { mutableStateOf(false) }
   var showWebView by remember { mutableStateOf(false) }
@@ -1966,7 +1961,7 @@ fun LinkMediaCard(
           chatTitle = chatTitle,
         )
       if (result is DownloadState.Completed) {
-        if (isImage || isGif) isRevealed = true
+        if (isImage || isGif) userTappedReveal = true
         if (autoOpenVideo && isVideo) showVideoPlayer = true
       }
     }
@@ -1990,7 +1985,6 @@ fun LinkMediaCard(
 
     val downloadedGifFile = localFile
     val isDownloaded = downloadedGifFile != null
-    val isUltraLite = CardinalApplication.effectiveUltraLowEnd
     val isLowRam = CardinalApplication.effectiveLowRam
     val activeInlineGifUrl: String? =
       if (!isDownloaded || !isLowRam) {
@@ -1999,15 +1993,17 @@ fun LinkMediaCard(
         val observed by ActiveInlineGifController.activeUrl.collectAsStateWithLifecycle()
         observed
       }
+    // Prevent deadlock on low-RAM devices when autoPlayGifs is enabled and no GIF is currently active
+    LaunchedEffect(downloadedGifFile?.absolutePath, downloadPrefs.autoPlayGifs, isLowRam, activeInlineGifUrl) {
+      if (downloadedGifFile != null && downloadPrefs.autoPlayGifs && isLowRam && activeInlineGifUrl == null) {
+        ActiveInlineGifController.activate(safeMediaUrl)
+      }
+    }
     val allowedByCoordinator = !isDownloaded || !isLowRam || activeInlineGifUrl == safeMediaUrl
     val shouldPlayInline =
       downloadedGifFile != null &&
         allowedByCoordinator &&
-        if (isUltraLite) {
-          userTappedToPlayGif
-        } else {
-          (downloadPrefs.autoPlayGifs || userTappedToPlayGif)
-        }
+        (downloadPrefs.autoPlayGifs || userTappedToPlayGif)
 
     Box(
       modifier =
@@ -2106,6 +2102,7 @@ fun LinkMediaCard(
               remember(downloadedGifFile.absolutePath, isVideoGif, context, gifPreviewDim) {
                 ImageRequest.Builder(context)
                   .data(downloadedGifFile)
+                  .memoryCacheKey("${downloadedGifFile.absolutePath}_preview_0")
                   .apply {
                     if (isVideoGif) videoFrameMillis(0L) else repeatCount(0)
                     if (CardinalApplication.effectiveLowRam) bitmapConfig(Bitmap.Config.RGB_565)
@@ -2166,19 +2163,34 @@ fun LinkMediaCard(
               onError = { gifError = true },
             )
           } else {
+            DisposableEffect(safeMediaUrl) {
+              onDispose { ActiveInlineGifController.deactivate(safeMediaUrl) }
+            }
             val scrollQuery = LocalIsChatScrolling.current
             var isChatScrolling by remember { mutableStateOf(scrollQuery()) }
+            var gifAnimatable by remember(downloadedGifFile.absolutePath, retryKey) {
+              mutableStateOf<android.graphics.drawable.Animatable?>(null)
+            }
             LaunchedEffect(scrollQuery) {
               snapshotFlow { scrollQuery() }
                 .distinctUntilChanged()
                 .collect { isChatScrolling = it }
             }
+            LaunchedEffect(isChatScrolling, gifAnimatable) {
+              val anim = gifAnimatable ?: return@LaunchedEffect
+              if (isChatScrolling) {
+                if (anim.isRunning) anim.stop()
+              } else if (!anim.isRunning) {
+                anim.start()
+              }
+            }
             val gifReq =
-              remember(downloadedGifFile.absolutePath, retryKey, isChatScrolling, context) {
+              remember(downloadedGifFile.absolutePath, retryKey, context) {
                 ImageRequest.Builder(context)
                   .data(downloadedGifFile)
+                  .memoryCacheKey("${downloadedGifFile.absolutePath}_loop_$retryKey")
                   .allowHardware(false)
-                  .repeatCount(if (isChatScrolling) 0 else -1)
+                  .repeatCount(-1)
                   .size(coil.size.Size(480, 480))
                   .precision(Precision.INEXACT)
                   .crossfade(false)
@@ -2192,6 +2204,13 @@ fun LinkMediaCard(
               onState = { st ->
                 gifLoading = st is AsyncImagePainter.State.Loading
                 gifError = st is AsyncImagePainter.State.Error
+                if (st is AsyncImagePainter.State.Success) {
+                  val anim = st.result.drawable as? android.graphics.drawable.Animatable
+                  gifAnimatable = anim
+                  if (anim != null) {
+                    if (isChatScrolling) anim.stop() else anim.start()
+                  }
+                }
               },
               modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp, max = 380.dp),
             )
@@ -2584,7 +2603,9 @@ fun LinkMediaCard(
     val extLabel = media.format?.uppercase()?.takeIf { it.isNotBlank() } ?: "MP4"
     val ultraLiteVideo = CardinalApplication.effectiveUltraLowEnd
     val lowRamVideo = CardinalApplication.effectiveLowRam
-    val skipRemoteVideoThumb = localFile == null && lowRamVideo
+    val skipRemoteVideoThumb =
+      localFile == null &&
+        (lowRamVideo || !NetworkPolicyHelper.shouldAutoDownloadImage(downloadPrefs, networkType, media.sizeBytes))
     val thumbData: Any = localFile ?: safeMediaUrl
     val thumbReq =
       remember(thumbData, context, skipRemoteVideoThumb, ultraLiteVideo, lowRamVideo) {
@@ -3031,7 +3052,10 @@ fun LinkMediaCard(
 
   if (showVideoPlayer) {
     val activeRec = downloadedRecord
-    val validLocalFile = localFile?.takeIf { it.exists() && it.length() > 1024L }
+    val validLocalFile =
+      remember(localFile) {
+        localFile?.takeIf { it.exists() && it.length() > 1024L }
+      }
     CardinalVideoPlayerDialog(
       localFile = validLocalFile,
       streamUrl = safeMediaUrl,
@@ -3216,7 +3240,8 @@ fun LoopingGifVideoBox(
       resolvedFile = localFile
       return@LaunchedEffect
     }
-    if (resolvedFile != null && resolvedFile!!.exists()) return@LaunchedEffect
+    val currentResolved = resolvedFile
+    if (currentResolved != null && currentResolved.exists()) return@LaunchedEffect
     if (!allowRemoteFetch) return@LaunchedEffect
     val fetched = GifStreamCache.resolveCachedGifFile(context, sourceUrl)
     if (fetched != null && fetched.exists()) {
@@ -3228,8 +3253,9 @@ fun LoopingGifVideoBox(
   }
 
   val playerKey = remember(sourceUrl, localFile?.absolutePath) { Any() }
+  var surfaceRef by remember { mutableStateOf<Surface?>(null) }
 
-  DisposableEffect(lifecycleOwner, playerRef) {
+  DisposableEffect(lifecycleOwner, playerKey) {
     val obs = LifecycleEventObserver { _, event ->
       val mp = playerRef ?: return@LifecycleEventObserver
       runCatching {
@@ -3284,33 +3310,49 @@ fun LoopingGifVideoBox(
                 surfaceTextureListener =
                   object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
+                      var createdPlayer: MediaPlayer? = null
                       runCatching {
-                        val mp =
-                          MediaPlayer().apply {
-                            setSurface(Surface(surface))
-                            setDataSource(ctx, uri)
-                            isLooping = true
-                            setVolume(0f, 0f)
-                            setOnVideoSizeChangedListener { _, vw, vh ->
-                              if (vw > 0 && vh > 0) {
-                                videoAspect = (vw.toFloat() / vh.toFloat()).coerceIn(0.55f, 2.2f)
+                        val outputSurface = Surface(surface)
+                        surfaceRef?.let { old -> runCatching { old.release() } }
+                        surfaceRef = outputSurface
+                        val mp = MediaPlayer()
+                        createdPlayer = mp
+                        playerRef = mp
+                        mp.apply {
+                          setSurface(outputSurface)
+                          setDataSource(ctx, uri)
+                          isLooping = true
+                          setVolume(0f, 0f)
+                          setOnVideoSizeChangedListener { _, vw, vh ->
+                            if (playerRef === mp && vw > 0 && vh > 0) {
+                              videoAspect = (vw.toFloat() / vh.toFloat()).coerceIn(0.55f, 2.2f)
+                            }
+                          }
+                          setOnPreparedListener { prepared ->
+                            if (playerRef !== prepared) return@setOnPreparedListener
+                            if (prepared.videoWidth > 0 && prepared.videoHeight > 0) {
+                              videoAspect = (prepared.videoWidth.toFloat() / prepared.videoHeight.toFloat()).coerceIn(0.55f, 2.2f)
+                            }
+                            isPrepared = true
+                            runCatching { prepared.start() }
+                          }
+                          setOnCompletionListener { completed ->
+                            if (playerRef === completed && isPrepared) {
+                              runCatching {
+                                completed.seekTo(0)
+                                completed.start()
                               }
                             }
-                            setOnPreparedListener {
-                              if (it.videoWidth > 0 && it.videoHeight > 0) {
-                                videoAspect = (it.videoWidth.toFloat() / it.videoHeight.toFloat()).coerceIn(0.55f, 2.2f)
-                              }
-                              isPrepared = true
-                              it.start()
-                            }
-                            setOnErrorListener { _, _, _ ->
+                          }
+                          setOnErrorListener { errored, _, _ ->
+                            if (playerRef === errored) {
                               loadFailed = true
                               onError()
-                              true
                             }
-                            prepareAsync()
+                            true
                           }
-                        playerRef = mp
+                          prepareAsync()
+                        }
                         GifVideoPlayerCoordinator.register(playerKey) {
                           runCatching {
                             mp.stop()
@@ -3320,8 +3362,16 @@ fun LoopingGifVideoBox(
                             playerRef = null
                             isPrepared = false
                           }
+                          surfaceRef?.let { old -> runCatching { old.release() } }
+                          surfaceRef = null
                         }
                       }.onFailure {
+                        createdPlayer?.let { mp ->
+                          if (playerRef === mp) playerRef = null
+                          runCatching { mp.release() }
+                        }
+                        surfaceRef?.let { old -> runCatching { old.release() } }
+                        surfaceRef = null
                         loadFailed = true
                         onError()
                       }
@@ -3337,6 +3387,8 @@ fun LoopingGifVideoBox(
                       }
                       playerRef = null
                       isPrepared = false
+                      surfaceRef?.let { old -> runCatching { old.release() } }
+                      surfaceRef = null
                       return true
                     }
 
@@ -3352,6 +3404,8 @@ fun LoopingGifVideoBox(
               }
               playerRef = null
               isPrepared = false
+              surfaceRef?.let { old -> runCatching { old.release() } }
+              surfaceRef = null
             },
           )
         }
@@ -3401,7 +3455,10 @@ fun CardinalVideoPlayerDialog(
   var resumePositionMs by remember(streamUrl, localFile) { mutableLongStateOf(0L) }
   var showSlowServerHint by remember { mutableStateOf(false) }
 
-  val useLocal = localFile != null && localFile.exists() && localFile.length() > 1024L
+  val useLocal =
+    remember(localFile?.absolutePath) {
+      localFile != null && localFile.exists() && localFile.length() > 1024L
+    }
   val isDirectLink = remember(streamUrl) { HtmlVideoUrlResolver.isDirectVideoUrl(streamUrl) }
   var resolvedUrl by remember(streamUrl, useLocal, retryNonce) { mutableStateOf(streamUrl) }
   var resolvedReferer by remember(streamUrl, useLocal, retryNonce) { mutableStateOf<String?>(null) }
@@ -4015,8 +4072,9 @@ fun MediaLightboxDialog(
                 .data(modelData)
                 .apply {
                   if (isGif) {
+                    memoryCacheKey("${modelData}_lb_loop")
                     allowHardware(false)
-                    repeatCount(if (ultraLiteLb) 0 else -1)
+                    repeatCount(-1)
                   }
                   if (ultraLiteLb) {
                     size(coil.size.Size(1080, 1080))
@@ -4821,6 +4879,8 @@ fun CardinalAlertDialog(
           indication = null,
           onClick = onDismissRequest,
         )
+        .systemBarsPadding()
+        .imePadding()
         .padding(horizontal = 24.dp, vertical = 20.dp),
       contentAlignment = Alignment.Center,
     ) {
@@ -4828,7 +4888,6 @@ fun CardinalAlertDialog(
         modifier = modifier
           .fillMaxWidth()
           .widthIn(max = 420.dp)
-          .imePadding()
           .clickable(
             interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
             indication = null,
@@ -4857,12 +4916,14 @@ fun CardinalAlertDialog(
             }
           }
           if (text != null) {
-            ProvideTextStyle(
-              value = MaterialTheme.typography.bodyMedium.copy(
-                color = extColors.textPrimary.copy(alpha = 0.90f),
-              )
-            ) {
-              text()
+            Box(modifier = Modifier.fillMaxWidth().weight(1f, fill = false)) {
+              ProvideTextStyle(
+                value = MaterialTheme.typography.bodyMedium.copy(
+                  color = extColors.textPrimary.copy(alpha = 0.90f),
+                )
+              ) {
+                text()
+              }
             }
           }
           Row(

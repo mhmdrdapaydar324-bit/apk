@@ -199,7 +199,7 @@ fun AnimeDetailOverlay(
   val firstPlayableStream = remember(activeSeasonBucket, heroTitle, state.detailSiteKey) {
     val isHexdl = state.detailSiteKey.equals("hexdl", ignoreCase = true)
     activeSeasonBucket?.episodes?.firstNotNullOfOrNull { ep ->
-      val directDlStream = ep.downloads.firstOrNull { !it.isDir && it.isPlayableVideo() }?.let { dl ->
+      val toDirectStream: (AnimeDownloadLink) -> AnimeStreamLink = { dl ->
         AnimeStreamLink(
           label = "$heroTitle • ${dl.episodeLabel} (${dl.quality})",
           quality = dl.quality,
@@ -211,13 +211,20 @@ fun AnimeDetailOverlay(
           playerType = "video",
         )
       }
+      val directNonGapfilmDl = ep.downloads.firstOrNull {
+        !it.isDir && it.isPlayableVideo() && !AnimeSiteHelpers.isHexdlGapfilmRedirectUrl(it.url)
+      }?.let(toDirectStream)
+      val anyDirectDl = ep.downloads.firstOrNull { !it.isDir && it.isPlayableVideo() }?.let(toDirectStream)
+      val hexdlPlayerStream = ep.streams.firstOrNull {
+        it.playerType == "hexdl_external" || it.url.contains("hexdl.com/player/", ignoreCase = true)
+      }
       val nonExternalStream = ep.streams.firstOrNull {
         it.playerType != "hexdl_external" && !it.url.contains("hexdl.com/player/", ignoreCase = true)
       }
       if (isHexdl) {
-        directDlStream ?: ep.streams.firstOrNull()
+        directNonGapfilmDl ?: hexdlPlayerStream ?: anyDirectDl
       } else {
-        nonExternalStream ?: ep.streams.firstOrNull() ?: directDlStream
+        nonExternalStream ?: ep.streams.firstOrNull() ?: anyDirectDl
       }
     }
   }
@@ -975,7 +982,11 @@ fun AnimeDetailOverlay(
             }
           }
         } else {
-          items(visibleEpisodes, key = { "${activeSeasonBucket?.season}_${it.episode}_${it.label}" }) { ep ->
+          items(
+            items = visibleEpisodes,
+            key = { "${activeSeasonBucket?.season}_${it.episode}_${it.label}" },
+            contentType = { "episode_bucket" },
+          ) { ep ->
             AnimeEpisodeBucketCard(
               bucket = ep,
               heroTitle = heroTitle,
@@ -986,11 +997,17 @@ fun AnimeDetailOverlay(
                 scope.launch {
                   val safeTitle = heroTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(50)
                   val safeQuality = dl.quality.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                  val ext = dl.url.substringBefore('?').substringAfterLast('.', "mp4").take(5)
+                  val ext = AnimeSiteHelpers.safeVideoFileExtension(dl.url, fallback = "mp4")
                   val fileName = "${safeTitle}_S${dl.season}_E${dl.episode}_${safeQuality}.$ext"
                   onShowMessage("دانلود آغاز شد: ${dl.quality}")
-                  val downloadReferer = (detail?.url?.ifBlank { siteBaseUrl } ?: siteBaseUrl)
-                    .takeIf { it.startsWith("http", ignoreCase = true) }
+                  val isHexdlSite = state.detailSiteKey.equals("hexdl", ignoreCase = true) ||
+                    siteBaseUrl.contains("hexdl", ignoreCase = true)
+                  val downloadReferer = if (isHexdlSite) {
+                    "https://hexdl.com/"
+                  } else {
+                    (detail?.url?.ifBlank { siteBaseUrl } ?: siteBaseUrl)
+                      .takeIf { it.startsWith("http", ignoreCase = true) }
+                  }
                   val res = downloadManager.download(
                     url = dl.url,
                     suggestedFileName = fileName,
@@ -1105,7 +1122,7 @@ private fun AnimeEpisodeBucketCard(
 
   val quickPlayStream = remember(bucket, heroTitle, siteBaseUrl) {
     val isHexdl = siteBaseUrl.contains("hexdl", ignoreCase = true)
-    val directDlStream = bucket.downloads.firstOrNull { !it.isDir && it.isPlayableVideo() }?.let { dl ->
+    val toDirectStream: (AnimeDownloadLink) -> AnimeStreamLink = { dl ->
       AnimeStreamLink(
         label = "$heroTitle • ${dl.episodeLabel} (${dl.quality})",
         quality = dl.quality,
@@ -1117,13 +1134,20 @@ private fun AnimeEpisodeBucketCard(
         playerType = "video",
       )
     }
-    val hasOnlyHexdlExternal = bucket.streams.all {
+    val directNonGapfilmDl = bucket.downloads.firstOrNull {
+      !it.isDir && it.isPlayableVideo() && !AnimeSiteHelpers.isHexdlGapfilmRedirectUrl(it.url)
+    }?.let(toDirectStream)
+    val anyDirectDl = bucket.downloads.firstOrNull { !it.isDir && it.isPlayableVideo() }?.let(toDirectStream)
+    val hexdlPlayerStream = bucket.streams.firstOrNull {
+      it.playerType == "hexdl_external" || it.url.contains("hexdl.com/player/", ignoreCase = true)
+    }
+    val hasOnlyHexdlExternal = bucket.streams.isNotEmpty() && bucket.streams.all {
       it.playerType == "hexdl_external" || it.url.contains("hexdl.com/player/", ignoreCase = true)
     }
     if (isHexdl || hasOnlyHexdlExternal) {
-      directDlStream ?: bucket.streams.firstOrNull()
+      directNonGapfilmDl ?: hexdlPlayerStream ?: anyDirectDl
     } else {
-      bucket.streams.firstOrNull() ?: directDlStream
+      bucket.streams.firstOrNull() ?: anyDirectDl
     }
   }
 

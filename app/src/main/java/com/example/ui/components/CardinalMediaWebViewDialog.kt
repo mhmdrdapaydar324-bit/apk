@@ -12,6 +12,7 @@ import androidx.browser.customtabs.CustomTabsIntent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -135,9 +136,18 @@ fun CardinalMediaWebViewDialog(
   title: String,
   onDismiss: () -> Unit,
   onStartDownload: (() -> Unit)? = null,
+  refererUrl: String = "",
+  onDownloadIntercepted: ((downloadUrl: String, suggestedName: String?, mimeType: String?) -> Unit)? = null,
 ) {
   val context = LocalContext.current
   val safeUrl = remember(url) { url.trim().takeIf { isSafeHttpUrl(it) } }
+  val loadHeaders = remember(refererUrl) {
+    if (refererUrl.startsWith("http", ignoreCase = true)) {
+      BROWSER_EXTRA_HEADERS + ("Referer" to refererUrl.trim())
+    } else {
+      BROWSER_EXTRA_HEADERS
+    }
+  }
   val hostLabel = remember(safeUrl) {
     safeUrl?.let { runCatching { Uri.parse(it).host?.removePrefix("www.") }.getOrNull() }.orEmpty()
   }
@@ -236,7 +246,7 @@ fun CardinalMediaWebViewDialog(
                       if (nextDesktop) WEBVIEW_DESKTOP_USER_AGENT else WEBVIEW_MOBILE_USER_AGENT
                     wv.settings.useWideViewPort = true
                     wv.settings.loadWithOverviewMode = true
-                    wv.loadUrl(wv.url?.takeIf { isSafeHttpUrl(it) } ?: safeUrl, BROWSER_EXTRA_HEADERS)
+                    wv.loadUrl(wv.url?.takeIf { isSafeHttpUrl(it) } ?: safeUrl, loadHeaders)
                   }
                 },
                 modifier = Modifier.testTag("webview_ua_toggle_btn"),
@@ -311,8 +321,16 @@ fun CardinalMediaWebViewDialog(
                     cacheMode = WebSettings.LOAD_DEFAULT
                     userAgentString = WEBVIEW_MOBILE_USER_AGENT
                   }
-                  setDownloadListener { _, _, _, _, _ ->
-                    onStartDownload?.invoke()
+                  setDownloadListener { dlUrl, _, contentDisposition, mimeType, _ ->
+                    val cleanDl = dlUrl.orEmpty().trim()
+                    if (cleanDl.startsWith("http", ignoreCase = true) && onDownloadIntercepted != null) {
+                      val guessed = runCatching {
+                        URLUtil.guessFileName(cleanDl, contentDisposition, mimeType)
+                      }.getOrNull()
+                      onDownloadIntercepted(cleanDl, guessed, mimeType)
+                    } else {
+                      onStartDownload?.invoke()
+                    }
                   }
                   webChromeClient =
                     object : WebChromeClient() {
@@ -368,13 +386,20 @@ fun CardinalMediaWebViewDialog(
                       }
                     }
                   webViewRef = this
-                  loadUrl(safeUrl, BROWSER_EXTRA_HEADERS)
+                  loadUrl(safeUrl, loadHeaders)
                 }
               },
               onRelease = { view ->
                 runCatching {
+                  customFullscreenView = null
+                  customViewCallback?.onCustomViewHidden()
+                  customViewCallback = null
                   view.stopLoading()
+                  view.onPause()
                   view.setDownloadListener(null)
+                  view.webChromeClient = null
+                  view.webViewClient = WebViewClient()
+                  view.loadUrl("about:blank")
                   (view.parent as? ViewGroup)?.removeView(view)
                   view.destroy()
                 }
@@ -410,7 +435,7 @@ fun CardinalMediaWebViewDialog(
                       onClick = {
                         loadError = null
                         isLoading = true
-                        webViewRef?.loadUrl(safeUrl, BROWSER_EXTRA_HEADERS)
+                        webViewRef?.loadUrl(safeUrl, loadHeaders)
                       },
                       modifier = Modifier.testTag("webview_retry_btn"),
                     ) {

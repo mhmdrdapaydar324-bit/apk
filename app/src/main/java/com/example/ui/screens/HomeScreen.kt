@@ -277,12 +277,14 @@ fun HomeScreen(
         modifier = Modifier.fillMaxWidth(0.82f).widthIn(max = 304.dp),
         drawerContainerColor = extColors.drawerBackground,
         drawerShape = RoundedCornerShape(0.dp),
+        windowInsets = WindowInsets(0, 0, 0, 0),
       ) {
         if (
           drawerState.isOpen ||
             drawerState.targetValue == DrawerValue.Open ||
             drawerState.isAnimationRunning
         ) {
+        val drawerScrollState = rememberScrollState()
         val me = drawerHeaderState.currentUser
         val meLiveBadge = drawerHeaderState.meBadges
         val meYellowExpiry = meLiveBadge?.yellowBadgeExpiresAt ?: me?.yellowBadgeExpiresAt
@@ -311,6 +313,15 @@ fun HomeScreen(
           if (extColors.isDark) extColors.textPrimary.copy(alpha = 0.72f)
           else Color.White.copy(alpha = 0.80f)
 
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(drawerScrollState)
+            .heightIn(min = maxHeight),
+          verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
         Box(
           modifier =
             Modifier.fillMaxWidth()
@@ -321,9 +332,9 @@ fun HomeScreen(
                     else listOf(extColors.accent, Color(0xFF1882B8))
                 )
               )
-              .statusBarsPadding()
-              .heightIn(min = 160.dp)
-              .padding(horizontal = 18.dp, vertical = 16.dp)
+              .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Start)))
+              .heightIn(min = 138.dp)
+              .padding(horizontal = 18.dp, vertical = 14.dp)
         ) {
           Column(
             modifier = Modifier.fillMaxWidth(),
@@ -339,7 +350,7 @@ fun HomeScreen(
                 avatarUrl = me?.avatarUrl,
                 avatarColor = me?.avatarColor,
                 avatarIsHeavy = me?.avatarIsHeavy ?: false,
-                size = 64.dp,
+                size = 58.dp,
                 onlineBorderColor = extColors.drawerHeaderBackground,
                 ringStyle = resolveAvatarRingStyle(
                   isVerifiedBlue = meIsVerifiedBlue,
@@ -415,7 +426,7 @@ fun HomeScreen(
         }
 
         HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(4.dp))
 
         DrawerActionItem(
           label = "وضعیت ایموجی",
@@ -523,7 +534,7 @@ fun HomeScreen(
           },
         )
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(4.dp))
         HorizontalDivider(thickness = 0.5.dp, color = extColors.divider)
         DrawerActionItem(
           label = "خروج از حساب",
@@ -534,14 +545,15 @@ fun HomeScreen(
             viewModel.logout()
           },
         )
+        }
 
-        Spacer(modifier = Modifier.weight(1f))
         Row(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(8.dp),
           modifier =
-            Modifier.navigationBarsPadding()
-              .padding(horizontal = 18.dp, vertical = 14.dp),
+            Modifier.fillMaxWidth()
+              .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.displayCutout.only(WindowInsetsSides.Bottom + WindowInsetsSides.Start)))
+              .padding(horizontal = 18.dp, vertical = 12.dp),
         ) {
           Image(
             painter = painterResource(id = R.drawable.cardinal_icon_fg_1797603676319),
@@ -553,6 +565,8 @@ fun HomeScreen(
             style = MaterialTheme.typography.labelSmall,
             color = extColors.textDim,
           )
+        }
+        }
         }
         }
       }
@@ -1313,7 +1327,13 @@ fun HomeScreen(
     val isMarkedUnread = optChat.isMarkedUnread || optChat.id in rowMeta.manualUnreadChats
     val isProtectedChat = optChat.isSavedChat() || optChat.isSupportBotChat() || optChat.isMandatory
     ModalBottomSheet(onDismissRequest = { chatOptionsTarget = null }) {
-      Column(modifier = Modifier.navigationBarsPadding().padding(bottom = 20.dp)) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState())
+          .navigationBarsPadding()
+          .padding(bottom = 20.dp),
+      ) {
         Text(
           text = Formatters.chatDisplayTitle(optChat),
           style = MaterialTheme.typography.titleMedium,
@@ -1472,6 +1492,7 @@ fun HomeScreen(
       Column(
         modifier =
           Modifier.fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .navigationBarsPadding()
             .padding(horizontal = 16.dp)
             .padding(bottom = 16.dp),
@@ -1831,11 +1852,11 @@ private fun DrawerActionItem(
   Row(
     modifier =
       Modifier.fillMaxWidth()
-        .padding(horizontal = 10.dp, vertical = 2.dp)
-        .height(48.dp)
+        .padding(horizontal = 10.dp, vertical = 1.dp)
+        .heightIn(min = 48.dp)
         .clip(RoundedCornerShape(14.dp))
         .clickable(onClick = onClick)
-        .padding(horizontal = 12.dp),
+        .padding(horizontal = 12.dp, vertical = 6.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
     Icon(

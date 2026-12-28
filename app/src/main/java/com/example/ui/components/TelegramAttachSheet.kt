@@ -920,7 +920,7 @@ fun TelegramStyleAttachSheet(
                   modifier = Modifier.weight(1f),
                   verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                  items(audioItems, key = { it.id }) { audio ->
+                  items(audioItems, key = { it.id }, contentType = { "audio_item" }) { audio ->
                     Surface(
                       shape = RoundedCornerShape(12.dp),
                       color = extColors.groupedBackground,
@@ -1017,7 +1017,7 @@ fun TelegramStyleAttachSheet(
                   modifier = Modifier.weight(1f),
                   verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                  items(filteredContacts, key = { it.id }) { contact ->
+                  items(filteredContacts, key = { it.id }, contentType = { "contact_item" }) { contact ->
                     Surface(
                       shape = RoundedCornerShape(12.dp),
                       color = extColors.groupedBackground,

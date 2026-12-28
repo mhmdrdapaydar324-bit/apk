@@ -354,6 +354,7 @@ fun AnimeSharePickerSheet(
           LazyColumn(
             modifier = Modifier
               .fillMaxWidth()
+              .weight(1f, fill = false)
               .heightIn(max = 380.dp),
             contentPadding = PaddingValues(vertical = 4.dp),
           ) {

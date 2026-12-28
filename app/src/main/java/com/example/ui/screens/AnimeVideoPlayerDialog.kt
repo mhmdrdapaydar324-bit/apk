@@ -7,8 +7,10 @@ import android.net.Uri
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -208,7 +210,7 @@ fun AnimeVideoPlayerDialog(
     }
 
     val httpFactory = DefaultHttpDataSource.Factory()
-      .setUserAgent("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36 Cardinal/4.8")
+      .setUserAgent("Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
       .setAllowCrossProtocolRedirects(true)
       .setConnectTimeoutMs(18_000)
       .setReadTimeoutMs(25_000)
@@ -243,8 +245,13 @@ fun AnimeVideoPlayerDialog(
           itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
         if (!isLocalFile && subtitleUrl.isNotBlank() && subtitleUrl.startsWith("http", true)) {
+          val subMime = if (subtitleUrl.substringBefore('?').lowercase().endsWith(".srt")) {
+            MimeTypes.APPLICATION_SUBRIP
+          } else {
+            MimeTypes.TEXT_VTT
+          }
           val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitleUrl))
-            .setMimeType(MimeTypes.TEXT_VTT)
+            .setMimeType(subMime)
             .setLanguage("fa")
             .setLabel("فارسی")
             .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
@@ -280,7 +287,9 @@ fun AnimeVideoPlayerDialog(
           !stripRefererOnRetry &&
           refererUrl.isNotBlank() &&
           (error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
-            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED)
+            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED)
         ) {
           // Retry once cleanly without Referer for CDNs that reject cross-site referers
           isBuffering = true
@@ -317,26 +326,50 @@ fun AnimeVideoPlayerDialog(
     }
   }
 
-  LaunchedEffect(exoPlayer) {
+  LaunchedEffect(exoPlayer, isPlaying) {
+    val pos = exoPlayer.currentPosition
+    if (pos >= 0L) positionMs = pos
+    val dur = exoPlayer.duration
+    if (dur != C.TIME_UNSET && dur > 0L) durationMs = dur
+    if (!isPlaying) return@LaunchedEffect
     while (true) {
-      val pos = exoPlayer.currentPosition
-      if (pos >= 0L) positionMs = pos
-      val dur = exoPlayer.duration
-      if (dur != C.TIME_UNSET && dur > 0L) durationMs = dur
       delay(400L)
+      val curPos = exoPlayer.currentPosition
+      if (curPos >= 0L) positionMs = curPos
+      val curDur = exoPlayer.duration
+      if (curDur != C.TIME_UNSET && curDur > 0L) durationMs = curDur
     }
   }
 
   fun openExternalPlayer() {
     runCatching {
       val uri =
-        if (isLocalFile && !streamUrl.startsWith("file://")) Uri.fromFile(File(streamUrl))
-        else Uri.parse(streamUrl)
+        if (isLocalFile) {
+          val localPath = if (streamUrl.startsWith("file://")) {
+            Uri.parse(streamUrl).path.orEmpty()
+          } else {
+            streamUrl
+          }
+          val file = File(localPath)
+          if (!file.exists()) {
+            Toast.makeText(context, "فایل ویدیو روی حافظه یافت نشد.", Toast.LENGTH_SHORT).show()
+            return
+          }
+          FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        } else {
+          Uri.parse(streamUrl)
+        }
       val intent = Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(uri, "video/*")
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
       }
       context.startActivity(Intent.createChooser(intent, "پخش با پلیر خارجی"))
+    }.onFailure {
+      Toast.makeText(
+        context,
+        "پخش‌کننده خارجی برای باز کردن این ویدیو یافت نشد.",
+        Toast.LENGTH_SHORT,
+      ).show()
     }
   }
 

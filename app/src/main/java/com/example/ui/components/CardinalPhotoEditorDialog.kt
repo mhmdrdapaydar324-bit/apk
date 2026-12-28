@@ -57,6 +57,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -65,6 +66,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -216,9 +218,12 @@ fun CardinalPhotoEditorDialog(
 
   // Drawing state (normalized coordinates in rotated bitmap space)
   val strokes = remember(imageUri) { mutableStateListOf<NormalizedStroke>() }
-  var activeStrokePoints by remember { mutableStateOf<List<Offset>>(emptyList()) }
+  val activeStrokePoints = remember(imageUri) { mutableStateListOf<Offset>() }
+  val strokePath = remember { Path() }
   var selectedBrushColor by remember { mutableStateOf(EDITOR_PALETTE[2]) }
   var selectedBrushWidth by remember { mutableFloatStateOf(BRUSH_WIDTH_OPTIONS[1].second) }
+  var rotatedBitmap by remember(imageUri) { mutableStateOf<Bitmap?>(null) }
+  val latestIsSaving by rememberUpdatedState(isSaving)
 
   LaunchedEffect(imageUri) {
     isLoading = true
@@ -229,19 +234,43 @@ fun CardinalPhotoEditorDialog(
     isLoading = false
   }
 
-  val rotatedBitmap: Bitmap? =
-    remember(loadedBitmap, rotationDegrees) {
-      val src = loadedBitmap ?: return@remember null
+  LaunchedEffect(loadedBitmap, rotationDegrees) {
+    val src = loadedBitmap
+    if (src == null) {
+      rotatedBitmap = null
+      return@LaunchedEffect
+    }
+    val prev = rotatedBitmap
+    val next =
       if (rotationDegrees % 360 == 0) {
         src
       } else {
-        val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-        runCatching { Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true) }
-          .getOrDefault(src)
+        withContext(Dispatchers.Default) {
+          val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+          runCatching { Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true) }
+            .getOrDefault(src)
+        }
+      }
+    rotatedBitmap = next
+    if (prev != null && prev !== src && prev !== next && !prev.isRecycled && !latestIsSaving) {
+      kotlinx.coroutines.delay(200L)
+      if (!prev.isRecycled && rotatedBitmap !== prev && !latestIsSaving) {
+        prev.recycle()
       }
     }
+  }
+
+  DisposableEffect(imageUri) {
+    onDispose {
+      if (!latestIsSaving) {
+        rotatedBitmap = null
+        loadedBitmap = null
+      }
+    }
+  }
+
   val displayImage: ImageBitmap? =
-    remember(rotatedBitmap) { rotatedBitmap?.asImageBitmap() }
+    remember(rotatedBitmap) { rotatedBitmap?.takeIf { !it.isRecycled }?.asImageBitmap() }
 
   val applyAspectCrop: (Float?) -> Unit = { targetRatio ->
     val bmp = rotatedBitmap
@@ -419,8 +448,8 @@ fun CardinalPhotoEditorDialog(
           else -> {
             val containerW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
             val containerH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
-            val imgW = rotatedBitmap.width.toFloat().coerceAtLeast(1f)
-            val imgH = rotatedBitmap.height.toFloat().coerceAtLeast(1f)
+            val imgW = displayImage.width.toFloat().coerceAtLeast(1f)
+            val imgH = displayImage.height.toFloat().coerceAtLeast(1f)
             val fitScale = min(containerW / imgW, containerH / imgH)
             val drawW = imgW * fitScale
             val drawH = imgH * fitScale
@@ -443,28 +472,29 @@ fun CardinalPhotoEditorDialog(
                         onDragStart = { start ->
                           val nx = ((start.x - drawLeft) / drawW).coerceIn(0f, 1f)
                           val ny = ((start.y - drawTop) / drawH).coerceIn(0f, 1f)
-                          activeStrokePoints = listOf(Offset(nx, ny))
+                          activeStrokePoints.clear()
+                          activeStrokePoints.add(Offset(nx, ny))
                         },
                         onDrag = { change, _ ->
                           change.consume()
                           val nx = ((change.position.x - drawLeft) / drawW).coerceIn(0f, 1f)
                           val ny = ((change.position.y - drawTop) / drawH).coerceIn(0f, 1f)
-                          activeStrokePoints = activeStrokePoints + Offset(nx, ny)
+                          activeStrokePoints.add(Offset(nx, ny))
                         },
                         onDragEnd = {
                           if (activeStrokePoints.size >= 2) {
                             strokes.add(
                               NormalizedStroke(
-                                points = activeStrokePoints,
+                                points = activeStrokePoints.toList(),
                                 color = selectedBrushColor,
                                 widthFraction = selectedBrushWidth,
                               )
                             )
                           }
-                          activeStrokePoints = emptyList()
+                          activeStrokePoints.clear()
                         },
                         onDragCancel = {
-                          activeStrokePoints = emptyList()
+                          activeStrokePoints.clear()
                         },
                       )
                     } else if (activeTool == PhotoEditorTool.CROP) {
@@ -537,15 +567,13 @@ fun CardinalPhotoEditorDialog(
               val minDim = min(drawW, drawH)
               fun renderStroke(pts: List<Offset>, color: Color, widthFrac: Float) {
                 if (pts.size < 2) return
-                val path =
-                  Path().apply {
-                    moveTo(drawLeft + pts[0].x * drawW, drawTop + pts[0].y * drawH)
-                    for (i in 1 until pts.size) {
-                      lineTo(drawLeft + pts[i].x * drawW, drawTop + pts[i].y * drawH)
-                    }
-                  }
+                strokePath.reset()
+                strokePath.moveTo(drawLeft + pts[0].x * drawW, drawTop + pts[0].y * drawH)
+                for (i in 1 until pts.size) {
+                  strokePath.lineTo(drawLeft + pts[i].x * drawW, drawTop + pts[i].y * drawH)
+                }
                 drawPath(
-                  path = path,
+                  path = strokePath,
                   color = color,
                   style =
                     Stroke(

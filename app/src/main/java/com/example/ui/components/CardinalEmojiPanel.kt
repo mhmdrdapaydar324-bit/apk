@@ -50,6 +50,8 @@ import com.example.data.local.DownloadPreferences
 import com.example.data.media.GifItem
 import com.example.data.media.GifStreamCache
 import com.example.ui.theme.LocalCardinalColors
+import com.example.util.NetworkPolicyHelper
+import com.example.util.rememberCardinalNetworkType
 import java.text.BreakIterator
 import java.util.Locale
 
@@ -385,13 +387,14 @@ fun CardinalEmojiPanel(
           )
         }
       } else {
+        val uniqueActiveEmojis = remember(activeEmojis) { activeEmojis.distinct() }
         LazyVerticalGrid(
           columns = GridCells.Fixed(8),
           contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
           modifier = Modifier.weight(1f).fillMaxWidth(),
         ) {
           items(
-            items = activeEmojis.distinct(),
+            items = uniqueActiveEmojis,
             key = { "${activeCategory.id}_$it" },
             contentType = { "emoji" },
           ) { emoji ->
@@ -596,15 +599,29 @@ fun CardinalEmojiPanel(
                 mutableStateOf(GifStreamCache.peekCachedGifFile(context, displayUrl))
               }
               val isConstrained = CardinalApplication.effectiveLowRam
-              val isUltraLite = CardinalApplication.effectiveUltraLowEnd
-              LaunchedEffect(displayUrl, item.isVideo, downloadPrefs.autoPlayGifs, isUltraLite) {
-                if (item.isVideo && cachedFile == null && (downloadPrefs.autoPlayGifs || !isUltraLite)) {
+              val networkType by rememberCardinalNetworkType()
+              val canPrefetchGif =
+                NetworkPolicyHelper.shouldPrefetchMedia(
+                  prefs = downloadPrefs,
+                  networkType = networkType,
+                  isWifiAllowed = downloadPrefs.autoPlayGifs && downloadPrefs.autoDownloadImagesWifi,
+                )
+              LaunchedEffect(displayUrl, item.isVideo, canPrefetchGif) {
+                if (cachedFile == null) {
+                  val onDisk = GifStreamCache.peekCachedGifFileAsync(context, displayUrl)
+                  if (onDisk != null) {
+                    cachedFile = onDisk
+                    return@LaunchedEffect
+                  }
+                }
+                if (item.isVideo && cachedFile == null && canPrefetchGif) {
                   val fetched = GifStreamCache.prefetchCachedGifFile(context, displayUrl)
                   if (fetched != null) cachedFile = fetched
                 }
               }
+              val shouldLoopGif = downloadPrefs.autoPlayGifs && (!isConstrained || cachedFile != null)
               val previewModel =
-                remember(displayUrl, item.isVideo, cachedFile, downloadPrefs.autoPlayGifs, isConstrained, context) {
+                remember(displayUrl, item.isVideo, cachedFile, shouldLoopGif, isConstrained, context) {
                   val dataSource: Any = cachedFile ?: displayUrl
                   ImageRequest.Builder(context)
                     .data(dataSource)
@@ -612,7 +629,9 @@ fun CardinalEmojiPanel(
                       if (item.isVideo) {
                         videoFrameMillis(400L)
                       } else {
-                        repeatCount(if (!isConstrained && downloadPrefs.autoPlayGifs) -1 else 0)
+                        val loopCount = if (shouldLoopGif) -1 else 0
+                        memoryCacheKey("${dataSource}_panel_loop_$loopCount")
+                        repeatCount(loopCount)
                       }
                       if (isConstrained) {
                         size(180, 180)

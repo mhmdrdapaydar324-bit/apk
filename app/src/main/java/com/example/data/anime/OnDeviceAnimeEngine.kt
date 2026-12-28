@@ -17,6 +17,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -54,7 +57,7 @@ object OnDeviceAnimeEngine {
 
   private const val LIST_CACHE_TTL_MS = 20L * 60L * 1000L
   private const val DETAIL_CACHE_TTL_MS = 60L * 60L * 1000L
-  private const val DISK_CACHE_DIR_NAME = "cardinal_anime_cache_v482"
+  private const val DISK_CACHE_DIR_NAME = "cardinal_anime_cache_v483"
   private const val DISK_CACHE_MAX_FILES = 60
   private const val DISK_CACHE_MAX_BYTES = 250 * 1024
   private const val CHROME_UA =
@@ -64,8 +67,24 @@ object OnDeviceAnimeEngine {
 
   private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+  private val sessionCookies = ConcurrentHashMap<String, List<Cookie>>()
+  private val sessionCookieJar = object : CookieJar {
+    override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+      if (cookies.isEmpty()) return
+      val existing = sessionCookies[url.host].orEmpty().associateBy { it.name }.toMutableMap()
+      cookies.forEach { existing[it.name] = it }
+      sessionCookies[url.host] = existing.values.toList()
+    }
+
+    override fun loadForRequest(url: HttpUrl): List<Cookie> {
+      val now = System.currentTimeMillis()
+      return sessionCookies[url.host].orEmpty().filter { it.expiresAt >= now }
+    }
+  }
+
   private val client: OkHttpClient by lazy {
     OkHttpClient.Builder()
+      .cookieJar(sessionCookieJar)
       .connectTimeout(15, TimeUnit.SECONDS)
       .readTimeout(15, TimeUnit.SECONDS)
       .writeTimeout(15, TimeUnit.SECONDS)
@@ -581,37 +600,52 @@ object OnDeviceAnimeEngine {
           return@async Result.success(parsed)
         }
 
-        // Auto-unlock HexDL download box via account-api when initial HTML has no downloads
-        if (site.siteKey.equals("hexdl", ignoreCase = true) && parsed.downloads.isEmpty()) {
-          val postId = Regex("""data-post-id="(\d+)""", RegexOption.IGNORE_CASE)
-            .find(html)
-            ?.groupValues
-            ?.getOrNull(1)
-            .orEmpty()
+        // Auto-unlock HexDL download box via account-api / cinema-access v2 (handles wp_send_json_success `data` wrapper)
+        val needsHexdlUnlock = site.siteKey.equals("hexdl", ignoreCase = true) && (
+          parsed.downloads.isEmpty() ||
+            html.contains("hexbox--restricted", ignoreCase = true) ||
+            html.contains("hc-movie-gate-wrap", ignoreCase = true) ||
+            html.contains("""data-access-state="blocked"""", ignoreCase = true)
+          )
+        if (needsHexdlUnlock) {
+          val postId = Regex(""""postId"\s*:\s*(\d+)""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.getOrNull(1)
+            ?: Regex("""data-hex-access-root[^>]*data-post-id="(\d+)""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.getOrNull(1)
+            ?: Regex("""data-post-id="(\d+)""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.getOrNull(1)
+            ?: ""
           if (postId.isNotBlank()) {
-            val unlockHtml = runCatching {
-              val unlockReq = Request.Builder()
-                .url("https://hexdl.com/account-api/v1/access/$postId/?hex_access_request=${System.currentTimeMillis()}")
-                .post("".toRequestBody(null))
-                .header("User-Agent", CHROME_UA)
-                .header("Accept", "application/json")
-                .header("X-HexPro-Access-Check", "4")
-                .header("Referer", url)
-                .header("Origin", "https://hexdl.com")
-                .build()
-              client.newCall(unlockReq).execute().use { res ->
-                val body = res.body?.string().orEmpty()
-                if (!res.isSuccessful || body.isBlank()) return@use ""
-                val j = JSONObject(body)
-                if (j.optBoolean("allowed", false)) {
-                  j.optString("download_html").takeIf { it.isNotBlank() && !it.equals("null", true) }.orEmpty()
-                } else {
-                  ""
+            val endpoints = listOf(
+              "https://hexdl.com/account-api/v1/access/$postId/?hex_access_request=${System.currentTimeMillis()}",
+              "https://hexdl.com/wp-json/hexpro/v1/cinema-access/v2/$postId",
+            )
+            var unlockedChunk = ""
+            for (ep in endpoints) {
+              val chunk = runCatching {
+                val unlockReq = Request.Builder()
+                  .url(ep)
+                  .post("".toRequestBody(null))
+                  .header("User-Agent", CHROME_UA)
+                  .header("Accept", "application/json")
+                  .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8")
+                  .header("X-HexPro-Access-Check", "4")
+                  .header("Referer", url)
+                  .header("Origin", "https://hexdl.com")
+                  .build()
+                client.newCall(unlockReq).execute().use { res ->
+                  val body = res.body?.string().orEmpty()
+                  if (!res.isSuccessful || body.isBlank()) return@use ""
+                  parseHexdlUnlockHtml(body)
                 }
+              }.getOrDefault("")
+              if (chunk.isNotBlank()) {
+                unlockedChunk = chunk
+                break
               }
-            }.getOrDefault("")
-            if (unlockHtml.isNotBlank()) {
-              parsed = OnDeviceAnimeParsers.parseDetail(site, url, "$html\n$unlockHtml")
+            }
+            if (unlockedChunk.isNotBlank()) {
+              val reparsed = OnDeviceAnimeParsers.parseDetail(site, url, "$html\n$unlockedChunk")
+              if (reparsed.downloads.size >= parsed.downloads.size || reparsed.streams.size > parsed.streams.size) {
+                parsed = reparsed
+              }
             }
           }
         }
@@ -855,20 +889,63 @@ object OnDeviceAnimeEngine {
     )
   }
 
+  internal fun parseHexdlUnlockHtml(jsonBody: String): String {
+    return runCatching {
+      val root = JSONObject(jsonBody)
+      // HexDL wraps response inside wp_send_json_success `data` object!
+      val dataObj = root.optJSONObject("data") ?: root
+      if (dataObj.optBoolean("allowed", false)) {
+        val dlHtml = dataObj.optString("download_html").takeIf { it.isNotBlank() && !it.equals("null", true) }.orEmpty()
+        val heroHtml = dataObj.optString("hero_html").takeIf { it.isNotBlank() && !it.equals("null", true) }.orEmpty()
+        "$heroHtml\n$dlHtml".trim()
+      } else {
+        ""
+      }
+    }.getOrDefault("")
+  }
+
+  private fun appendUperaRefIfNeeded(rawUrl: String, sourcePage: String): String {
+    if (!rawUrl.contains("upera.tv", ignoreCase = true) || rawUrl.contains("ref=", ignoreCase = true)) return rawUrl
+    if (!sourcePage.contains("upera.tv", ignoreCase = true)) return rawUrl
+    val refVal = runCatching { Uri.parse(sourcePage).getQueryParameter("ref") }.getOrNull()
+    if (refVal.isNullOrBlank()) return rawUrl
+    val sep = if (rawUrl.contains("?")) "&" else "?"
+    return "$rawUrl${sep}ref=${Uri.encode(refVal)}"
+  }
+
   suspend fun resolveHexdlPlayback(
     playerUrl: String,
     pageUrl: String,
   ): ResolvedHexdlPlayback? = withContext(Dispatchers.IO) {
     val cleanUrl = AnimeSiteHelpers.decodeHtmlEntitiesInUrl(playerUrl)
+    if (com.example.data.media.GapfilmMediaResolver.isGapfilmOrH3xRedirect(cleanUrl)) {
+      val gf = com.example.data.media.GapfilmMediaResolver.resolve(cleanUrl)
+      if (gf != null) {
+        if (gf.isVpnBlocked) return@withContext ResolvedHexdlPlayback(streamUrl = "", isGeoBlocked = true)
+        val u = gf.streamUrl.ifBlank { gf.downloadUrl }
+        if (u.isNotBlank()) {
+          return@withContext ResolvedHexdlPlayback(
+            streamUrl = u,
+            subtitleUrl = gf.subtitleUrl,
+            referer = "https://www.gapfilm.ir/",
+            isGeoBlocked = false,
+          )
+        }
+      }
+      return@withContext null
+    }
+
     val m = Regex("""/player/(\d+)""", RegexOption.IGNORE_CASE).find(cleanUrl) ?: return@withContext null
     val postId = m.groupValues[1]
     val uri = runCatching { Uri.parse(cleanUrl) }.getOrNull()
     val season = uri?.getQueryParameter("season")?.toIntOrNull() ?: 0
     val episode = uri?.getQueryParameter("episode")?.toIntOrNull() ?: 0
-    val variant = uri?.getQueryParameter("variant")?.takeIf { it.isNotBlank() } ?: "auto"
+    val initialVariant = uri?.getQueryParameter("variant")?.trim()?.lowercase()
+      ?.takeIf { it in setOf("sub", "dub", "original", "auto") } ?: "auto"
+    val releaseId = uri?.getQueryParameter("release_id")?.trim().orEmpty()
     val ref = pageUrl.ifBlank { "https://hexdl.com/" }
 
-    // Step 1 (optional): fetch fresh guest REST nonce if site requires it
+    // Optional guest nonce (empty for guests — never send blank X-WP-Nonce!)
     val nonce = runCatching {
       val nReq = Request.Builder()
         .url("https://hexdl.com/wp-admin/admin-ajax.php?action=hexpro_cinema_rest_nonce")
@@ -881,77 +958,164 @@ object OnDeviceAnimeEngine {
         runCatching {
           val j = JSONObject(body)
           j.optString("nonce").ifBlank { j.optJSONObject("data")?.optString("nonce").orEmpty() }
+            .takeIf { it.isNotBlank() && !it.equals("null", true) }.orEmpty()
         }.getOrDefault("")
       }
     }.getOrDefault("")
 
-    // Step 2: official cinema-player playback endpoint
-    val payload = JSONObject().apply {
-      put("season", season)
-      put("episode", episode)
-      put("variant", variant)
-      put("release_id", "")
-    }.toString()
+    suspend fun parsePlaybackJson(code: Int, body: String): ResolvedHexdlPlayback? {
+      if (body.isBlank()) return null
+      if (code == 403 && (body.contains("فیلترشکن") || body.contains("outside_iran", true))) {
+        return ResolvedHexdlPlayback(streamUrl = "", isGeoBlocked = true)
+      }
+      val json = runCatching { JSONObject(body) }.getOrNull() ?: return null
+      if (json.optString("code").equals("outside_iran", true)) {
+        return ResolvedHexdlPlayback(streamUrl = "", isGeoBlocked = true)
+      }
+      val dataRoot = json.optJSONObject("data") ?: json
+      if (dataRoot.optBoolean("ok", true) == false && dataRoot.optJSONObject("player") == null) return null
+      val playerObj = dataRoot.optJSONObject("player") ?: json.optJSONObject("player") ?: return null
 
-    val reqBuilder = Request.Builder()
-      .url("https://hexdl.com/wp-json/hexpro/v1/cinema-player/v1/$postId/playback")
-      .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-      .header("User-Agent", CHROME_UA)
-      .header("Accept", "application/json")
-      .header("Referer", ref)
-      .header("Origin", "https://hexdl.com")
-      .header("X-HexDL-iOS-VLC", "1")
-      .header("Cache-Control", "no-store")
-    if (nonce.isNotBlank() && !nonce.equals("null", true)) {
-      reqBuilder.header("X-WP-Nonce", nonce)
-    }
+      val sourcePage = playerObj.optString("source_page").trim()
+      val playerSubVtt = playerObj.optString("subtitle_vtt").trim()
+        .takeIf { it.startsWith("http", true) }.orEmpty()
 
-    runCatching {
-      client.newCall(reqBuilder.build()).execute().use { res ->
-        val body = res.body?.string().orEmpty()
-        if (res.code == 403 && (body.contains("فیلترشکن") || body.contains("outside_iran", true))) {
-          return@withContext ResolvedHexdlPlayback(streamUrl = "", isGeoBlocked = true)
+      data class Cand(val height: Int, val url: String, val isHls: Boolean, val subVtt: String)
+      val directCands = mutableListOf<Cand>()
+      val gapfilmCands = mutableListOf<String>()
+
+      fun collectObj(obj: JSONObject?) {
+        if (obj == null) return
+        val rawU = AnimeSiteHelpers.decodeHtmlEntitiesInUrl(obj.optString("url").trim())
+        if (!rawU.startsWith("http", true) || rawU.equals("null", true)) return
+        val protocol = obj.optString("protocol").trim().lowercase()
+        val action = obj.optString("action").trim().lowercase()
+        if (AnimeSiteHelpers.isHexdlGapfilmRedirectUrl(rawU)) {
+          gapfilmCands.add(rawU)
+          return
         }
-        if (!res.isSuccessful || body.isBlank()) return@withContext null
-        val json = JSONObject(body)
-        val playerObj = json.optJSONObject("player")
-          ?: json.optJSONObject("data")?.optJSONObject("player")
-          ?: return@withContext null
+        if (protocol == "external" || action == "browser_open") return
+        val fixedU = appendUperaRefIfNeeded(rawU, sourcePage)
+        val isHls = protocol == "hls" || fixedU.contains(".m3u8", true)
+        val sVtt = obj.optString("subtitle_vtt").trim().takeIf { it.startsWith("http", true) }.orEmpty()
+        directCands.add(Cand(obj.optInt("height", 0), fixedU, isHls, sVtt))
+      }
 
-        val candidates = mutableListOf<Pair<Int, String>>()
-        fun collectSource(obj: JSONObject?) {
-          if (obj == null) return
-          val u = obj.optString("url").trim()
-          if (u.startsWith("http", true) && !u.equals("null", true)) {
-            val h = obj.optInt("height", 0)
-            candidates.add(h to u)
-          }
+      collectObj(playerObj.optJSONObject("primary"))
+      val sources = playerObj.optJSONArray("sources")
+      if (sources != null) for (i in 0 until sources.length()) collectObj(sources.optJSONObject(i))
+      val fallbacks = playerObj.optJSONArray("fallback_sources")
+      if (fallbacks != null) for (i in 0 until fallbacks.length()) collectObj(fallbacks.optJSONObject(i))
+
+      // Also check direct `player.url` (used by HexDL single-source responses!)
+      val directTopUrl = AnimeSiteHelpers.decodeHtmlEntitiesInUrl(playerObj.optString("url").trim())
+      if (directTopUrl.startsWith("http", true) && !directTopUrl.equals("null", true)) {
+        if (AnimeSiteHelpers.isHexdlGapfilmRedirectUrl(directTopUrl)) {
+          gapfilmCands.add(directTopUrl)
+        } else {
+          val fixedTop = appendUperaRefIfNeeded(directTopUrl, sourcePage)
+          directCands.add(Cand(0, fixedTop, fixedTop.contains(".m3u8", true), playerSubVtt))
         }
-        val sources = playerObj.optJSONArray("sources")
-        if (sources != null) for (i in 0 until sources.length()) collectSource(sources.optJSONObject(i))
-        val fallbacks = playerObj.optJSONArray("fallback_sources")
-        if (fallbacks != null) for (i in 0 until fallbacks.length()) collectSource(fallbacks.optJSONObject(i))
-        collectSource(playerObj.optJSONObject("primary"))
+      }
 
-        val best = candidates.firstOrNull { it.second.contains(".m3u8", true) }?.second
-          ?: candidates.sortedByDescending { it.first }.firstOrNull()?.second
-          ?: return@withContext null
+      val bestDirect = directCands.firstOrNull { it.isHls }
+        ?: directCands.sortedByDescending { it.height }.firstOrNull()
 
-        var subUrl = ""
-        val tracks = playerObj.optJSONArray("subtitles") ?: playerObj.optJSONArray("tracks")
-        if (tracks != null) {
-          for (i in 0 until tracks.length()) {
-            val t = tracks.optJSONObject(i) ?: continue
-            val u = t.optString("url").ifBlank { t.optString("src") }.trim()
-            if (u.startsWith("http", true)) {
-              subUrl = u
-              break
+      if (bestDirect != null) {
+        var sub = bestDirect.subVtt.ifBlank { playerSubVtt }
+        if (sub.isBlank()) {
+          val tracks = playerObj.optJSONArray("subtitles") ?: playerObj.optJSONArray("tracks")
+          if (tracks != null) {
+            for (i in 0 until tracks.length()) {
+              val t = tracks.optJSONObject(i) ?: continue
+              val u = t.optString("url").ifBlank { t.optString("src") }.trim()
+              if (u.startsWith("http", true)) {
+                sub = u
+                break
+              }
             }
           }
         }
-        ResolvedHexdlPlayback(streamUrl = best, subtitleUrl = subUrl, referer = ref, isGeoBlocked = false)
+        return ResolvedHexdlPlayback(
+          streamUrl = bestDirect.url,
+          subtitleUrl = sub,
+          referer = ref,
+          isGeoBlocked = false,
+        )
       }
-    }.getOrNull()
+
+      // If playback only returned a GapFilm redirect URL, resolve it cleanly via GapfilmMediaResolver
+      for (gfUrl in gapfilmCands.distinct()) {
+        val gf = com.example.data.media.GapfilmMediaResolver.resolve(gfUrl)
+        if (gf != null) {
+          if (gf.isVpnBlocked) return ResolvedHexdlPlayback(streamUrl = "", isGeoBlocked = true)
+          val u = gf.streamUrl.ifBlank { gf.downloadUrl }
+          if (u.isNotBlank()) {
+            return ResolvedHexdlPlayback(
+              streamUrl = u,
+              subtitleUrl = gf.subtitleUrl.ifBlank { playerSubVtt },
+              referer = "https://www.gapfilm.ir/",
+              isGeoBlocked = false,
+            )
+          }
+        }
+      }
+      return null
+    }
+
+    fun postPlayback(variantToTry: String, withVlcHeader: Boolean): Pair<Int, String> {
+      val payload = JSONObject().apply {
+        put("season", season)
+        put("episode", episode)
+        put("variant", variantToTry)
+        put("release_id", releaseId)
+      }.toString()
+      val rb = Request.Builder()
+        .url("https://hexdl.com/wp-json/hexpro/v1/cinema-player/v1/$postId/playback")
+        .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        .header("User-Agent", CHROME_UA)
+        .header("Accept", "application/json")
+        .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8")
+        .header("Referer", ref)
+        .header("Origin", "https://hexdl.com")
+        .header("Cache-Control", "no-store")
+      if (withVlcHeader) rb.header("X-HexDL-iOS-VLC", "1")
+      if (nonce.isNotBlank()) rb.header("X-WP-Nonce", nonce)
+      return runCatching {
+        client.newCall(rb.build()).execute().use { r -> r.code to r.body?.string().orEmpty() }
+      }.getOrDefault(-1 to "")
+    }
+
+    fun getPlayback(variantToTry: String): Pair<Int, String> {
+      val rb = Request.Builder()
+        .url("https://hexdl.com/wp-json/hexpro/v1/cinema-player/v1/titles/$postId/playback/$season/$episode/$variantToTry")
+        .header("User-Agent", CHROME_UA)
+        .header("Accept", "application/json")
+        .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8")
+        .header("Referer", ref)
+      if (nonce.isNotBlank()) rb.header("X-WP-Nonce", nonce)
+      return runCatching {
+        client.newCall(rb.build()).execute().use { r -> r.code to r.body?.string().orEmpty() }
+      }.getOrDefault(-1 to "")
+    }
+
+    val attempts = buildList {
+      add { postPlayback(initialVariant, withVlcHeader = false) }
+      add { postPlayback(initialVariant, withVlcHeader = true) }
+      if (initialVariant != "auto") {
+        add { postPlayback("auto", withVlcHeader = false) }
+      }
+      add { getPlayback(initialVariant) }
+      if (initialVariant != "auto") {
+        add { getPlayback("auto") }
+      }
+    }
+    for (call in attempts) {
+      val (code, body) = call()
+      val parsed = parsePlaybackJson(code, body)
+      if (parsed != null) return@withContext parsed
+    }
+    null
   }
 
   fun clearCache() {

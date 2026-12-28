@@ -1960,7 +1960,10 @@ object OnDeviceAnimeParsers {
     }
 
     // Pass 1: Downloads -> populate rowMetaMap + maxEpPerSeasonQuality (skip trailers)
-    val hexdlDownloadHostRe = Regex("""/dl/|/download/|dl\.hexdl|s\d+\.hexdl""", RegexOption.IGNORE_CASE)
+    val hexdlDownloadHostRe = Regex(
+      """/dl/|/download/|dl\.hexdl|s\d+\.hexdl|hxdl\.ir|h3x\.ir|hexdownload\.|upera\.tv""",
+      RegexOption.IGNORE_CASE,
+    )
     for (a in doc.select("a[href]")) {
       val cleanRaw = AnimeSiteHelpers.decodeHtmlEntitiesInUrl(a.attr("href"))
       if (cleanRaw.isBlank() || cleanRaw == "#" || cleanRaw.startsWith("javascript:", true)) continue
@@ -1994,8 +1997,8 @@ object OnDeviceAnimeParsers {
         .ifBlank { AnimeSiteHelpers.extractSize(parentBox?.text().orEmpty()) }
         .ifBlank { AnimeSiteHelpers.extractSize(headerCtx) }
       val subType = when {
-        href.contains("variant=dub", ignoreCase = true) -> "دوبله فارسی"
-        href.contains("variant=sub", ignoreCase = true) -> "زیرنویس فارسی"
+        href.contains("variant=dub", ignoreCase = true) || href.contains("h3x.ir/g/d/", ignoreCase = true) -> "دوبله فارسی"
+        href.contains("variant=sub", ignoreCase = true) || href.contains("h3x.ir/g/s/", ignoreCase = true) -> "زیرنویس فارسی"
         else -> AnimeSiteHelpers.extractSubType(ctx)
       }
 
@@ -2075,6 +2078,101 @@ object OnDeviceAnimeParsers {
           playerType = if (isHexdlPlayer) "hexdl_external" else "web",
         )
       )
+    }
+
+    // Pass 2B: Extract <button data-hex-cinema-player> & #hex-cinema-web-player-config movieChoices
+    val configJson = doc.selectFirst("#hex-cinema-web-player-config")?.data()?.trim().orEmpty()
+    val configObj = runCatching { if (configJson.startsWith("{")) JSONObject(configJson) else null }.getOrNull()
+    val configPostId = configObj?.optInt("postId", 0)?.takeIf { it > 0 }
+      ?: doc.selectFirst("[data-hex-access-root][data-post-id]")?.attr("data-post-id")?.toIntOrNull()
+      ?: 0
+
+    val configDefaultVariant = configObj?.optJSONObject("movieChoices")
+      ?.optString("default_variant")
+      ?.trim()
+      ?.lowercase()
+      ?.takeIf { it in setOf("sub", "dub", "original") }
+
+    for (btn in doc.select("[data-hex-cinema-player]")) {
+      val pid = btn.attr("data-post-id").toIntOrNull()
+        ?: btn.attr("data-hex-cinema-player").toIntOrNull()
+        ?: configPostId
+      if (pid <= 0) continue
+      val sNum = btn.attr("data-season").toIntOrNull() ?: 0
+      val eNum = btn.attr("data-episode").toIntOrNull() ?: 0
+      val variant = btn.attr("data-variant").trim().lowercase().takeIf { it in setOf("sub", "dub", "original") }
+        ?: configDefaultVariant
+        ?: "auto"
+      val relId = btn.attr("data-release-id").trim()
+      val builtUrl = buildString {
+        append("https://hexdl.com/player/").append(pid).append("/?")
+        append("season=").append(sNum)
+        append("&episode=").append(eNum)
+        if (variant != "auto") append("&variant=").append(variant)
+        if (relId.isNotBlank()) append("&release_id=").append(android.net.Uri.encode(relId))
+      }
+      if (!seenSt.add(builtUrl)) continue
+      val effectiveSeason = if (sNum > 0) sNum else 1
+      val variantTag = when (variant) {
+        "dub" -> " (دوبله فارسی)"
+        "sub" -> " (زیرنویس فارسی)"
+        else -> ""
+      }
+      val sLabel = AnimeSiteHelpers.seasonLabel(effectiveSeason)
+      val eLabel = AnimeSiteHelpers.episodeLabel(eNum)
+      streams.add(
+        AnimeStreamLink(
+          label = "$sLabel • $eLabel — پخش آنلاین$variantTag",
+          quality = "HD",
+          season = effectiveSeason,
+          seasonLabel = sLabel,
+          episode = eNum,
+          episodeLabel = eLabel,
+          thumbnail = poster,
+          url = builtUrl,
+          playerType = "hexdl_external",
+        )
+      )
+    }
+
+    // If movie page has movieChoices in config and no player streams were extracted yet:
+    if (streams.isEmpty() && configPostId > 0) {
+      val movieChoices = configObj?.optJSONObject("movieChoices")
+      val variantsArr = movieChoices?.optJSONArray("available_variants")
+      val variants = mutableListOf<String>()
+      if (variantsArr != null) {
+        for (i in 0 until variantsArr.length()) {
+          val v = variantsArr.optString(i).trim().lowercase()
+          if (v in setOf("sub", "dub", "original")) variants.add(v)
+        }
+      }
+      if (variants.isEmpty() && movieChoices != null) {
+        val defV = movieChoices.optString("default_variant").trim().lowercase()
+        if (defV in setOf("sub", "dub", "original")) variants.add(defV)
+      }
+      variants.distinct().forEach { variant ->
+        val builtUrl = "https://hexdl.com/player/$configPostId/?season=0&episode=0&variant=$variant"
+        if (seenSt.add(builtUrl)) {
+          val variantTag = when (variant) {
+            "dub" -> " (دوبله فارسی)"
+            "sub" -> " (زیرنویس فارسی)"
+            else -> ""
+          }
+          streams.add(
+            AnimeStreamLink(
+              label = "پخش آنلاین نسخه کامل$variantTag",
+              quality = "HD",
+              season = 1,
+              seasonLabel = AnimeSiteHelpers.seasonLabel(1),
+              episode = 0,
+              episodeLabel = AnimeSiteHelpers.episodeLabel(0),
+              thumbnail = poster,
+              url = builtUrl,
+              playerType = "hexdl_external",
+            )
+          )
+        }
+      }
     }
 
     val notice =

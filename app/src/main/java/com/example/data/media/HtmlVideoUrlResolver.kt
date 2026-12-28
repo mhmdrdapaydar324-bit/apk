@@ -2,6 +2,7 @@ package com.example.data.media
 
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -266,6 +267,8 @@ object HtmlVideoUrlResolver {
               ProbeOutcome.FailedOrTimeout
             }
           }
+        } catch (ce: CancellationException) {
+          throw ce
         } catch (_: Throwable) {
           ProbeOutcome.FailedOrTimeout
         }

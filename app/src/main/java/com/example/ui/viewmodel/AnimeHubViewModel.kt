@@ -987,16 +987,20 @@ class AnimeHubViewModel(
         val detail = _uiState.value.selectedDetail
         val detailUrl = detail?.url?.ifBlank { _uiState.value.detailUrl }.orEmpty()
         val resolved = OnDeviceAnimeEngine.resolveHexdlPlayback(stream.url, detailUrl)
-        val sameEpFallback = detail?.downloads
+        val sameEpAll = detail?.downloads
           ?.filter { !it.isDir && it.season == stream.season && it.episode == stream.episode && it.isPlayableVideo() }
-          ?.sortedBy {
-            when {
-              it.quality.contains("720") -> 0
-              it.quality.contains("480") -> 1
-              else -> 2
-            }
-          }
-          ?.firstOrNull()
+          ?.sortedWith(
+            compareBy<AnimeDownloadLink> { if (AnimeSiteHelpers.isHexdlGapfilmRedirectUrl(it.url)) 1 else 0 }
+              .thenBy {
+                when {
+                  it.quality.contains("720") -> 0
+                  it.quality.contains("480") -> 1
+                  else -> 2
+                }
+              }
+          )
+          .orEmpty()
+        val sameEpFallback = sameEpAll.firstOrNull()
         when {
           resolved != null && resolved.streamUrl.isNotBlank() -> {
             _uiState.update {
@@ -1009,16 +1013,17 @@ class AnimeHubViewModel(
                 ),
                 activePlayerGuestKeys = emptyMap(),
                 activePlayerAccess = "full",
-                activePlayerWatchUrl = detailUrl.ifBlank { "https://hexdl.com/" },
+                activePlayerWatchUrl = resolved.referer.ifBlank { detailUrl.ifBlank { "https://hexdl.com/" } },
               )
             }
           }
           resolved?.isGeoBlocked == true -> {
-            if (sameEpFallback != null) {
+            val nonGf = sameEpAll.firstOrNull { !AnimeSiteHelpers.isHexdlGapfilmRedirectUrl(it.url) }
+            if (nonGf != null) {
               _uiState.update {
                 it.copy(
                   isResolvingStream = false,
-                  activePlayerStream = stream.copy(url = sameEpFallback.url, playerType = "video"),
+                  activePlayerStream = stream.copy(url = nonGf.url, playerType = "video"),
                   activePlayerGuestKeys = emptyMap(),
                   activePlayerAccess = "full",
                   activePlayerWatchUrl = detailUrl.ifBlank { "https://hexdl.com/" },
@@ -1034,14 +1039,43 @@ class AnimeHubViewModel(
             }
           }
           sameEpFallback != null -> {
-            _uiState.update {
-              it.copy(
-                isResolvingStream = false,
-                activePlayerStream = stream.copy(url = sameEpFallback.url, playerType = "video"),
-                activePlayerGuestKeys = emptyMap(),
-                activePlayerAccess = "full",
-                activePlayerWatchUrl = detailUrl.ifBlank { "https://hexdl.com/" },
-              )
+            if (AnimeSiteHelpers.isHexdlGapfilmRedirectUrl(sameEpFallback.url)) {
+              val gf = com.example.data.media.GapfilmMediaResolver.resolve(sameEpFallback.url)
+              val gfUrl = gf?.streamUrl?.ifBlank { gf.downloadUrl }.orEmpty()
+              when {
+                gf?.isVpnBlocked == true -> _uiState.update {
+                  it.copy(
+                    isResolvingStream = false,
+                    statusMessage = "برای پخش آنلاین از HexDL لطفاً فیلترشکن خود را خاموش کنید.",
+                  )
+                }
+                gfUrl.isNotBlank() -> _uiState.update {
+                  it.copy(
+                    isResolvingStream = false,
+                    activePlayerStream = stream.copy(
+                      url = gfUrl,
+                      subtitleUrl = gf?.subtitleUrl.orEmpty(),
+                      playerType = "video",
+                    ),
+                    activePlayerGuestKeys = emptyMap(),
+                    activePlayerAccess = "full",
+                    activePlayerWatchUrl = "https://www.gapfilm.ir/",
+                  )
+                }
+                else -> _uiState.update {
+                  it.copy(isResolvingStream = false, activeWebViewStream = stream)
+                }
+              }
+            } else {
+              _uiState.update {
+                it.copy(
+                  isResolvingStream = false,
+                  activePlayerStream = stream.copy(url = sameEpFallback.url, playerType = "video"),
+                  activePlayerGuestKeys = emptyMap(),
+                  activePlayerAccess = "full",
+                  activePlayerWatchUrl = detailUrl.ifBlank { "https://hexdl.com/" },
+                )
+              }
             }
           }
           else -> {
@@ -1102,12 +1136,55 @@ class AnimeHubViewModel(
       }
       return
     }
+    if (com.example.data.media.GapfilmMediaResolver.isGapfilmOrH3xRedirect(stream.url)) {
+      viewModelScope.launch {
+        _uiState.update { it.copy(isResolvingStream = true) }
+        val gf = com.example.data.media.GapfilmMediaResolver.resolve(stream.url)
+        val directPlay = gf?.streamUrl?.ifBlank { gf.downloadUrl }.orEmpty()
+        when {
+          gf?.isVpnBlocked == true -> {
+            _uiState.update {
+              it.copy(
+                isResolvingStream = false,
+                statusMessage = "فیلترشکن شما روشن است؛ برای پخش آنلاین از HexDL لطفاً VPN را خاموش کنید.",
+              )
+            }
+          }
+          directPlay.isNotBlank() -> {
+            _uiState.update {
+              it.copy(
+                isResolvingStream = false,
+                activePlayerStream = stream.copy(
+                  url = directPlay,
+                  subtitleUrl = gf?.subtitleUrl.orEmpty().ifBlank { stream.subtitleUrl },
+                  playerType = "video",
+                ),
+                activePlayerGuestKeys = emptyMap(),
+                activePlayerAccess = "full",
+                activePlayerWatchUrl = "https://www.gapfilm.ir/",
+              )
+            }
+          }
+          else -> {
+            _uiState.update {
+              it.copy(
+                isResolvingStream = false,
+                activeWebViewStream = stream,
+              )
+            }
+          }
+        }
+      }
+      return
+    }
+
+    val fallbackWatchReferer = _uiState.value.selectedDetail?.url?.ifBlank { _uiState.value.detailUrl }.orEmpty()
     _uiState.update {
       it.copy(
         activePlayerStream = stream,
         activePlayerGuestKeys = emptyMap(),
         activePlayerAccess = "full",
-        activePlayerWatchUrl = "",
+        activePlayerWatchUrl = fallbackWatchReferer,
       )
     }
   }

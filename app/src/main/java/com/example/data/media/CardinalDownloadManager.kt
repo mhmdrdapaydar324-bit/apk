@@ -25,6 +25,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +37,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
@@ -107,6 +109,23 @@ class CardinalDownloadManager(
       .connectTimeout(25, TimeUnit.SECONDS)
       .readTimeout(120, TimeUnit.SECONDS)
       .build()
+
+  private val downloadConnectionPool = ConnectionPool(4, 90, TimeUnit.SECONDS)
+  private val downloadBaseClient: OkHttpClient by lazy {
+    client
+      .newBuilder()
+      .dns(Ipv4FirstDns)
+      .protocols(listOf(Protocol.HTTP_1_1))
+      .connectionPool(downloadConnectionPool)
+      .connectTimeout(90, TimeUnit.SECONDS)
+      .readTimeout(180, TimeUnit.SECONDS)
+      .writeTimeout(90, TimeUnit.SECONDS)
+      .callTimeout(0, TimeUnit.SECONDS)
+      .retryOnConnectionFailure(true)
+      .followRedirects(true)
+      .followSslRedirects(true)
+      .build()
+  }
 
   private val indexLock = Any()
   private val recordsByUrl = ConcurrentHashMap<String, DownloadedFileRecord>()
@@ -349,19 +368,9 @@ class CardinalDownloadManager(
     }
 
     val downloadClient =
-      client
+      downloadBaseClient
         .newBuilder()
         .cookieJar(memoryCookieJar)
-        .dns(Ipv4FirstDns)
-        .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
-        .connectionPool(okhttp3.ConnectionPool(4, 90, TimeUnit.SECONDS))
-        .connectTimeout(90, TimeUnit.SECONDS)
-        .readTimeout(180, TimeUnit.SECONDS)
-        .writeTimeout(90, TimeUnit.SECONDS)
-        .callTimeout(0, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
-        .followRedirects(true)
-        .followSslRedirects(true)
         .build()
 
     val maxAttempts = 6
@@ -376,6 +385,20 @@ class CardinalDownloadManager(
     var disableRangeForThisDownload = false
     var htmlHops = 0
     var attempt = 0
+
+    if (category == DownloadCategory.VIDEO && GapfilmMediaResolver.isGapfilmOrH3xRedirect(currentUrl)) {
+      val gf = GapfilmMediaResolver.resolve(currentUrl)
+      if (gf?.isVpnBlocked == true) {
+        val fail = DownloadState.Failed(gf.errorMessage)
+        _activeTasksFlow.update { it + (resolvedUrl to fail) }
+        return@withContext fail
+      }
+      val direct = gf?.downloadUrl?.takeIf { it.startsWith("http", true) }
+      if (!direct.isNullOrBlank()) {
+        currentUrl = direct
+        currentReferer = null // Direct GapFilm/CDN file links work cleanly without cross-site Referer
+      }
+    }
 
     try {
       while (attempt < maxAttempts) {
@@ -395,12 +418,12 @@ class CardinalDownloadManager(
               "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
             )
             .header("Accept", "*/*")
+            .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7")
             .header("Accept-Encoding", "identity")
-        if (!currentReferer.isNullOrBlank()) {
-          reqBuilder.header("Referer", currentReferer!!)
-          HtmlVideoUrlResolver.originForUrl(currentReferer)?.let { origin ->
-            reqBuilder.header("Origin", origin)
-          }
+        val refHeader = currentReferer
+        if (!refHeader.isNullOrBlank()) {
+          reqBuilder.header("Referer", refHeader)
+          // NEVER attach Origin header on plain GET file downloads — CDNs like Boxra/hxdl.ir reject cross-origin GETs!
         }
         if (existingLen > 0L) {
           reqBuilder.header("Range", "bytes=$existingLen-")
@@ -414,7 +437,11 @@ class CardinalDownloadManager(
             cont.invokeOnCancellation { runCatching { call.cancel() } }
             try {
               val res = call.execute()
-              cont.resume(res)
+              if (cont.isActive) {
+                cont.resume(res)
+              } else {
+                runCatching { res.close() }
+              }
             } catch (_: Throwable) {
               if (cont.isActive) cont.resume(null)
             }
@@ -445,11 +472,33 @@ class CardinalDownloadManager(
               shouldRetry = true
               return@use
             }
-            if (code == 403 && currentReferer.isNullOrBlank() && !triedSelfReferer && attempt < maxAttempts) {
-              triedSelfReferer = true
-              currentReferer = HtmlVideoUrlResolver.originForUrl(currentUrl)
-              shouldRetry = !currentReferer.isNullOrBlank()
-              if (shouldRetry) return@use
+            if (code == 403) {
+              val errSnippet = runCatching { res.body?.string()?.take(2048).orEmpty() }.getOrDefault("")
+              if (errSnippet.contains("VPN", ignoreCase = true) ||
+                errSnippet.contains("فیلترشکن") ||
+                errSnippet.contains("باکسرا")
+              ) {
+                lastErrorMsg = "سرور دانلود HexDL با فیلترشکن کار نمی‌کند؛ لطفاً VPN خود را خاموش کنید و دوباره تلاش کنید."
+                return@use
+              }
+              if (attempt < maxAttempts) {
+                if (!currentReferer.isNullOrBlank() && !triedHtmlRefererToggle) {
+                  // Direct Iranian download servers (hxdl.ir / h3x.ir / CDN) often require no Referer
+                  triedHtmlRefererToggle = true
+                  currentReferer = null
+                  disableRangeForThisDownload = true
+                  runCatching { partFile.delete() }
+                  shouldRetry = true
+                  return@use
+                }
+                if (currentReferer.isNullOrBlank() && !triedSelfReferer) {
+                  triedSelfReferer = true
+                  currentReferer = HtmlVideoUrlResolver.originForUrl(res.request.url.toString())
+                  disableRangeForThisDownload = true
+                  shouldRetry = !currentReferer.isNullOrBlank()
+                  if (shouldRetry) return@use
+                }
+              }
             }
             if (code in setOf(416, 400, 501) && existingLen > 0L && attempt < maxAttempts) {
               // Range rejected: clear partial file and retry cleanly from byte 0
@@ -486,7 +535,7 @@ class CardinalDownloadManager(
           val rawContentType = res.header("Content-Type")
           lastHeaderMime = rawContentType?.substringBefore(';')?.trim()?.takeIf { it.isNotBlank() }
 
-          fun tryFollowHtmlWrapper(initialBytes: ByteArray, initialLen: Int, src: java.io.InputStream): Boolean {
+          suspend fun tryFollowHtmlWrapper(initialBytes: ByteArray, initialLen: Int, src: java.io.InputStream): Boolean {
             if (category != DownloadCategory.VIDEO || htmlHops >= 3) return false
             val maxHtmlBytes = 256 * 1024
             val baos = java.io.ByteArrayOutputStream(maxOf(initialLen, 4096))
@@ -500,6 +549,29 @@ class CardinalDownloadManager(
             }
             val html = baos.toString(Charsets.UTF_8.name())
             val finalReqUrl = res.request.url.toString()
+            if (html.contains("فیلترشکن") || html.contains("VPN خود را قطع کنید", ignoreCase = true) || html.contains("باکسرا")) {
+              lastErrorMsg = "فیلترشکن شما روشن است؛ برای دانلود از HexDL لطفاً VPN را خاموش کنید."
+              return false
+            }
+            if (GapfilmMediaResolver.isGapfilmOrH3xRedirect(finalReqUrl) ||
+              (html.contains("گپ فیلم") && html.contains("__NEXT_DATA__"))
+            ) {
+              val gf = GapfilmMediaResolver.resolve(finalReqUrl, htmlHint = html)
+              if (gf?.isVpnBlocked == true) {
+                lastErrorMsg = gf.errorMessage
+                return false
+              }
+              val directGf = gf?.downloadUrl?.takeIf { it.startsWith("http", true) }
+              if (!directGf.isNullOrBlank()) {
+                currentUrl = directGf
+                currentReferer = null
+                htmlHops++
+                disableRangeForThisDownload = true
+                runCatching { partFile.delete() }
+                followedHtmlHop = true
+                return true
+              }
+            }
             val extracted = HtmlVideoUrlResolver.extractDirectVideoUrl(html, finalReqUrl)
             if (extracted != null && extracted != finalReqUrl) {
               currentReferer = finalReqUrl
@@ -563,7 +635,7 @@ class CardinalDownloadManager(
                   val now = SystemClock.elapsedRealtime()
                   val frac = if (total > 0L) (readTotal.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
                   val pct = (frac * 100f).toInt()
-                  if (now - lastEmitMs >= 80L || (pct != lastPct && pct == 100)) {
+                  if (now - lastEmitMs >= 150L || (pct != lastPct && pct == 100)) {
                     lastEmitMs = now
                     lastPct = pct
                     _activeTasksFlow.update {
@@ -574,6 +646,8 @@ class CardinalDownloadManager(
                 dst.flush()
               }
             }
+          } catch (ce: CancellationException) {
+            throw ce
           } catch (ioErr: Throwable) {
             if (call.isCanceled()) {
               userCanceled = true
@@ -658,6 +732,12 @@ class CardinalDownloadManager(
       val fail = DownloadState.Failed(lastErrorMsg)
       _activeTasksFlow.update { it + (resolvedUrl to fail) }
       return@withContext fail
+    } catch (ce: CancellationException) {
+      // Preserve partFile on coroutine cancellation so scrolling past auto-download items can resume cleanly.
+      _activeTasksFlow.update { current ->
+        if (current[resolvedUrl] is DownloadState.Downloading) current - resolvedUrl else current
+      }
+      throw ce
     } catch (e: Throwable) {
       runCatching { partFile.delete() }
       val state =

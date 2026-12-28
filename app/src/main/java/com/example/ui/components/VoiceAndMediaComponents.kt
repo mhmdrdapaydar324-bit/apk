@@ -48,10 +48,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.CardinalApplication
+import com.example.data.local.DownloadPreferences
 import com.example.data.media.*
 import com.example.data.model.MediaDto
 import com.example.ui.theme.LocalCardinalColors
 import com.example.util.Formatters
+import com.example.util.NetworkPolicyHelper
+import com.example.util.rememberCardinalNetworkType
 import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.Job
@@ -71,6 +74,8 @@ fun VoiceMessageCard(
   metaColor: Color,
   chatTitle: String? = null,
   modifier: Modifier = Modifier,
+  downloadPrefsOverride: DownloadPreferences? = null,
+  useHoistedState: Boolean = false,
 ) {
   val context = LocalContext.current
   val app = remember(context) { context.applicationContext as CardinalApplication }
@@ -106,6 +111,34 @@ fun VoiceMessageCard(
 
   val isDownloading = taskState is DownloadState.Downloading
   val downloadProgress = (taskState as? DownloadState.Downloading)?.progress ?: 0f
+  val downloadPrefs: DownloadPreferences =
+    if (useHoistedState) {
+      downloadPrefsOverride ?: DownloadPreferences()
+    } else {
+      val prefs by
+        app.repository.prefs.downloadPreferencesFlow.collectAsStateWithLifecycle(
+          initialValue = DownloadPreferences()
+        )
+      prefs
+    }
+  val networkType by rememberCardinalNetworkType()
+  LaunchedEffect(safeUrl, downloadedRecord?.localPath, isDownloading, taskState, downloadPrefs, networkType) {
+    val alreadyFailed = taskState is DownloadState.Failed
+    if (
+      downloadedRecord == null &&
+        !isDownloading &&
+        !alreadyFailed &&
+        NetworkPolicyHelper.shouldAutoDownloadVoice(downloadPrefs, networkType, media.sizeBytes)
+    ) {
+      downloadManager.download(
+        url = safeUrl,
+        suggestedFileName = media.filename,
+        mimeType = media.mime,
+        category = DownloadCategory.VOICE,
+        chatTitle = chatTitle,
+      )
+    }
+  }
 
   val isThisActive = playback != null
   val isPlayingThis = playback?.isPlaying == true
@@ -122,15 +155,16 @@ fun VoiceMessageCard(
       }
     }
 
+  val activePlayback = playback
   val totalDurationMs =
     when {
-      playback != null && playback!!.durationMs > 0 -> playback!!.durationMs
+      activePlayback != null && activePlayback.durationMs > 0 -> activePlayback.durationMs
       media.durationSec != null && media.durationSec > 0 -> media.durationSec * 1000
       else -> 0
     }
   val progressFraction =
-    if (playback != null && totalDurationMs > 0) {
-      (playback!!.positionMs.toFloat() / totalDurationMs.toFloat()).coerceIn(0f, 1f)
+    if (activePlayback != null && totalDurationMs > 0) {
+      (activePlayback.positionMs.toFloat() / totalDurationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
 
   val accentTint =
@@ -269,8 +303,8 @@ fun VoiceMessageCard(
             isDownloading || isBufferingThis ->
               if (downloadProgress > 0f) "در حال دانلود ${Formatters.formatInt((downloadProgress * 100).toInt())}٪"
               else "در حال آماده‌سازی..."
-            playback != null && totalDurationMs > 0 ->
-              "${Formatters.formatDurationMs(playback!!.positionMs)} / ${Formatters.formatDurationMs(totalDurationMs)}"
+            activePlayback != null && totalDurationMs > 0 ->
+              "${Formatters.formatDurationMs(activePlayback.positionMs)} / ${Formatters.formatDurationMs(totalDurationMs)}"
             media.durationSec != null && media.durationSec > 0 ->
               Formatters.formatDuration(media.durationSec)
             else -> "پیام صوتی"

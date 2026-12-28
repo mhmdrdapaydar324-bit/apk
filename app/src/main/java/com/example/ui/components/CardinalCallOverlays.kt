@@ -7,12 +7,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -23,8 +25,10 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Call
@@ -242,11 +246,16 @@ fun IncomingCallOverlay(
         .testTag("incoming_call_overlay"),
     contentAlignment = Alignment.Center,
   ) {
-    Column(
-      horizontalAlignment = Alignment.CenterHorizontally,
-      verticalArrangement = Arrangement.SpaceBetween,
-      modifier = Modifier.fillMaxSize().padding(vertical = 48.dp, horizontal = 24.dp),
-    ) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+      Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState())
+          .heightIn(min = maxHeight)
+          .padding(vertical = 28.dp, horizontal = 24.dp),
+      ) {
       Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
           text = if (callState.callType == "video") "تماس تصویری ورودی" else "تماس صوتی ورودی",
@@ -314,6 +323,7 @@ fun IncomingCallOverlay(
           )
         }
       }
+    }
     }
   }
 }
@@ -554,7 +564,7 @@ fun ActiveCallScreen(
         }
         Spacer(Modifier.height(8.dp))
         LazyColumn(
-          modifier = Modifier.fillMaxWidth().height(340.dp),
+          modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 340.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           items(callState.participants, key = { it.userId }) { p ->

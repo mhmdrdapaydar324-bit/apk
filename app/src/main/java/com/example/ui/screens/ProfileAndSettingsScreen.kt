@@ -1841,7 +1841,10 @@ fun ProfileAndSettingsScreen(
       onDismissRequest = { showChangePasswordDialog = false },
       title = { Text("تغییر رمز عبور") },
       text = {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(
+          modifier = Modifier.verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
           CardinalTextField(
             value = currentPass,
             onValueChange = { currentPass = it },
@@ -1899,7 +1902,10 @@ fun ProfileAndSettingsScreen(
       onDismissRequest = { showChangePhoneDialog = false },
       title = { Text("تغییر شماره موبایل") },
       text = {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(
+          modifier = Modifier.verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
           CardinalTextField(
             value = newPhone,
             onValueChange = { newPhone = it },
@@ -1949,7 +1955,10 @@ fun ProfileAndSettingsScreen(
       onDismissRequest = { showDeleteAccountDialog = false },
       title = { Text("حذف دائمی حساب کاربری") },
       text = {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(
+          modifier = Modifier.verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
           Text("این عملیات غیرقابل بازگشت است و تمام پیام‌ها و اطلاعات شما حذف می‌شود.")
           CardinalTextField(
             value = pass,

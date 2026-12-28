@@ -2377,11 +2377,17 @@ fun ChatDetailScreen(
                   }
                 is ParsedTarget.External -> {
                   val safeUrl = Formatters.resolveMediaUrl(target.url) ?: target.url
-                  runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))) }
+                  val scheme = runCatching { Uri.parse(safeUrl).scheme?.lowercase() }.getOrNull()
+                  if (scheme in setOf("http", "https", "mailto", "tel")) {
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))) }
+                  }
                 }
                 null -> {
                   val safeUrl = Formatters.resolveMediaUrl(url) ?: url
-                  runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))) }
+                  val scheme = runCatching { Uri.parse(safeUrl).scheme?.lowercase() }.getOrNull()
+                  if (scheme in setOf("http", "https", "mailto", "tel")) {
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl))) }
+                  }
                 }
               }
             }
@@ -3202,7 +3208,7 @@ fun ChatDetailScreen(
         } else {
           val uniqueContacts = remember(state.contacts) { state.contacts.distinctBy { it.id } }
           LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
-            items(uniqueContacts, key = { it.id }) { contact ->
+            items(uniqueContacts, key = { it.id }, contentType = { "share_contact" }) { contact ->
               ListItem(
                 headlineContent = { Text(contact.customName ?: contact.fullName) },
                 supportingContent = {
@@ -4052,7 +4058,7 @@ fun ChatDetailScreen(
             modifier = Modifier.heightIn(max = 360.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            items(uniqueOptions, key = { it.index }) { opt ->
+            items(uniqueOptions, key = { it.index }, contentType = { "poll_voter_group" }) { opt ->
               Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                   text = "${opt.text} (${Formatters.formatInt(opt.voters.size)})",
@@ -6654,10 +6660,10 @@ private fun ForwardMessagesBottomSheet(
       } else {
         val uniqueFiltered = remember(filteredChats) { filteredChats.distinctBy { it.id } }
         LazyColumn(
-          modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+          modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 420.dp),
           contentPadding = PaddingValues(vertical = 4.dp),
         ) {
-          items(uniqueFiltered, key = { it.id }) { targetChat ->
+          items(uniqueFiltered, key = { it.id }, contentType = { "forward_target" }) { targetChat ->
             val isSavedChat = targetChat.isSavedChat()
             val subtitle =
               when {

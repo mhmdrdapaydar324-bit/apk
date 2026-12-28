@@ -44,6 +44,8 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 private val ColorImages = Color(0xFF3B82F6)
@@ -555,7 +557,14 @@ fun DownloadedFilesBrowserSheet(
   val extColors = LocalCardinalColors.current
 
   val records by downloadManager.recordsFlow.collectAsStateWithLifecycle()
-  val playback by voicePlayer.state.collectAsStateWithLifecycle()
+  val activePlayingVoiceUrl by
+    remember(voicePlayer) {
+      voicePlayer.state
+        .map { if (it.isPlaying) it.activeUrl else null }
+        .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(
+      initialValue = voicePlayer.state.value.takeIf { it.isPlaying }?.activeUrl
+    )
   var selectedTab by remember { mutableStateOf(DownloadFilterTab.ALL) }
   var searchQuery by remember { mutableStateOf("") }
   var previewMediaRecord by remember { mutableStateOf<DownloadedFileRecord?>(null) }
@@ -668,8 +677,12 @@ fun DownloadedFilesBrowserSheet(
           verticalArrangement = Arrangement.spacedBy(8.dp),
           contentPadding = PaddingValues(bottom = 16.dp),
         ) {
-          items(filtered, key = { it.id }) { rec ->
-            val isVoicePlaying = playback.activeUrl == rec.url && playback.isPlaying
+          items(
+            items = filtered,
+            key = { it.id },
+            contentType = { it.category },
+          ) { rec ->
+            val isVoicePlaying = activePlayingVoiceUrl == rec.url
             DownloadedFileRow(
               record = rec,
               isPlaying = isVoicePlaying,
@@ -689,7 +702,7 @@ fun DownloadedFilesBrowserSheet(
               },
               onShare = { downloadManager.shareDownloadedFile(context, rec) },
               onDelete = {
-                if (playback.activeUrl == rec.url) voicePlayer.stop()
+                if (voicePlayer.state.value.activeUrl == rec.url) voicePlayer.stop()
                 scope.launch {
                   downloadManager.deleteRecord(rec.id)
                   refreshSummary()
@@ -803,6 +816,10 @@ private fun CategoryStatCard(
   }
 }
 
+private val downloadRowDateFmt = object : ThreadLocal<SimpleDateFormat>() {
+  override fun initialValue(): SimpleDateFormat = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US)
+}
+
 @Composable
 private fun DownloadedFileRow(
   record: DownloadedFileRecord,
@@ -815,8 +832,8 @@ private fun DownloadedFileRow(
   val extColors = LocalCardinalColors.current
   val dateStr =
     remember(record.downloadedAtMs) {
-      val sdf = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US)
-      Formatters.toPersianDigits(sdf.format(Date(record.downloadedAtMs)))
+      val formatted = downloadRowDateFmt.get()?.format(Date(record.downloadedAtMs)).orEmpty()
+      Formatters.toPersianDigits(formatted)
     }
   val catColor =
     when (record.category) {
@@ -844,12 +861,16 @@ private fun DownloadedFileRow(
             .background(catColor.copy(alpha = 0.16f)),
         contentAlignment = Alignment.Center,
       ) {
-        if (record.category == DownloadCategory.IMAGE && File(record.localPath).exists()) {
+        val localImageFile =
+          remember(record.localPath, record.category) {
+            if (record.category == DownloadCategory.IMAGE) File(record.localPath).takeIf { it.exists() } else null
+          }
+        if (localImageFile != null) {
           val ctx = LocalContext.current
           val thumbReq =
-            remember(record.localPath, ctx) {
+            remember(localImageFile, ctx) {
               ImageRequest.Builder(ctx)
-                .data(File(record.localPath))
+                .data(localImageFile)
                 .size(Size(120, 120))
                 .precision(Precision.INEXACT)
                 .bitmapConfig(Bitmap.Config.RGB_565)

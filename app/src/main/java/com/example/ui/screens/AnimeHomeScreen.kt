@@ -467,11 +467,37 @@ fun AnimeHomeScreen(
 
     // In-app WebView stream player
     state.activeWebViewStream?.let { stream ->
+      val webSiteBase = (sitesByKey[state.detailSiteKey] ?: activeSite)?.baseUrl.orEmpty()
+      val webReferer = state.selectedDetail?.url?.ifBlank { webSiteBase } ?: webSiteBase
       CardinalMediaWebViewDialog(
         url = stream.url,
         title = stream.label.ifBlank { state.selectedDetail?.title.orEmpty() },
         onDismiss = { viewModel.closeWebViewPlayer() },
         onStartDownload = null,
+        refererUrl = webReferer,
+        onDownloadIntercepted = { downloadUrl, suggestedName, mimeType ->
+          scope.launch {
+            val baseTitle = (state.selectedDetail?.title?.ifBlank { null } ?: stream.label)
+              .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+              .take(50)
+            val ext = AnimeSiteHelpers.safeVideoFileExtension(downloadUrl, fallback = "mp4")
+            val finalName = suggestedName?.takeIf { it.isNotBlank() } ?: "${baseTitle}.$ext"
+            viewModel.showStatusMessage("دانلود آغاز شد...")
+            val res = downloadManager.download(
+              url = downloadUrl,
+              suggestedFileName = finalName,
+              mimeType = mimeType,
+              category = com.example.data.media.DownloadCategory.VIDEO,
+              chatTitle = state.selectedDetail?.title.orEmpty().ifBlank { stream.label },
+              referer = webReferer.takeIf { it.startsWith("http", ignoreCase = true) },
+            )
+            when (res) {
+              is com.example.data.media.DownloadState.Completed -> viewModel.showStatusMessage("دانلود کامل شد.")
+              is com.example.data.media.DownloadState.Failed -> viewModel.showStatusMessage(res.message)
+              else -> Unit
+            }
+          }
+        },
       )
     }
 
@@ -553,7 +579,10 @@ fun AnimeHomeScreen(
           )
         },
         text = {
-          Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Column(
+            modifier = Modifier.verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
             Text(
               text = when {
                 info.isDownloadMode ->
@@ -996,7 +1025,7 @@ private fun AnimeSitesRow(
     horizontalArrangement = Arrangement.spacedBy(8.dp),
     modifier = Modifier.fillMaxWidth(),
   ) {
-    items(sites, key = { it.siteKey }) { site ->
+    items(sites, key = { it.siteKey }, contentType = { "anime_site_chip" }) { site ->
       val selected = site.siteKey == selectedSiteKey
       val accent = remember(site.accentColor) { parseAccentColor(site.accentColor) }
       Surface(
@@ -1037,7 +1066,7 @@ private fun AnimeGenresRow(
     horizontalArrangement = Arrangement.spacedBy(6.dp),
     modifier = Modifier.fillMaxWidth(),
   ) {
-    items(genres, key = { it.key }) { genre ->
+    items(genres, key = { it.key }, contentType = { "anime_genre_chip" }) { genre ->
       val selected = genre.key == selectedGenreKey
       Surface(
         onClick = { onSelectGenre(genre.key) },

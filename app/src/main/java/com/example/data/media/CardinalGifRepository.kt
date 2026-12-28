@@ -414,6 +414,8 @@ object GifStreamCache {
 
   private val downloadMutex = Mutex()
   private val prefetchSemaphore = Semaphore(permits = 2)
+  @Volatile private var cachedDir: File? = null
+  private val memoryCache = ConcurrentHashMap<String, File>()
   private val httpClient: OkHttpClient by lazy {
     OkHttpClient.Builder()
       .dns(Ipv4FirstDns)
@@ -426,10 +428,14 @@ object GifStreamCache {
       .build()
   }
 
-  private fun cacheDir(context: Context): File =
-    File(context.applicationContext.cacheDir, CACHE_DIR_NAME).apply {
+  private fun cacheDir(context: Context): File {
+    val existing = cachedDir
+    if (existing != null && existing.exists()) return existing
+    return File(context.applicationContext.cacheDir, CACHE_DIR_NAME).apply {
       if (!exists()) mkdirs()
+      cachedDir = this
     }
+  }
 
   private fun targetFile(context: Context, url: String): File {
     val ext = CardinalGifRepository.inferExtension(url, isVideoHint = true)
@@ -438,11 +444,34 @@ object GifStreamCache {
     return File(cacheDir(context), "$hex.$ext")
   }
 
+  /** Fast memory-only lookup safe to call from Compose UI without disk I/O or hashing. */
   fun peekCachedGifFile(context: Context, url: String): File? {
     val cleanUrl = (Formatters.resolveMediaUrl(url) ?: url).trim()
     if (cleanUrl.isBlank()) return null
+    return memoryCache[cleanUrl]
+  }
+
+  /** Disk-backed lookup executed on Dispatchers.IO that also warms the in-memory index. */
+  suspend fun peekCachedGifFileAsync(context: Context, url: String): File? =
+    withContext(Dispatchers.IO) {
+      val cleanUrl = (Formatters.resolveMediaUrl(url) ?: url).trim()
+      if (cleanUrl.isBlank()) return@withContext null
+      peekCachedGifFileDisk(context, cleanUrl)
+    }
+
+  private fun peekCachedGifFileDisk(context: Context, cleanUrl: String): File? {
+    val cached = memoryCache[cleanUrl]
+    if (cached != null) {
+      if (cached.exists() && cached.length() > 128L) return cached
+      memoryCache.remove(cleanUrl, cached)
+    }
     val f = targetFile(context, cleanUrl)
-    return if (f.exists() && f.length() > 128L) f else null
+    return if (f.exists() && f.length() > 128L) {
+      memoryCache[cleanUrl] = f
+      f
+    } else {
+      null
+    }
   }
 
   suspend fun prefetchCachedGifFile(context: Context, url: String): File? =
@@ -459,14 +488,14 @@ object GifStreamCache {
         return@withContext if (local.exists() && local.length() > 0L) local else null
       }
 
-      val existing = peekCachedGifFile(context, cleanUrl)
+      val existing = peekCachedGifFileDisk(context, cleanUrl)
       if (existing != null) {
         existing.setLastModified(System.currentTimeMillis())
         return@withContext existing
       }
 
       downloadMutex.withLock {
-        val recheck = peekCachedGifFile(context, cleanUrl)
+        val recheck = peekCachedGifFileDisk(context, cleanUrl)
         if (recheck != null) {
           recheck.setLastModified(System.currentTimeMillis())
           return@withContext recheck
@@ -507,6 +536,7 @@ object GifStreamCache {
           }
 
         if (ok) {
+          memoryCache[cleanUrl] = dest
           evictIfNeeded(context)
           dest
         } else {
@@ -525,7 +555,11 @@ object GifStreamCache {
       for (file in sorted) {
         if (total <= (MAX_CACHE_BYTES * 0.8).toLong()) break
         val len = file.length()
-        if (file.delete()) total -= len
+        if (file.delete()) {
+          total -= len
+          val deletedPath = file.absolutePath
+          memoryCache.entries.removeIf { it.value.absolutePath == deletedPath }
+        }
       }
     }
   }

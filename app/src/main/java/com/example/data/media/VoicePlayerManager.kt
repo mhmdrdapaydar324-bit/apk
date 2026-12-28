@@ -66,8 +66,7 @@ class VoicePlayerManager(
     if (current.activeUrl == resolvedUrl && (current.activeMessageId == null || current.activeMessageId == messageId)) {
       if (current.isBufferingOrDownloading) {
         downloadManager.cancelDownload(resolvedUrl)
-        activeDownloadJob?.cancel()
-        _state.value = VoicePlaybackState(playbackSpeed = current.playbackSpeed)
+        stopInternal(keepSpeed = true)
         return
       }
       val mp = mediaPlayer
@@ -141,6 +140,9 @@ class VoicePlayerManager(
             category = DownloadCategory.VOICE,
             chatTitle = chatTitle,
           )
+        if (!isActive || _state.value.activeMessageId != messageId || _state.value.activeUrl != resolvedUrl) {
+          return@launch
+        }
         when (result) {
           is DownloadState.Completed -> {
             val file = File(result.record.localPath)
@@ -172,8 +174,21 @@ class VoicePlayerManager(
       _state.value = VoicePlaybackState(playbackSpeed = speed)
       return
     }
+    var createdPlayer: MediaPlayer? = null
     runCatching {
       val mp = MediaPlayer()
+      createdPlayer = mp
+      mediaPlayer = mp
+      _state.value =
+        VoicePlaybackState(
+          activeMessageId = messageId,
+          activeUrl = resolvedUrl,
+          isPlaying = false,
+          isBufferingOrDownloading = true,
+          positionMs = 0,
+          durationMs = fallbackDurationSec * 1000,
+          playbackSpeed = speed,
+        )
       mp.setAudioAttributes(
         AudioAttributes.Builder()
           .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -182,30 +197,46 @@ class VoicePlayerManager(
       )
       mp.setDataSource(localFile.absolutePath)
       mp.setOnCompletionListener {
-        stopInternal(keepSpeed = true)
+        if (mediaPlayer === mp) {
+          stopInternal(keepSpeed = true)
+        }
       }
       mp.setOnErrorListener { _, _, _ ->
-        Toast.makeText(appContext, "پخش این پیام صوتی امکان‌پذیر نشد.", Toast.LENGTH_SHORT).show()
-        stopInternal(keepSpeed = true)
+        if (mediaPlayer === mp) {
+          Toast.makeText(appContext, "پخش این پیام صوتی امکان‌پذیر نشد.", Toast.LENGTH_SHORT).show()
+          stopInternal(keepSpeed = true)
+        }
         true
       }
-      mp.prepare()
-      applySpeed(mp, speed)
-      mp.start()
-      mediaPlayer = mp
-      val dur = mp.duration.takeIf { it > 0 } ?: (fallbackDurationSec * 1000)
-      _state.value =
-        VoicePlaybackState(
-          activeMessageId = messageId,
-          activeUrl = resolvedUrl,
-          isPlaying = true,
-          isBufferingOrDownloading = false,
-          positionMs = 0,
-          durationMs = dur,
-          playbackSpeed = speed,
-        )
-      startProgressTicker()
+      mp.setOnPreparedListener { prepared ->
+        if (mediaPlayer !== prepared) return@setOnPreparedListener
+        val activeSpeed = _state.value.playbackSpeed
+        applySpeed(prepared, activeSpeed)
+        runCatching { prepared.start() }.onFailure {
+          Toast.makeText(appContext, "پخش پیام صوتی ناموفق بود.", Toast.LENGTH_SHORT).show()
+          stopInternal(keepSpeed = true)
+          return@setOnPreparedListener
+        }
+        val dur = runCatching { prepared.duration }.getOrDefault(0).takeIf { it > 0 } ?: (fallbackDurationSec * 1000)
+        _state.value =
+          VoicePlaybackState(
+            activeMessageId = messageId,
+            activeUrl = resolvedUrl,
+            isPlaying = true,
+            isBufferingOrDownloading = false,
+            positionMs = 0,
+            durationMs = dur,
+            playbackSpeed = activeSpeed,
+          )
+        startProgressTicker()
+      }
+      mp.prepareAsync()
     }.onFailure {
+      createdPlayer?.let { mp ->
+        if (mediaPlayer === mp) mediaPlayer = null
+        runCatching { mp.reset() }
+        runCatching { mp.release() }
+      }
       Toast.makeText(appContext, "پخش پیام صوتی ناموفق بود.", Toast.LENGTH_SHORT).show()
       stopInternal(keepSpeed = true)
     }
@@ -265,7 +296,7 @@ class VoicePlayerManager(
           val pos = runCatching { mp.currentPosition }.getOrDefault(0)
           val dur = runCatching { mp.duration }.getOrDefault(_state.value.durationMs)
           _state.value = _state.value.copy(positionMs = pos, durationMs = dur.coerceAtLeast(0))
-          delay(60L)
+          delay(100L)
         }
       }
   }

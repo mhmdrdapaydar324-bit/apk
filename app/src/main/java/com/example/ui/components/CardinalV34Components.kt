@@ -350,7 +350,7 @@ fun ScheduledMessagesSheet(
       } else {
         val uniqueItems = remember(items) { items.distinctBy { it.id } }
         LazyColumn(
-          modifier = Modifier.heightIn(max = 360.dp),
+          modifier = Modifier.weight(1f, fill = false).heightIn(max = 360.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           items(uniqueItems, key = { it.id }) { item ->
@@ -410,7 +410,10 @@ fun ScheduleTimePickerDialog(
     onDismissRequest = onDismiss,
     title = { Text("زمان‌بندی ارسال پیام") },
     text = {
-      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+      Column(
+        modifier = Modifier.verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
         options.forEach { (label, offsetMs) ->
           Surface(
             onClick = {
@@ -476,7 +479,7 @@ fun SeenBySheet(
             readers.distinctBy { if (it.effectiveId > 0L) it.effectiveId else it.hashCode().toLong() }
           }
         LazyColumn(
-          modifier = Modifier.heightIn(max = 360.dp),
+          modifier = Modifier.weight(1f, fill = false).heightIn(max = 360.dp),
           verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
           itemsIndexed(uniqueReaders, key = { idx, r -> "${r.effectiveId}_$idx" }) { _, reader ->

@@ -58,6 +58,8 @@ class VoiceRecorderManager(private val context: Context) {
       val mr =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context)
         else @Suppress("DEPRECATION") MediaRecorder()
+      recorder = mr
+      outputFile = file
 
       mr.setAudioSource(MediaRecorder.AudioSource.MIC)
       mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
@@ -69,8 +71,6 @@ class VoiceRecorderManager(private val context: Context) {
       mr.prepare()
       mr.start()
 
-      recorder = mr
-      outputFile = file
       startElapsedMs = SystemClock.elapsedRealtime()
       rawAmplitudes.clear()
       _state.value =

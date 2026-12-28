@@ -220,6 +220,16 @@ object AnimeSiteHelpers {
     """^https?://i([0-3])\.wp\.com/(.+)$""",
     RegexOption.IGNORE_CASE,
   )
+  private val SCHEME_PREFIX_RE = Regex("^https?://", RegexOption.IGNORE_CASE)
+  private val HOST_RE = Regex("""^https?://([^/:?#]+)""", RegexOption.IGNORE_CASE)
+  private val URL_QUERY_PARAM_RE = Regex("""[?&]url=([^&#]+)""", RegexOption.IGNORE_CASE)
+  private val WHITESPACE_RE = Regex("\\s+")
+  private val ANIMENUB_MANGA_START_RE = Regex("""^/(?:manga|manhwa|manhua|comic|comics|novel|webtoon)(?:/|$)""", RegexOption.IGNORE_CASE)
+  private val ANIMENUB_MANGA_ANY_RE = Regex("""/(?:manga|manhwa|manhua|comic|comics|novel|webtoon)/""", RegexOption.IGNORE_CASE)
+  private val HEXDL_REDIRECT_H3X_RE = Regex("""^https?://(?:www\.)?h3x\.ir/g/[sd]/""", RegexOption.IGNORE_CASE)
+  private val HEXDL_REDIRECT_GAPFILM_RE = Regex("""^https?://(?:[a-z0-9-]+\.)?gapfilm\.ir/(?:download|stream)/""", RegexOption.IGNORE_CASE)
+  private val HEXDL_DIRECT_HOST_RE = Regex("""^https?://(?:[a-z0-9-]+\.)?(?:hxdl\.ir|h3x\.ir|hexdl\.com|hexdownload\.[a-z]+|upera\.tv)/""", RegexOption.IGNORE_CASE)
+  private val ALLOWED_VIDEO_EXTS = setOf("mp4", "mkv", "avi", "mov", "webm", "m4v", "zip", "rar", "srt", "vtt")
 
   fun fixDoubleSlash(raw: String): String {
     val t = raw.trim()
@@ -245,14 +255,14 @@ object AnimeSiteHelpers {
     if (clean.contains(".wp.com/", ignoreCase = true)) return clean
     val host = extractHost(clean) ?: return clean
     if (host !in PHOTON_CDN_HOSTS) return clean
-    val stripped = clean.replace(Regex("^https?://", RegexOption.IGNORE_CASE), "")
+    val stripped = clean.replace(SCHEME_PREFIX_RE, "")
     val sep = if (stripped.contains("?")) "&" else "?"
     val safeShard = shard.coerceIn(0, 3)
     return "https://i${safeShard}.wp.com/${stripped}${sep}w=${width}&ssl=1"
   }
 
   private fun extractHost(url: String): String? {
-    val m = Regex("""^https?://([^/:?#]+)""", RegexOption.IGNORE_CASE).find(url.trim())
+    val m = HOST_RE.find(url.trim())
     return m?.groupValues?.get(1)?.lowercase()
   }
 
@@ -344,7 +354,7 @@ object AnimeSiteHelpers {
     return runCatching {
       val cleanRaw = decodeHtmlEntitiesInUrl(rawUrl)
       val target = Uri.parse(cleanRaw).getQueryParameter("url")
-        ?: Regex("""[?&]url=([^&#]+)""", RegexOption.IGNORE_CASE).find(cleanRaw)?.groupValues?.get(1)
+        ?: URL_QUERY_PARAM_RE.find(cleanRaw)?.groupValues?.get(1)
       if (!target.isNullOrBlank()) {
         var decoded = runCatching { URLDecoder.decode(target, "UTF-8") }.getOrDefault(target)
         repeat(2) {
@@ -369,7 +379,7 @@ object AnimeSiteHelpers {
       if (next == dec) return@repeat
       dec = next
     }
-    return dec.replace(Regex("\\s+"), " ").trimEnd('/').trim().lowercase()
+    return dec.replace(WHITESPACE_RE, " ").trimEnd('/').trim().lowercase()
   }
 
   fun decodeHtmlEntitiesInUrl(rawUrl: String): String {
@@ -384,8 +394,29 @@ object AnimeSiteHelpers {
   fun isBlockedAnimenubUrl(rawUrl: String): Boolean {
     if (rawUrl.isBlank()) return false
     val path = runCatching { Uri.parse(rawUrl).path.orEmpty().lowercase() }.getOrDefault(rawUrl.lowercase())
-    return Regex("""^/(?:manga|manhwa|manhua|comic|comics|novel|webtoon)(?:/|$)""", RegexOption.IGNORE_CASE).containsMatchIn(path) ||
-      Regex("""/(?:manga|manhwa|manhua|comic|comics|novel|webtoon)/""", RegexOption.IGNORE_CASE).containsMatchIn(path)
+    return ANIMENUB_MANGA_START_RE.containsMatchIn(path) ||
+      ANIMENUB_MANGA_ANY_RE.containsMatchIn(path)
+  }
+
+  fun isHexdlGapfilmRedirectUrl(rawUrl: String): Boolean {
+    if (rawUrl.isBlank()) return false
+    val low = rawUrl.trim().lowercase()
+    return HEXDL_REDIRECT_H3X_RE.containsMatchIn(low) ||
+      HEXDL_REDIRECT_GAPFILM_RE.containsMatchIn(low)
+  }
+
+  fun isHexdlDirectMediaHost(rawUrl: String): Boolean {
+    if (rawUrl.isBlank()) return false
+    val low = rawUrl.trim().lowercase()
+    return HEXDL_DIRECT_HOST_RE.containsMatchIn(low)
+  }
+
+  fun safeVideoFileExtension(url: String, fallback: String = "mp4"): String {
+    val path = url.substringBefore('#').substringBefore('?')
+    val lastSeg = path.substringAfterLast('/', "")
+    if (!lastSeg.contains('.')) return fallback
+    val ext = lastSeg.substringAfterLast('.', "").lowercase()
+    return if (ext in ALLOWED_VIDEO_EXTS) ext else fallback
   }
 
   fun refererForPoster(posterUrl: String, siteBaseUrl: String): String? {
