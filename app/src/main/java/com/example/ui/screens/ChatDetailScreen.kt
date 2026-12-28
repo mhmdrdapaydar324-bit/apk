@@ -293,10 +293,7 @@ fun ChatDetailScreen(
   var showPreviewInfoSheet by remember(chatId) { mutableStateOf(false) }
 
   val appForEmojiPrefs = remember(context) { context.applicationContext as CardinalApplication }
-  val screenDownloadPrefs by
-    appForEmojiPrefs.repository.prefs.downloadPreferencesFlow.collectAsStateWithLifecycle(
-      initialValue = DownloadPreferences()
-    )
+  val screenDownloadPrefs by appForEmojiPrefs.downloadPrefsState.collectAsStateWithLifecycle()
   val callManager = appForEmojiPrefs.callManager
   val activeCallSnapshot by
     remember(callManager, effectiveChatId) {
@@ -387,7 +384,7 @@ fun ChatDetailScreen(
         val idx = uniqueMessages.indexOfFirst { it.id == foundId }
         if (idx >= 0) {
           scope.launch {
-            listState.animateScrollToItem(idx)
+            listState.scrollToItem(idx)
             highlightedMessageId = foundId
           }
         }
@@ -406,7 +403,7 @@ fun ChatDetailScreen(
       val idx = uniqueMessages.indexOfFirst { it.id == foundId }
       if (idx >= 0) {
         scope.launch {
-          listState.animateScrollToItem(idx)
+          listState.scrollToItem(idx)
           highlightedMessageId = foundId
         }
       }
@@ -506,7 +503,7 @@ fun ChatDetailScreen(
           sendAsGif = isVideo,
         )
         if (state.searchResults == null) {
-          scope.launch { listState.animateScrollToItem(0) }
+          scope.launch { listState.scrollToItem(0) }
         }
       }
     }
@@ -534,7 +531,7 @@ fun ChatDetailScreen(
         val idx = uniqueMessages.indexOfFirst { it.id == foundId }
         if (idx >= 0) {
           scope.launch {
-            listState.animateScrollToItem(idx)
+            listState.scrollToItem(idx)
             highlightedMessageId = foundId
             viewModel.consumePendingScroll()
           }
@@ -791,7 +788,7 @@ fun ChatDetailScreen(
       if (isSendOrConfirmed) {
         pendingNewCount = 0
         userHasScrolledAwayRef.value = false
-        listState.animateScrollToItem(0)
+        listState.scrollToItem(0)
       } else if (
         initialJumpMessageId == null &&
         state.sessionUnreadCount == 0 &&
@@ -802,7 +799,7 @@ fun ChatDetailScreen(
       } else if (hasNewerIncoming) {
         if (isNearBottomState.value) {
           pendingNewCount = 0
-          listState.animateScrollToItem(0)
+          listState.scrollToItem(0)
         } else {
           pendingNewCount += newItems.count { !it.isMine && it.id > 0L }
         }
@@ -1664,7 +1661,7 @@ fun ChatDetailScreen(
                       val targetIdx = uniqueMessages.indexOfFirst { it.id == foundId }
                       if (targetIdx >= 0) {
                         scope.launch {
-                          listState.animateScrollToItem(targetIdx)
+                          listState.scrollToItem(targetIdx)
                           highlightedMessageId = foundId
                         }
                       }
@@ -2014,14 +2011,14 @@ fun ChatDetailScreen(
               val isEditing = state.editingMessage != null
               viewModel.sendTextOrEdit(rawBodyOverride = textToSend)
               if (!isEditing && state.searchResults == null) {
-                scope.launch { listState.animateScrollToItem(0) }
+                scope.launch { listState.scrollToItem(0) }
               }
             },
             onSendSilentOnce = { textToSend ->
               val isEditing = state.editingMessage != null
               viewModel.sendTextOrEdit(rawBodyOverride = textToSend, forceSilent = true)
               if (!isEditing && state.searchResults == null) {
-                scope.launch { listState.animateScrollToItem(0) }
+                scope.launch { listState.scrollToItem(0) }
               }
             },
             onOpenSchedulePicker = {
@@ -2049,7 +2046,7 @@ fun ChatDetailScreen(
             onGifSelected = { gif ->
               viewModel.sendGifMessage(context = context, gif = gif)
               if (state.searchResults == null) {
-                scope.launch { listState.animateScrollToItem(0) }
+                scope.launch { listState.scrollToItem(0) }
               }
             },
             onPickLocalGif = {
@@ -2065,7 +2062,7 @@ fun ChatDetailScreen(
                 chatTitle = chat?.let { Formatters.chatDisplayTitle(it) },
               )
               if (state.searchResults == null) {
-                scope.launch { listState.animateScrollToItem(0) }
+                scope.launch { listState.scrollToItem(0) }
               }
             },
           )
@@ -2302,7 +2299,7 @@ fun ChatDetailScreen(
                 val idx = latestDisplayedMessages.indexOfFirst { it.id == foundId }
                 if (idx >= 0) {
                   scope.launch {
-                    listState.animateScrollToItem(idx)
+                    listState.scrollToItem(idx)
                     highlightedMessageId = foundId
                   }
                 }
@@ -2999,7 +2996,7 @@ fun ChatDetailScreen(
             val idx = latestDisplayedMessages.indexOfFirst { it.id == foundId }
             if (idx >= 0) {
               scope.launch {
-                listState.animateScrollToItem(idx)
+                listState.scrollToItem(idx)
                 highlightedMessageId = foundId
               }
             }
@@ -3010,7 +3007,7 @@ fun ChatDetailScreen(
           if (state.isDetachedWindow) {
             viewModel.snapBackToLatest()
           }
-          scope.launch { listState.animateScrollToItem(0) }
+          scope.launch { listState.scrollToItem(0) }
         },
         modifier = Modifier.align(Alignment.BottomEnd),
       )
@@ -3168,7 +3165,7 @@ fun ChatDetailScreen(
         showAttachSheet = false
         viewModel.sendMediaLink(url, type, caption)
         if (state.searchResults == null) {
-          scope.launch { listState.animateScrollToItem(0) }
+          scope.launch { listState.scrollToItem(0) }
         }
       },
       onEnqueueUploads = { uris, caption, sendAsFile, sendAsGif, isSilent ->
@@ -3182,7 +3179,7 @@ fun ChatDetailScreen(
           forceSilent = isSilent,
         )
         if (state.searchResults == null) {
-          scope.launch { listState.animateScrollToItem(0) }
+          scope.launch { listState.scrollToItem(0) }
         }
       },
     )

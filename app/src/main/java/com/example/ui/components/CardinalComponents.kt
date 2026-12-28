@@ -3,6 +3,7 @@ package com.example.ui.components
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.media.MediaPlayer
 import android.net.Uri
@@ -72,6 +73,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
@@ -129,10 +131,13 @@ import coil.request.videoFrameMillis
 import coil.size.Precision
 import com.example.CardinalApplication
 import com.example.data.local.DownloadPreferences
+import com.example.data.media.BlurredThumbBitmapCache
 import com.example.data.media.CardinalDownloadManager
 import com.example.data.media.CardinalVideoCache
 import com.example.data.media.DownloadCategory
 import com.example.data.media.DownloadState
+import com.example.data.media.MediaAspectRatioCache
+import com.example.data.media.computeTelegramMediaBoxSize
 import com.example.data.media.DownloadedFileRecord
 import com.example.data.media.GifItem
 import com.example.data.media.GifStreamCache
@@ -1876,6 +1881,18 @@ fun LinkMediaCard(
   @Suppress("DEPRECATION")
   val clipboard = LocalClipboardManager.current
   val safeMediaUrl = remember(media.url) { Formatters.resolveMediaUrl(media.url) ?: media.url }
+  if (!media.thumb.isNullOrBlank()) {
+    remember(safeMediaUrl, media.thumb) {
+      BlurredThumbBitmapCache.putRawThumb(safeMediaUrl, media.thumb)
+      true
+    }
+  }
+  media.declaredAspectRatio?.let { ratio ->
+    remember(safeMediaUrl, ratio) {
+      MediaAspectRatioCache.put(safeMediaUrl, ratio)
+      true
+    }
+  }
 
   val isFileMode = media.type.equals("file", ignoreCase = true) && !media.isVoice
   val isGif = !isFileMode && media.isGifMedia
@@ -1905,13 +1922,10 @@ fun LinkMediaCard(
     }
   val downloadedRecord = downloadedRecordState
   val downloadPrefs: DownloadPreferences =
-    if (useHoistedState) {
-      downloadPrefsOverride ?: DownloadPreferences()
+    if (useHoistedState && downloadPrefsOverride != null) {
+      downloadPrefsOverride
     } else {
-      val prefs by
-        app.repository.prefs.downloadPreferencesFlow.collectAsStateWithLifecycle(
-          initialValue = DownloadPreferences()
-        )
+      val prefs by app.downloadPrefsState.collectAsStateWithLifecycle()
       prefs
     }
   val isGifSavedState: Boolean =
@@ -1980,11 +1994,41 @@ fun LinkMediaCard(
     val isGifSaved = isGifSavedState
     var userTappedToPlayGif by remember(safeMediaUrl, downloadPrefs.autoPlayGifs) { mutableStateOf(false) }
     var gifError by remember(safeMediaUrl) { mutableStateOf(false) }
-    var gifLoading by remember(safeMediaUrl, isVideoGif) { mutableStateOf(!isVideoGif) }
     var retryKey by remember(safeMediaUrl) { mutableIntStateOf(0) }
 
     val downloadedGifFile = localFile
     val isDownloaded = downloadedGifFile != null
+    val stableGifCacheKey =
+      remember(safeMediaUrl, retryKey) { "${safeMediaUrl}_loop_$retryKey" }
+    val isGifInMemCache =
+      remember(stableGifCacheKey, context) {
+        Coil.imageLoader(context).memoryCache?.get(MemoryCache.Key(stableGifCacheKey)) != null
+      }
+    var gifLoading by remember(safeMediaUrl, isVideoGif) {
+      mutableStateOf(!isVideoGif && !isGifInMemCache && downloadedGifFile == null)
+    }
+    var gifNaturalRatio by remember(safeMediaUrl) { mutableFloatStateOf(0f) }
+    val syncGifRatio =
+      remember(safeMediaUrl, media.width, media.height, downloadedGifFile?.absolutePath, isVideoGif) {
+        MediaAspectRatioCache.resolveSyncRatio(
+          url = safeMediaUrl,
+          media = media,
+          localFile = downloadedGifFile,
+          isVideo = isVideoGif,
+        )
+      }
+    val resolvedGifRatio = if (gifNaturalRatio > 0f) gifNaturalRatio else syncGifRatio
+    val gifBoxSize =
+      remember(resolvedGifRatio) {
+        computeTelegramMediaBoxSize(
+          aspectRatio = resolvedGifRatio,
+          maxWidth = 256.dp,
+          maxHeight = 320.dp,
+          minWidth = 148.dp,
+          minHeight = 120.dp,
+          defaultRatio = 4f / 3f,
+        )
+      }
     val isLowRam = CardinalApplication.effectiveLowRam
     val activeInlineGifUrl: String? =
       if (!isDownloaded || !isLowRam) {
@@ -2008,9 +2052,7 @@ fun LinkMediaCard(
     Box(
       modifier =
         modifier
-          .widthIn(min = 200.dp, max = 276.dp)
-          .heightIn(min = 120.dp, max = 380.dp)
-          .fillMaxWidth()
+          .size(width = gifBoxSize.width, height = gifBoxSize.height)
           .clip(RoundedCornerShape(14.dp))
           .background(Color(0xFF141B26))
           .clickable {
@@ -2030,8 +2072,18 @@ fun LinkMediaCard(
       when {
         // STATE 1: Not downloaded — NEVER auto-play or fetch over network!
         downloadedGifFile == null -> {
+          BlurredMediaBackdrop(
+            thumbDataUri = media.thumb,
+            mediaUrl = safeMediaUrl,
+            fallbackBrush =
+              Brush.linearGradient(
+                listOf(Color(0xFF182233), Color(0xFF233044), Color(0xFF141B26))
+              ),
+            scrimAlpha = 0.34f,
+            modifier = Modifier.fillMaxSize(),
+          )
           Column(
-            modifier = Modifier.fillMaxWidth().height(172.dp).padding(16.dp),
+            modifier = Modifier.fillMaxSize().padding(14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
           ) {
@@ -2039,7 +2091,7 @@ fun LinkMediaCard(
               modifier =
                 Modifier.size(54.dp)
                   .clip(CircleShape)
-                  .background(Color(0xFFEC4899).copy(alpha = 0.22f)),
+                  .background(Color(0xFFEC4899).copy(alpha = 0.30f)),
               contentAlignment = Alignment.Center,
             ) {
               if (isDownloading) {
@@ -2094,21 +2146,28 @@ fun LinkMediaCard(
         // STATE 2: Downloaded, autoPlayGifs is OFF and user has not tapped to play yet
         !shouldPlayInline -> {
           Box(
-            modifier = Modifier.fillMaxWidth().height(190.dp).background(Color(0xFF1A2230)),
+            modifier = Modifier.fillMaxSize().background(Color(0xFF1A2230)),
             contentAlignment = Alignment.Center,
           ) {
+            BlurredMediaBackdrop(
+              thumbDataUri = media.thumb,
+              mediaUrl = safeMediaUrl,
+              scrimAlpha = 0.08f,
+              modifier = Modifier.fillMaxSize(),
+            )
             val gifPreviewDim = if (CardinalApplication.effectiveUltraLowEnd) 280 else 420
             val frameReq =
               remember(downloadedGifFile.absolutePath, isVideoGif, context, gifPreviewDim) {
                 ImageRequest.Builder(context)
                   .data(downloadedGifFile)
-                  .memoryCacheKey("${downloadedGifFile.absolutePath}_preview_0")
+                  .memoryCacheKey("${safeMediaUrl}_preview_0")
                   .apply {
                     if (isVideoGif) videoFrameMillis(0L) else repeatCount(0)
                     if (CardinalApplication.effectiveLowRam) bitmapConfig(Bitmap.Config.RGB_565)
                   }
                   .size(coil.size.Size(gifPreviewDim, gifPreviewDim))
-                  .precision(Precision.INEXACT)
+                  .scale(coil.size.Scale.FILL)
+                  .precision(Precision.AUTOMATIC)
                   .allowHardware(false)
                   .crossfade(false)
                   .build()
@@ -2116,7 +2175,17 @@ fun LinkMediaCard(
             AsyncImage(
               model = frameReq,
               contentDescription = media.filename ?: "پیش‌نمایش گیف",
-              contentScale = ContentScale.Fit,
+              contentScale = ContentScale.Crop,
+              onState = { st ->
+                if (st is AsyncImagePainter.State.Success) {
+                  val sz = st.painter.intrinsicSize
+                  if (sz != androidx.compose.ui.geometry.Size.Unspecified && sz.width > 0f && sz.height > 0f) {
+                    val r = sz.width / sz.height
+                    MediaAspectRatioCache.put(safeMediaUrl, r)
+                    gifNaturalRatio = r
+                  }
+                }
+              },
               modifier = Modifier.fillMaxSize(),
             )
             Surface(
@@ -2159,7 +2228,14 @@ fun LinkMediaCard(
               sourceUrl = safeMediaUrl,
               localFile = downloadedGifFile,
               allowRemoteFetch = false,
-              modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp, max = 380.dp),
+              initialAspectRatio = resolvedGifRatio,
+              thumbDataUri = media.thumb,
+              fillContainerCrop = true,
+              onVideoAspectResolved = { r ->
+                MediaAspectRatioCache.put(safeMediaUrl, r)
+                gifNaturalRatio = r
+              },
+              modifier = Modifier.fillMaxSize(),
               onError = { gifError = true },
             )
           } else {
@@ -2184,15 +2260,22 @@ fun LinkMediaCard(
                 anim.start()
               }
             }
+            BlurredMediaBackdrop(
+              thumbDataUri = media.thumb,
+              mediaUrl = safeMediaUrl,
+              scrimAlpha = 0.06f,
+              modifier = Modifier.fillMaxSize(),
+            )
             val gifReq =
-              remember(downloadedGifFile.absolutePath, retryKey, context) {
+              remember(downloadedGifFile.absolutePath, stableGifCacheKey, retryKey, context) {
                 ImageRequest.Builder(context)
                   .data(downloadedGifFile)
-                  .memoryCacheKey("${downloadedGifFile.absolutePath}_loop_$retryKey")
+                  .memoryCacheKey(stableGifCacheKey)
                   .allowHardware(false)
                   .repeatCount(-1)
                   .size(coil.size.Size(480, 480))
-                  .precision(Precision.INEXACT)
+                  .scale(coil.size.Scale.FILL)
+                  .precision(Precision.AUTOMATIC)
                   .crossfade(false)
                   .setParameter("retry_key", retryKey)
                   .build()
@@ -2200,23 +2283,32 @@ fun LinkMediaCard(
             AsyncImage(
               model = gifReq,
               contentDescription = media.filename ?: "گیف",
-              contentScale = ContentScale.Fit,
+              contentScale = ContentScale.Crop,
               onState = { st ->
-                gifLoading = st is AsyncImagePainter.State.Loading
-                gifError = st is AsyncImagePainter.State.Error
                 if (st is AsyncImagePainter.State.Success) {
+                  gifLoading = false
+                  gifError = false
+                  val sz = st.painter.intrinsicSize
+                  if (sz != androidx.compose.ui.geometry.Size.Unspecified && sz.width > 0f && sz.height > 0f) {
+                    val r = sz.width / sz.height
+                    MediaAspectRatioCache.put(safeMediaUrl, r)
+                    gifNaturalRatio = r
+                  }
                   val anim = st.result.drawable as? android.graphics.drawable.Animatable
                   gifAnimatable = anim
                   if (anim != null) {
                     if (isChatScrolling) anim.stop() else anim.start()
                   }
+                } else if (st is AsyncImagePainter.State.Error) {
+                  gifLoading = false
+                  gifError = true
                 }
               },
-              modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp, max = 380.dp),
+              modifier = Modifier.fillMaxSize(),
             )
           }
 
-          if (gifLoading && !isVideoGif) {
+          if (gifLoading && !isVideoGif && downloadedGifFile == null) {
             CircularProgressIndicator(
               color = Color.White,
               strokeWidth = 2.5.dp,
@@ -2308,52 +2400,48 @@ fun LinkMediaCard(
       }
     }
   } else if (isImage) {
+    val mediaDataMaxDim =
+      when {
+        CardinalApplication.effectiveUltraLowEnd -> 360
+        CardinalApplication.effectiveLowRam -> 512
+        else -> 768
+      }
+    val dataBitmap = rememberDataUriImageBitmap(safeMediaUrl, maxDim = mediaDataMaxDim)
+    val density = LocalDensity.current
+    var naturalRatio by remember(safeMediaUrl) { mutableFloatStateOf(0f) }
+    val syncImgRatio =
+      remember(safeMediaUrl, media.width, media.height, localFile?.absolutePath) {
+        MediaAspectRatioCache.resolveSyncRatio(
+          url = safeMediaUrl,
+          media = media,
+          localFile = localFile,
+          isVideo = false,
+        )
+      }
+    val resolvedRatio =
+      remember(dataBitmap, naturalRatio, syncImgRatio) {
+        when {
+          dataBitmap != null && dataBitmap.height > 0 ->
+            dataBitmap.width.toFloat() / dataBitmap.height.toFloat()
+          naturalRatio > 0f -> naturalRatio
+          syncImgRatio != null -> syncImgRatio
+          else -> null
+        }
+      }
+    val imgBoxSize =
+      remember(resolvedRatio) {
+        computeTelegramMediaBoxSize(
+          aspectRatio = resolvedRatio,
+          maxWidth = 256.dp,
+          maxHeight = 320.dp,
+          minWidth = 128.dp,
+          minHeight = 104.dp,
+          defaultRatio = 4f / 3f,
+        )
+      }
     if (isRevealed) {
-      var imgLoading by remember(safeMediaUrl) { mutableStateOf(true) }
       var imgError by remember(safeMediaUrl) { mutableStateOf(false) }
       var retryKey by remember(safeMediaUrl) { mutableIntStateOf(0) }
-      val mediaDataMaxDim =
-        when {
-          CardinalApplication.effectiveUltraLowEnd -> 360
-          CardinalApplication.effectiveLowRam -> 512
-          else -> 768
-        }
-      val dataBitmap = rememberDataUriImageBitmap(safeMediaUrl, maxDim = mediaDataMaxDim)
-      val density = LocalDensity.current
-      var naturalRatio by remember(safeMediaUrl) { mutableFloatStateOf(0f) }
-      val resolvedRatio =
-        remember(dataBitmap, naturalRatio) {
-          when {
-            dataBitmap != null && dataBitmap.height > 0 ->
-              dataBitmap.width.toFloat() / dataBitmap.height.toFloat()
-            naturalRatio > 0f -> naturalRatio
-            else -> 0f
-          }
-        }
-      val maxBubbleW = 264.dp
-      val maxBubbleH = 310.dp
-      val minBubbleW = 136.dp
-      val minBubbleH = 92.dp
-      val (boxWidth, boxHeight) =
-        remember(resolvedRatio) {
-          if (resolvedRatio <= 0f) {
-            236.dp to 180.dp
-          } else {
-            val clampedRatio = resolvedRatio.coerceIn(0.42f, 2.6f)
-            if (clampedRatio >= 1f) {
-              val h = (maxBubbleW / clampedRatio).coerceIn(minBubbleH, maxBubbleH)
-              maxBubbleW to h
-            } else {
-              val idealH = maxBubbleW / clampedRatio
-              if (idealH <= maxBubbleH) {
-                maxBubbleW to idealH.coerceAtLeast(minBubbleH)
-              } else {
-                val fittedW = (maxBubbleH * clampedRatio).coerceIn(minBubbleW, maxBubbleW)
-                fittedW to maxBubbleH
-              }
-            }
-          }
-        }
       val isUltraLiteImg = CardinalApplication.effectiveUltraLowEnd
       val isLowRamImg = CardinalApplication.effectiveLowRam
       val mediaCapPx =
@@ -2362,16 +2450,21 @@ fun LinkMediaCard(
           isLowRamImg -> 540
           else -> 720
         }
-      val maxWpx = remember(density, mediaCapPx) { with(density) { 264.dp.roundToPx() }.coerceIn(240, mediaCapPx) }
-      val maxHpx = remember(density, mediaCapPx) { with(density) { 310.dp.roundToPx() }.coerceIn(240, mediaCapPx) }
+      val maxWpx = remember(density, mediaCapPx) { with(density) { 256.dp.roundToPx() }.coerceIn(240, mediaCapPx) }
+      val maxHpx = remember(density, mediaCapPx) { with(density) { 320.dp.roundToPx() }.coerceIn(240, mediaCapPx) }
+      val stableCacheKey = remember(safeMediaUrl, maxWpx, maxHpx) { "media_img_${safeMediaUrl}_${maxWpx}x${maxHpx}" }
+      val isInMemoryCache =
+        remember(stableCacheKey, context) {
+          Coil.imageLoader(context).memoryCache?.get(MemoryCache.Key(stableCacheKey)) != null
+        }
+      var imgLoading by remember(safeMediaUrl) { mutableStateOf(!isInMemoryCache && localFile == null) }
 
       Box(
         modifier =
           modifier
-            .width(boxWidth)
-            .height(boxHeight)
+            .size(width = imgBoxSize.width, height = imgBoxSize.height)
             .clip(RoundedCornerShape(14.dp))
-            .background(Color.Black.copy(alpha = 0.08f))
+            .background(Color(0xFF141B26))
             .clickable { if (localFile != null || dataBitmap != null || !imgError) showLightbox = true },
         contentAlignment = Alignment.Center,
       ) {
@@ -2379,22 +2472,33 @@ fun LinkMediaCard(
           Image(
             bitmap = dataBitmap,
             contentDescription = media.filename ?: "تصویر",
-            contentScale = ContentScale.Fit,
+            contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
           )
         } else {
+          if (imgLoading || imgError) {
+            BlurredMediaBackdrop(
+              thumbDataUri = media.thumb,
+              mediaUrl = safeMediaUrl,
+              scrimAlpha = 0.0f,
+              modifier = Modifier.fillMaxSize(),
+            )
+          }
           val modelData: Any = localFile ?: safeMediaUrl
+          val skipFade = localFile != null || isInMemoryCache || isLowRamImg
           val mediaReq =
-            remember(modelData, retryKey, context, maxWpx, maxHpx, isLowRamImg) {
+            remember(modelData, stableCacheKey, retryKey, context, maxWpx, maxHpx, isLowRamImg, skipFade) {
               ImageRequest.Builder(context)
                 .data(modelData)
-                .memoryCacheKey("${modelData}_${maxWpx}x${maxHpx}")
+                .memoryCacheKey(stableCacheKey)
                 .size(coil.size.Size(maxWpx, maxHpx))
-                .scale(coil.size.Scale.FIT)
-                .precision(Precision.INEXACT)
+                .scale(coil.size.Scale.FILL)
+                .precision(Precision.AUTOMATIC)
                 .apply {
                   if (isLowRamImg) {
                     bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
+                  }
+                  if (skipFade) {
                     crossfade(false)
                   } else {
                     crossfade(100)
@@ -2406,24 +2510,37 @@ fun LinkMediaCard(
           AsyncImage(
             model = mediaReq,
             contentDescription = media.filename ?: "تصویر",
-            contentScale = ContentScale.Fit,
+            contentScale = ContentScale.Crop,
             onState = { st ->
-              imgLoading = st is AsyncImagePainter.State.Loading
-              imgError = st is AsyncImagePainter.State.Error
-              if (st is AsyncImagePainter.State.Success) {
-                val sz = st.painter.intrinsicSize
-                if (sz != androidx.compose.ui.geometry.Size.Unspecified && sz.width > 0f && sz.height > 0f) {
-                  naturalRatio = sz.width / sz.height
+              when (st) {
+                is AsyncImagePainter.State.Success -> {
+                  imgLoading = false
+                  imgError = false
+                  val sz = st.painter.intrinsicSize
+                  if (sz != androidx.compose.ui.geometry.Size.Unspecified && sz.width > 0f && sz.height > 0f) {
+                    val r = sz.width / sz.height
+                    MediaAspectRatioCache.put(safeMediaUrl, r)
+                    naturalRatio = r
+                  }
                 }
-              } else if (st is AsyncImagePainter.State.Error) {
-                Log.w("CardinalMedia", "Failed to load media ($safeMediaUrl): ${st.result.throwable.message}")
+                is AsyncImagePainter.State.Error -> {
+                  imgLoading = false
+                  imgError = true
+                  Log.w("CardinalMedia", "Failed to load media ($safeMediaUrl): ${st.result.throwable.message}")
+                }
+                is AsyncImagePainter.State.Loading -> {
+                  if (localFile == null && !isInMemoryCache) {
+                    imgLoading = true
+                  }
+                }
+                else -> Unit
               }
             },
             modifier = Modifier.fillMaxSize(),
           )
         }
 
-        if (dataBitmap == null && imgLoading) {
+        if (dataBitmap == null && localFile == null && imgLoading) {
           CircularProgressIndicator(strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
         } else if (dataBitmap == null && imgError) {
           Column(
@@ -2507,27 +2624,30 @@ fun LinkMediaCard(
         }
       }
     } else {
-      // Telegram-style inline rounded photo placeholder with centered download circle + progress ring
+      // Telegram-style inline blurred photo preview with centered download circle + progress ring
       val sizeLabel = Formatters.formatBytes(media.sizeBytes).ifBlank { null }
       val extLabel = media.format?.uppercase()?.takeIf { it.isNotBlank() } ?: "IMG"
       Box(
         modifier =
           modifier
-            .widthIn(min = 210.dp, max = 276.dp)
-            .fillMaxWidth()
-            .height(206.dp)
+            .size(width = imgBoxSize.width, height = imgBoxSize.height)
             .clip(RoundedCornerShape(14.dp))
-            .background(
-              Brush.linearGradient(
-                listOf(Color(0xFF1B2638), Color(0xFF283A52), Color(0xFF16202F))
-              )
-            )
             .clickable {
               if (isDownloading) downloadManager.cancelDownload(safeMediaUrl)
               else startDownloadAndMaybeOpen(false)
             },
         contentAlignment = Alignment.Center,
       ) {
+        BlurredMediaBackdrop(
+          thumbDataUri = media.thumb,
+          mediaUrl = safeMediaUrl,
+          fallbackBrush =
+            Brush.linearGradient(
+              listOf(Color(0xFF1B2638), Color(0xFF283A52), Color(0xFF16202F))
+            ),
+          scrimAlpha = 0.28f,
+          modifier = Modifier.fillMaxSize(),
+        )
         Surface(
           color = Color.Black.copy(alpha = 0.56f),
           shape = RoundedCornerShape(8.dp),
@@ -2598,7 +2718,7 @@ fun LinkMediaCard(
       }
     }
   } else if (isVideo) {
-    // Telegram-style inline video preview frame with VideoFrameDecoder thumbnail & play/download button
+    // Telegram-style inline video preview frame with blurred micro-thumb & exact aspect ratio
     val sizeLabel = Formatters.formatBytes(media.sizeBytes).ifBlank { null }
     val extLabel = media.format?.uppercase()?.takeIf { it.isNotBlank() } ?: "MP4"
     val ultraLiteVideo = CardinalApplication.effectiveUltraLowEnd
@@ -2606,9 +2726,31 @@ fun LinkMediaCard(
     val skipRemoteVideoThumb =
       localFile == null &&
         (lowRamVideo || !NetworkPolicyHelper.shouldAutoDownloadImage(downloadPrefs, networkType, media.sizeBytes))
+    var videoNaturalRatio by remember(safeMediaUrl) { mutableFloatStateOf(0f) }
+    val syncVideoRatio =
+      remember(safeMediaUrl, media.width, media.height) {
+        MediaAspectRatioCache.resolveSyncRatio(
+          url = safeMediaUrl,
+          media = media,
+          localFile = localFile,
+          isVideo = true,
+        )
+      }
+    val resolvedVideoRatio = if (videoNaturalRatio > 0f) videoNaturalRatio else syncVideoRatio
+    val videoBoxSize =
+      remember(resolvedVideoRatio) {
+        computeTelegramMediaBoxSize(
+          aspectRatio = resolvedVideoRatio,
+          maxWidth = 256.dp,
+          maxHeight = 320.dp,
+          minWidth = 148.dp,
+          minHeight = 112.dp,
+          defaultRatio = 4f / 3f,
+        )
+      }
     val thumbData: Any = localFile ?: safeMediaUrl
     val thumbReq =
-      remember(thumbData, context, skipRemoteVideoThumb, ultraLiteVideo, lowRamVideo) {
+      remember(thumbData, safeMediaUrl, context, skipRemoteVideoThumb, ultraLiteVideo, lowRamVideo) {
         if (skipRemoteVideoThumb) null
         else {
           val thumbW =
@@ -2625,9 +2767,11 @@ fun LinkMediaCard(
             }
           ImageRequest.Builder(context)
             .data(thumbData)
+            .memoryCacheKey("video_thumb_${safeMediaUrl}_${thumbW}x${thumbH}")
             .videoFrameMillis(800L)
             .size(coil.size.Size(thumbW, thumbH))
-            .precision(Precision.INEXACT)
+            .scale(coil.size.Scale.FILL)
+            .precision(Precision.AUTOMATIC)
             .bitmapConfig(if (lowRamVideo) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
             .crossfade(false)
             .build()
@@ -2638,21 +2782,8 @@ fun LinkMediaCard(
     Box(
       modifier =
         modifier
-          .widthIn(min = 220.dp, max = 276.dp)
-          .fillMaxWidth()
-          .height(206.dp)
+          .size(width = videoBoxSize.width, height = videoBoxSize.height)
           .clip(RoundedCornerShape(14.dp))
-          .let { baseMod ->
-            if (ultraLiteVideo) {
-              baseMod.background(Color(0xFF1A2230))
-            } else {
-              baseMod.background(
-                Brush.linearGradient(
-                  listOf(Color(0xFF141B29), Color(0xFF233044), Color(0xFF111827))
-                )
-              )
-            }
-          }
           .clickable {
             val validLocal = localFile?.takeIf { it.exists() && it.length() > 1024L }
             if (downloadedRecord != null && validLocal == null) {
@@ -2662,13 +2793,38 @@ fun LinkMediaCard(
           },
       contentAlignment = Alignment.Center,
     ) {
+      BlurredMediaBackdrop(
+        thumbDataUri = media.thumb,
+        mediaUrl = safeMediaUrl,
+        fallbackBrush =
+          if (ultraLiteVideo) {
+            SolidColor(Color(0xFF1A2230))
+          } else {
+            Brush.linearGradient(
+              listOf(Color(0xFF141B29), Color(0xFF233044), Color(0xFF111827))
+            )
+          },
+        scrimAlpha = if (skipRemoteVideoThumb || thumbFailed) 0.28f else 0.08f,
+        modifier = Modifier.fillMaxSize(),
+      )
       if (!skipRemoteVideoThumb && thumbReq != null && !thumbFailed) {
         AsyncImage(
           model = thumbReq,
           contentDescription = media.filename ?: "ویدیو",
           contentScale = ContentScale.Crop,
           onState = { st ->
-            if (st is AsyncImagePainter.State.Error) thumbFailed = true
+            when (st) {
+              is AsyncImagePainter.State.Success -> {
+                val sz = st.painter.intrinsicSize
+                if (sz != androidx.compose.ui.geometry.Size.Unspecified && sz.width > 0f && sz.height > 0f) {
+                  val r = sz.width / sz.height
+                  MediaAspectRatioCache.put(safeMediaUrl, r)
+                  videoNaturalRatio = r
+                }
+              }
+              is AsyncImagePainter.State.Error -> thumbFailed = true
+              else -> Unit
+            }
           },
           modifier = Modifier.fillMaxSize(),
         )
@@ -3198,18 +3354,85 @@ fun LinkMediaCard(
   }
 }
 
+private fun applyTextureViewCenterCrop(
+  textureView: TextureView,
+  videoWidth: Int,
+  videoHeight: Int,
+) {
+  val viewW = textureView.width.toFloat()
+  val viewH = textureView.height.toFloat()
+  if (viewW <= 0f || viewH <= 0f || videoWidth <= 0 || videoHeight <= 0) return
+  val scaleX: Float
+  val scaleY: Float
+  val videoRatio = videoWidth.toFloat() / videoHeight.toFloat()
+  val viewRatio = viewW / viewH
+  if (videoRatio > viewRatio) {
+    scaleX = videoRatio / viewRatio
+    scaleY = 1f
+  } else {
+    scaleX = 1f
+    scaleY = viewRatio / videoRatio
+  }
+  val matrix = Matrix()
+  matrix.setScale(scaleX, scaleY, viewW / 2f, viewH / 2f)
+  textureView.setTransform(matrix)
+}
+
+@Composable
+fun BlurredMediaBackdrop(
+  thumbDataUri: String?,
+  mediaUrl: String? = null,
+  fallbackBrush: Brush =
+    Brush.linearGradient(listOf(Color(0xFF1B2638), Color(0xFF283A52), Color(0xFF16202F))),
+  scrimAlpha: Float = 0.28f,
+  modifier: Modifier = Modifier,
+) {
+  if (!thumbDataUri.isNullOrBlank() && !mediaUrl.isNullOrBlank()) {
+    remember(mediaUrl, thumbDataUri) {
+      BlurredThumbBitmapCache.putRawThumb(mediaUrl, thumbDataUri)
+      true
+    }
+  }
+  val blurredBitmap =
+    remember(thumbDataUri, mediaUrl) {
+      BlurredThumbBitmapCache.getOrDecodeBlurred(
+        thumbDataUri = thumbDataUri,
+        fallbackUrl = mediaUrl,
+      )
+    }
+  Box(modifier = modifier.background(fallbackBrush)) {
+    if (blurredBitmap != null) {
+      Image(
+        bitmap = blurredBitmap,
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        filterQuality = FilterQuality.Medium,
+        modifier = Modifier.fillMaxSize(),
+      )
+      if (scrimAlpha > 0f) {
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = scrimAlpha)))
+      }
+    }
+  }
+}
+
 @Composable
 fun LoopingGifVideoBox(
   sourceUrl: String,
   localFile: File? = null,
   modifier: Modifier = Modifier,
   allowRemoteFetch: Boolean = true,
+  initialAspectRatio: Float? = null,
+  thumbDataUri: String? = null,
+  fillContainerCrop: Boolean = false,
+  onVideoAspectResolved: ((Float) -> Unit)? = null,
   onError: () -> Unit = {},
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
   val scrollQuery = LocalIsChatScrolling.current
   var isChatScrolling by remember { mutableStateOf(scrollQuery()) }
+  var wasScrolling by remember { mutableStateOf(isChatScrolling) }
   LaunchedEffect(scrollQuery) {
     snapshotFlow { scrollQuery() }
       .distinctUntilChanged()
@@ -3221,16 +3444,30 @@ fun LoopingGifVideoBox(
     )
   }
   var loadFailed by remember(sourceUrl) { mutableStateOf(false) }
-  var videoAspect by remember(sourceUrl) { mutableFloatStateOf(4f / 3f) }
+  var videoAspect by remember(sourceUrl) {
+    mutableFloatStateOf(
+      initialAspectRatio?.takeIf { it.isFinite() && it > 0.05f }
+        ?: MediaAspectRatioCache.get(sourceUrl)
+        ?: (4f / 3f)
+    )
+  }
+  var videoWidthPx by remember(sourceUrl) { mutableIntStateOf(0) }
+  var videoHeightPx by remember(sourceUrl) { mutableIntStateOf(0) }
   var playerRef by remember { mutableStateOf<MediaPlayer?>(null) }
   var isPrepared by remember(sourceUrl, resolvedFile?.absolutePath) { mutableStateOf(false) }
+  var firstFrameRendered by remember(sourceUrl, resolvedFile?.absolutePath) { mutableStateOf(false) }
   var mountPlayer by remember(sourceUrl) { mutableStateOf(!isChatScrolling) }
 
   LaunchedEffect(isChatScrolling) {
     if (isChatScrolling) {
+      wasScrolling = true
       mountPlayer = false
+      firstFrameRendered = false
     } else {
-      delay(180L)
+      if (wasScrolling) {
+        delay(140L)
+        wasScrolling = false
+      }
       mountPlayer = true
     }
   }
@@ -3274,39 +3511,29 @@ fun LoopingGifVideoBox(
   }
 
   val targetFile = resolvedFile
+  val boxMod = if (fillContainerCrop) modifier else modifier.aspectRatio(videoAspect)
   Box(
-    modifier = modifier.aspectRatio(videoAspect),
+    modifier = boxMod,
     contentAlignment = Alignment.Center,
   ) {
+    if (!firstFrameRendered || !mountPlayer || loadFailed) {
+      BlurredMediaBackdrop(
+        thumbDataUri = thumbDataUri,
+        mediaUrl = sourceUrl,
+        scrimAlpha = 0.06f,
+        modifier = Modifier.fillMaxSize(),
+      )
+    }
     if (targetFile != null && targetFile.exists() && !loadFailed) {
-      if (!mountPlayer) {
-        val gifThumbDim = if (CardinalApplication.effectiveUltraLowEnd) 280 else 420
-        val thumbReq =
-          remember(targetFile.absolutePath, context, gifThumbDim) {
-            ImageRequest.Builder(context)
-              .data(targetFile)
-              .videoFrameMillis(0L)
-              .size(coil.size.Size(gifThumbDim, gifThumbDim))
-              .precision(Precision.INEXACT)
-              .apply {
-                if (CardinalApplication.effectiveLowRam) bitmapConfig(Bitmap.Config.RGB_565)
-              }
-              .crossfade(false)
-              .build()
-          }
-        AsyncImage(
-          model = thumbReq,
-          contentDescription = null,
-          contentScale = ContentScale.Fit,
-          modifier = Modifier.fillMaxSize(),
-        )
-      } else {
+      val showStaticPreview = !mountPlayer || !firstFrameRendered
+      if (mountPlayer) {
         val uri = remember(targetFile.absolutePath) { Uri.fromFile(targetFile) }
         key(targetFile.absolutePath) {
           AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
               TextureView(ctx).apply {
+                val textureView = this
                 surfaceTextureListener =
                   object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
@@ -3323,15 +3550,39 @@ fun LoopingGifVideoBox(
                           setDataSource(ctx, uri)
                           isLooping = true
                           setVolume(0f, 0f)
+                          setOnInfoListener { infoPlayer, what, _ ->
+                            if (playerRef === infoPlayer && what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                              firstFrameRendered = true
+                            }
+                            false
+                          }
                           setOnVideoSizeChangedListener { _, vw, vh ->
                             if (playerRef === mp && vw > 0 && vh > 0) {
-                              videoAspect = (vw.toFloat() / vh.toFloat()).coerceIn(0.55f, 2.2f)
+                              videoWidthPx = vw
+                              videoHeightPx = vh
+                              val ratio = vw.toFloat() / vh.toFloat()
+                              MediaAspectRatioCache.put(sourceUrl, ratio)
+                              videoAspect = ratio.coerceIn(0.45f, 2.35f)
+                              onVideoAspectResolved?.invoke(ratio)
+                              if (fillContainerCrop) {
+                                textureView.post { applyTextureViewCenterCrop(textureView, vw, vh) }
+                              }
                             }
                           }
                           setOnPreparedListener { prepared ->
                             if (playerRef !== prepared) return@setOnPreparedListener
                             if (prepared.videoWidth > 0 && prepared.videoHeight > 0) {
-                              videoAspect = (prepared.videoWidth.toFloat() / prepared.videoHeight.toFloat()).coerceIn(0.55f, 2.2f)
+                              val vw = prepared.videoWidth
+                              val vh = prepared.videoHeight
+                              videoWidthPx = vw
+                              videoHeightPx = vh
+                              val ratio = vw.toFloat() / vh.toFloat()
+                              MediaAspectRatioCache.put(sourceUrl, ratio)
+                              videoAspect = ratio.coerceIn(0.45f, 2.35f)
+                              onVideoAspectResolved?.invoke(ratio)
+                              if (fillContainerCrop) {
+                                textureView.post { applyTextureViewCenterCrop(textureView, vw, vh) }
+                              }
                             }
                             isPrepared = true
                             runCatching { prepared.start() }
@@ -3361,6 +3612,7 @@ fun LoopingGifVideoBox(
                           if (playerRef === mp) {
                             playerRef = null
                             isPrepared = false
+                            firstFrameRendered = false
                           }
                           surfaceRef?.let { old -> runCatching { old.release() } }
                           surfaceRef = null
@@ -3377,7 +3629,11 @@ fun LoopingGifVideoBox(
                       }
                     }
 
-                    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) = Unit
+                    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) {
+                      if (fillContainerCrop && videoWidthPx > 0 && videoHeightPx > 0) {
+                        applyTextureViewCenterCrop(textureView, videoWidthPx, videoHeightPx)
+                      }
+                    }
 
                     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
                       GifVideoPlayerCoordinator.unregister(playerKey)
@@ -3387,12 +3643,17 @@ fun LoopingGifVideoBox(
                       }
                       playerRef = null
                       isPrepared = false
+                      firstFrameRendered = false
                       surfaceRef?.let { old -> runCatching { old.release() } }
                       surfaceRef = null
                       return true
                     }
 
-                    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+                      if (isPrepared && !firstFrameRendered) {
+                        firstFrameRendered = true
+                      }
+                    }
                   }
               }
             },
@@ -3404,15 +3665,40 @@ fun LoopingGifVideoBox(
               }
               playerRef = null
               isPrepared = false
+              firstFrameRendered = false
               surfaceRef?.let { old -> runCatching { old.release() } }
               surfaceRef = null
             },
           )
         }
       }
+      if (showStaticPreview) {
+        val gifThumbDim = if (CardinalApplication.effectiveUltraLowEnd) 280 else 420
+        val thumbReq =
+          remember(targetFile.absolutePath, sourceUrl, context, gifThumbDim) {
+            ImageRequest.Builder(context)
+              .data(targetFile)
+              .memoryCacheKey("${sourceUrl}_preview_0")
+              .videoFrameMillis(0L)
+              .size(coil.size.Size(gifThumbDim, gifThumbDim))
+              .scale(coil.size.Scale.FILL)
+              .precision(Precision.AUTOMATIC)
+              .apply {
+                if (CardinalApplication.effectiveLowRam) bitmapConfig(Bitmap.Config.RGB_565)
+              }
+              .crossfade(false)
+              .build()
+          }
+        AsyncImage(
+          model = thumbReq,
+          contentDescription = null,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier.fillMaxSize(),
+        )
+      }
     }
 
-    if (mountPlayer && !loadFailed && !isPrepared) {
+    if (mountPlayer && !loadFailed && !isPrepared && targetFile == null && thumbDataUri.isNullOrBlank()) {
       CircularProgressIndicator(
         color = Color.White,
         strokeWidth = 2.2.dp,
@@ -3573,6 +3859,12 @@ fun CardinalVideoPlayerDialog(
             errorText = null
             showSlowServerHint = false
             pendingDelayedRetryMs = 0L
+          }
+        }
+
+        override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+          if (videoSize.width > 0 && videoSize.height > 0) {
+            MediaAspectRatioCache.putDimensions(streamUrl, videoSize.width, videoSize.height)
           }
         }
 

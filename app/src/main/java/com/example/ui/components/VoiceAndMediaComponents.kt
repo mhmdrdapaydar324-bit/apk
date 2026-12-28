@@ -112,13 +112,10 @@ fun VoiceMessageCard(
   val isDownloading = taskState is DownloadState.Downloading
   val downloadProgress = (taskState as? DownloadState.Downloading)?.progress ?: 0f
   val downloadPrefs: DownloadPreferences =
-    if (useHoistedState) {
-      downloadPrefsOverride ?: DownloadPreferences()
+    if (useHoistedState && downloadPrefsOverride != null) {
+      downloadPrefsOverride
     } else {
-      val prefs by
-        app.repository.prefs.downloadPreferencesFlow.collectAsStateWithLifecycle(
-          initialValue = DownloadPreferences()
-        )
+      val prefs by app.downloadPrefsState.collectAsStateWithLifecycle()
       prefs
     }
   val networkType by rememberCardinalNetworkType()

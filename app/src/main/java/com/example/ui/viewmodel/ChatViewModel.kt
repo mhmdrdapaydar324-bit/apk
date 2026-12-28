@@ -9,9 +9,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.CardinalApplication
+import com.example.data.media.BlurredThumbBitmapCache
 import com.example.data.media.CardinalDownloadManager
 import com.example.data.media.DownloadCategory
 import com.example.data.media.GifItem
+import com.example.data.media.MediaAspectRatioCache
+import com.example.data.media.MediaPreviewMeta
+import com.example.data.media.MediaThumbnailGenerator
 import com.example.data.media.PomfUploadResult
 import com.example.data.media.PomfValidationResult
 import com.example.data.media.RecordedVoiceFile
@@ -1410,6 +1414,7 @@ class ChatViewModel(
           mediaSizeBytes = gif.sizeBytes.takeIf { it > 0L },
           isGif = true,
           durationSec = gif.durationSec.takeIf { it > 0 },
+          mediaThumb = BlurredThumbBitmapCache.getRawThumb(cleanUrl),
           replyToId = _uiState.value.replyTo?.id,
           isSilent = isSilent,
           clientMsgId = nextClientMsgId(),
@@ -1865,6 +1870,24 @@ class ChatViewModel(
       viewModelScope.launch(Dispatchers.IO) {
         try {
           uploadSemaphore.withPermit {
+            val previewMetaDeferred =
+              if (!uploadState.isVoice && !uploadState.sendAsFile && uploadState.localUri != null) {
+                val isVideoPreview =
+                  uploadState.mimeType?.startsWith("video/", ignoreCase = true) == true ||
+                    uploadState.sendAsGif ||
+                    uploadState.messageType.equals("video_link", ignoreCase = true) ||
+                    uploadState.extension.lowercase(Locale.US) in setOf("mp4", "webm", "mov", "mkv", "m4v")
+                async(Dispatchers.IO) {
+                  MediaThumbnailGenerator.extractFromUri(
+                    context = appContext,
+                    uri = uploadState.localUri,
+                    isVideo = isVideoPreview,
+                  )
+                }
+              } else {
+                null
+              }
+
             val uploadResult =
               if (uploadState.isVoice && uploadState.localFile != null) {
                 app.pomfUploadService.uploadFile(
@@ -1887,9 +1910,13 @@ class ChatViewModel(
 
             when (uploadResult) {
               is PomfUploadResult.Error -> {
+                previewMetaDeferred?.cancel()
                 markUploadFailed(tempId, uploadResult.message)
               }
               is PomfUploadResult.Success -> {
+                val previewMeta = runCatching { previewMetaDeferred?.await() }.getOrNull() ?: MediaPreviewMeta()
+                MediaAspectRatioCache.putDimensions(uploadResult.url, previewMeta.width, previewMeta.height)
+                BlurredThumbBitmapCache.putRawThumb(uploadResult.url, previewMeta.thumbDataUri)
                 updateUploadProgress(tempId, 0.99f)
                 val targetId = ensureRealChatCreated()
                 if (targetId == null) {
@@ -1927,6 +1954,9 @@ class ChatViewModel(
                     isGif = uploadState.isGif,
                     durationSec = uploadState.durationSec,
                     waveform = uploadState.waveform,
+                    mediaThumb = previewMeta.thumbDataUri,
+                    mediaWidth = previewMeta.width,
+                    mediaHeight = previewMeta.height,
                     clientMsgId = nextClientMsgId(),
                   )
                 when (val sendRes = repo.sendMessage(targetId, req)) {

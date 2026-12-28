@@ -21,6 +21,8 @@ import coil.memory.MemoryCache
 import coil.request.ErrorResult
 import coil.request.ImageRequest
 import com.example.call.CardinalCallManager
+import com.example.data.local.DownloadPreferences
+import com.example.data.media.BlurredThumbBitmapCache
 import com.example.data.media.CardinalDownloadManager
 import com.example.data.media.CardinalGifRepository
 import com.example.data.media.PomfUploadService
@@ -121,6 +123,9 @@ class CardinalApplication : Application(), ImageLoaderFactory {
   private val _callOverlayNeededFlow = MutableStateFlow(false)
   val callOverlayNeededFlow: StateFlow<Boolean> = _callOverlayNeededFlow.asStateFlow()
 
+  private val _downloadPrefsState = MutableStateFlow(DownloadPreferences())
+  val downloadPrefsState: StateFlow<DownloadPreferences> = _downloadPrefsState.asStateFlow()
+
   @Volatile private var callManagerCreated = false
   val callManager: CardinalCallManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
     callManagerCreated = true
@@ -171,8 +176,10 @@ class CardinalApplication : Application(), ImageLoaderFactory {
     runCatching { com.example.data.anime.OnDeviceAnimeEngine.init(this) }
     runCatching { CardinalNotificationHelper.ensureChannels(this) }
     repository = CardinalRepository(this)
+    _downloadPrefsState.value = repository.prefs.readDownloadPreferencesMirror()
     syncEngine = CardinalSyncEngine(repository)
     downloadManager = CardinalDownloadManager(this, sharedOkHttpClient)
+    downloadManager.hydrateIfNeeded()
     syncEngine.setCallSyncListener { incoming, activeMap ->
       if (callManagerCreated || incoming != null || activeMap.isNotEmpty()) {
         _callOverlayNeededFlow.value = true
@@ -186,9 +193,14 @@ class CardinalApplication : Application(), ImageLoaderFactory {
         if (dsUltra != ultraLiteModePref) {
           applyUltraLiteModePref(dsUltra)
         }
-        downloadManager.hydrateIfNeeded()
-        val prefs = repository.prefs.downloadPreferencesFlow.first()
-        downloadManager.applyRetentionPolicyIfNeeded(prefs.retentionDays)
+        val initialPrefs = repository.prefs.downloadPreferencesFlow.first()
+        _downloadPrefsState.value = initialPrefs
+        repository.prefs.writeDownloadPreferencesMirror(initialPrefs)
+        downloadManager.applyRetentionPolicyIfNeeded(initialPrefs.retentionDays)
+        repository.prefs.downloadPreferencesFlow.collect { latest ->
+          _downloadPrefsState.value = latest
+          repository.prefs.writeDownloadPreferencesMirror(latest)
+        }
       }
     }
   }
@@ -206,6 +218,7 @@ class CardinalApplication : Application(), ImageLoaderFactory {
       clearWallpaperPatternCache()
       clearAvatarRingBitmapCache()
       trimDataUriBitmapCache(aggressive = true)
+      BlurredThumbBitmapCache.trim(aggressive = true)
       trimRichTextCaches(aggressive = true)
       if (::repository.isInitialized) repository.trimMemoryCaches(aggressive = true)
       runCatching { Coil.imageLoader(this).memoryCache?.trimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) }
@@ -224,6 +237,7 @@ class CardinalApplication : Application(), ImageLoaderFactory {
       ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
       ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> {
         clearDataUriBitmapCache()
+        BlurredThumbBitmapCache.clear()
         clearWallpaperPatternCache()
         clearAvatarRingBitmapCache()
         trimRichTextCaches(aggressive = true)
@@ -234,6 +248,7 @@ class CardinalApplication : Application(), ImageLoaderFactory {
       ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,
       ComponentCallbacks2.TRIM_MEMORY_MODERATE -> {
         trimDataUriBitmapCache(aggressive = false)
+        BlurredThumbBitmapCache.trim(aggressive = false)
         clearAvatarRingBitmapCache()
         trimRichTextCaches(aggressive = false)
         if (::repository.isInitialized) repository.trimMemoryCaches(aggressive = false)
@@ -245,6 +260,7 @@ class CardinalApplication : Application(), ImageLoaderFactory {
   override fun onLowMemory() {
     super.onLowMemory()
     clearDataUriBitmapCache()
+    BlurredThumbBitmapCache.clear()
     clearWallpaperPatternCache()
     clearAvatarRingBitmapCache()
     trimRichTextCaches(aggressive = true)

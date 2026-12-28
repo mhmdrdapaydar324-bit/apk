@@ -140,6 +140,11 @@ class CardinalDownloadManager(
 
   @Volatile private var hydrated = false
 
+  fun normalizeLookupKey(url: String): String {
+    val trimmed = url.trim()
+    return Formatters.resolveMediaUrl(trimmed) ?: trimmed
+  }
+
   fun hydrateIfNeeded() {
     if (!hydrated) {
       hydrateIndexFromDisk()
@@ -188,7 +193,10 @@ class CardinalDownloadManager(
             }
           if (normalized !== rec) dirty = true
           valid.add(normalized)
-          recordsByUrl[normalized.url] = normalized
+          val rawKey = normalized.url.trim()
+          val normKey = normalizeLookupKey(normalized.url)
+          recordsByUrl[rawKey] = normalized
+          recordsByUrl[normKey] = normalized
           recordsById[normalized.id] = normalized
         } else {
           dirty = true
@@ -215,7 +223,10 @@ class CardinalDownloadManager(
 
   private fun upsertRecord(record: DownloadedFileRecord) {
     synchronized(indexLock) {
-      recordsByUrl[record.url] = record
+      val rawKey = record.url.trim()
+      val normKey = normalizeLookupKey(record.url)
+      recordsByUrl[rawKey] = record
+      recordsByUrl[normKey] = record
       recordsById[record.id] = record
       val updated = recordsById.values.sortedByDescending { it.downloadedAtMs }
       _recordsFlow.value = updated
@@ -229,7 +240,8 @@ class CardinalDownloadManager(
       for (id in idsToRemove) {
         val rec = recordsById.remove(id)
         if (rec != null) {
-          recordsByUrl.remove(rec.url)
+          recordsByUrl.remove(rec.url.trim())
+          recordsByUrl.remove(normalizeLookupKey(rec.url))
           runCatching { File(rec.localPath).delete() }
         }
       }
@@ -249,16 +261,20 @@ class CardinalDownloadManager(
   /** Fast O(1) memory lookup safe to call during LazyColumn composition. */
   fun getDownloadedRecord(url: String?): DownloadedFileRecord? {
     if (url.isNullOrBlank()) return null
-    val resolved = Formatters.resolveMediaUrl(url) ?: url
-    return recordsByUrl[resolved] ?: recordsByUrl[url]
+    hydrateIfNeeded()
+    val trimmed = url.trim()
+    val resolved = normalizeLookupKey(trimmed)
+    return recordsByUrl[resolved] ?: recordsByUrl[trimmed]
   }
 
   /** Observes only the downloaded record for a specific URL so unrelated media cards don't recompose. */
   fun observeRecord(url: String?): kotlinx.coroutines.flow.Flow<DownloadedFileRecord?> {
     if (url.isNullOrBlank()) return kotlinx.coroutines.flow.flowOf(null)
-    val resolved = Formatters.resolveMediaUrl(url) ?: url
+    hydrateIfNeeded()
+    val trimmed = url.trim()
+    val resolved = normalizeLookupKey(trimmed)
     return recordsFlow
-      .map { recordsByUrl[resolved] ?: recordsByUrl[url] }
+      .map { recordsByUrl[resolved] ?: recordsByUrl[trimmed] }
       .distinctUntilChanged()
   }
 

@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.cardinal.mrxvkp"
     minSdk = 24
     targetSdk = 35
-    versionCode = 483
-    versionName = "4.8.3"
+    versionCode = 484
+    versionName = "4.8.4"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

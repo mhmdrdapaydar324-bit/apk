@@ -262,10 +262,7 @@ fun CardinalEmojiPanel(
 
   val savedGifs by gifRepo.savedGifsFlow.collectAsStateWithLifecycle()
   val isSyncing by gifRepo.isSyncingFlow.collectAsStateWithLifecycle()
-  val downloadPrefs by
-    app.repository.prefs.downloadPreferencesFlow.collectAsStateWithLifecycle(
-      initialValue = DownloadPreferences()
-    )
+  val downloadPrefs by app.downloadPrefsState.collectAsStateWithLifecycle()
 
   var selectedCategoryId by remember {
     mutableStateOf(if (recentEmojis.size >= 8) "recent" else "smileys")

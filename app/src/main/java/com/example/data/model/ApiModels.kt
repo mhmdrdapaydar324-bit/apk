@@ -347,7 +347,16 @@ data class MediaDto(
   @Json(name = "is_gif") val isGif: Boolean = false,
   @Json(name = "duration_sec") val durationSec: Int? = null,
   val waveform: List<Int>? = null,
+  @Json(name = "thumb") val thumb: String? = null,
+  @Json(name = "width") val width: Int? = null,
+  @Json(name = "height") val height: Int? = null,
 ) {
+  val declaredAspectRatio: Float?
+    get() {
+      val w = width ?: return null
+      val h = height ?: return null
+      return if (w > 0 && h > 0) w.toFloat() / h.toFloat() else null
+    }
   val isAudioOrVoice: Boolean
     get() {
       if (isVoice) return true
@@ -1076,6 +1085,9 @@ data class SendMessageRequest(
   @Json(name = "is_gif") val isGif: Boolean? = null,
   @Json(name = "duration_sec") val durationSec: Int? = null,
   val waveform: List<Int>? = null,
+  @Json(name = "media_thumb") val mediaThumb: String? = null,
+  @Json(name = "media_width") val mediaWidth: Int? = null,
+  @Json(name = "media_height") val mediaHeight: Int? = null,
   @Json(name = "contact_user_id") val contactUserId: Long? = null,
   @Json(name = "reply_to_id") val replyToId: Long? = null,
   @Json(name = "is_silent") val isSilent: Boolean = false,

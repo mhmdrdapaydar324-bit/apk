@@ -172,6 +172,35 @@ class SessionPreferences(private val context: Context) {
   suspend fun getUltraLiteMode(): String =
     normalizeUltraLiteMode(safeDataFlow.first()[ultraLiteModeKey])
 
+  fun readDownloadPreferencesMirror(): DownloadPreferences {
+    return runCatching {
+      val sp = context.getSharedPreferences(DL_PREFS_MIRROR_NAME, Context.MODE_PRIVATE)
+      DownloadPreferences(
+        autoDownloadImagesWifi = sp.getBoolean("auto_img_wifi", true),
+        autoDownloadVoiceWifi = sp.getBoolean("auto_voice_wifi", true),
+        autoDownloadMobileData = sp.getBoolean("auto_mobile", false),
+        autoDownloadMaxMb = sp.getInt("auto_max_mb", 5).coerceIn(1, 200),
+        retentionDays = sp.getInt("retention_days", 0).coerceAtLeast(0),
+        autoPlayGifs = sp.getBoolean("auto_play_gifs", true),
+      )
+    }.getOrDefault(DownloadPreferences())
+  }
+
+  fun writeDownloadPreferencesMirror(prefs: DownloadPreferences) {
+    runCatching {
+      context
+        .getSharedPreferences(DL_PREFS_MIRROR_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putBoolean("auto_img_wifi", prefs.autoDownloadImagesWifi)
+        .putBoolean("auto_voice_wifi", prefs.autoDownloadVoiceWifi)
+        .putBoolean("auto_mobile", prefs.autoDownloadMobileData)
+        .putInt("auto_max_mb", prefs.autoDownloadMaxMb.coerceIn(1, 200))
+        .putInt("retention_days", prefs.retentionDays.coerceAtLeast(0))
+        .putBoolean("auto_play_gifs", prefs.autoPlayGifs)
+        .apply()
+    }
+  }
+
   suspend fun getToken(): String? =
     cachedToken ?: safeDataFlow.first()[tokenKey].also { cachedToken = it }
 
@@ -343,26 +372,52 @@ class SessionPreferences(private val context: Context) {
 
   suspend fun setAutoDownloadImagesWifi(enabled: Boolean) {
     context.dataStore.edit { it[autoDownloadImagesWifiKey] = enabled }
+    runCatching {
+      context.getSharedPreferences(DL_PREFS_MIRROR_NAME, Context.MODE_PRIVATE)
+        .edit().putBoolean("auto_img_wifi", enabled).apply()
+    }
   }
 
   suspend fun setAutoDownloadVoiceWifi(enabled: Boolean) {
     context.dataStore.edit { it[autoDownloadVoiceWifiKey] = enabled }
+    runCatching {
+      context.getSharedPreferences(DL_PREFS_MIRROR_NAME, Context.MODE_PRIVATE)
+        .edit().putBoolean("auto_voice_wifi", enabled).apply()
+    }
   }
 
   suspend fun setAutoDownloadMobileData(enabled: Boolean) {
     context.dataStore.edit { it[autoDownloadMobileDataKey] = enabled }
+    runCatching {
+      context.getSharedPreferences(DL_PREFS_MIRROR_NAME, Context.MODE_PRIVATE)
+        .edit().putBoolean("auto_mobile", enabled).apply()
+    }
   }
 
   suspend fun setAutoDownloadMaxMb(maxMb: Int) {
-    context.dataStore.edit { it[autoDownloadMaxMbKey] = maxMb.coerceIn(1, 200) }
+    val safe = maxMb.coerceIn(1, 200)
+    context.dataStore.edit { it[autoDownloadMaxMbKey] = safe }
+    runCatching {
+      context.getSharedPreferences(DL_PREFS_MIRROR_NAME, Context.MODE_PRIVATE)
+        .edit().putInt("auto_max_mb", safe).apply()
+    }
   }
 
   suspend fun setDownloadRetentionDays(days: Int) {
-    context.dataStore.edit { it[downloadRetentionDaysKey] = days.coerceAtLeast(0) }
+    val safe = days.coerceAtLeast(0)
+    context.dataStore.edit { it[downloadRetentionDaysKey] = safe }
+    runCatching {
+      context.getSharedPreferences(DL_PREFS_MIRROR_NAME, Context.MODE_PRIVATE)
+        .edit().putInt("retention_days", safe).apply()
+    }
   }
 
   suspend fun setAutoPlayGifs(enabled: Boolean) {
     context.dataStore.edit { it[autoPlayGifsKey] = enabled }
+    runCatching {
+      context.getSharedPreferences(DL_PREFS_MIRROR_NAME, Context.MODE_PRIVATE)
+        .edit().putBoolean("auto_play_gifs", enabled).apply()
+    }
   }
 
   suspend fun setEmojiTrayMode(mode: String) {
@@ -424,6 +479,10 @@ class SessionPreferences(private val context: Context) {
       if (savedEmojiTrayMode != null) prefs[emojiTrayModeKey] = savedEmojiTrayMode
       if (savedUltraLiteMode != null) prefs[ultraLiteModeKey] = savedUltraLiteMode
     }
+  }
+
+  companion object {
+    private const val DL_PREFS_MIRROR_NAME = "cardinal_dl_prefs_mirror"
   }
 }
 
