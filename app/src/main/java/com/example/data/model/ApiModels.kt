@@ -348,6 +348,7 @@ data class MediaDto(
   @Json(name = "duration_sec") val durationSec: Int? = null,
   val waveform: List<Int>? = null,
   @Json(name = "thumb") val thumb: String? = null,
+  @Json(name = "thumb_url") val thumbUrl: String? = null,
   @Json(name = "width") val width: Int? = null,
   @Json(name = "height") val height: Int? = null,
 ) {
@@ -1068,6 +1069,14 @@ data class BulkDeleteResponseDto(
   @Json(name = "skipped_message_ids") val skippedMessageIds: List<Long> = emptyList(),
   @Json(name = "deleted_count") val deletedCount: Int = 0,
   @Json(name = "permanently_deleted") val permanentlyDeleted: Boolean = true,
+)
+
+@JsonClass(generateAdapter = true)
+data class MediaThumbResponseDto(
+  @Json(name = "msg_id") val msgId: Long = 0L,
+  val thumb: String? = null,
+  val width: Int? = null,
+  val height: Int? = null,
 )
 
 @JsonClass(generateAdapter = true)

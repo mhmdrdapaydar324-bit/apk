@@ -27,9 +27,9 @@ data class MediaPreviewMeta(
  * network fetch before downloading the full media file.
  */
 object MediaThumbnailGenerator {
-  private const val TARGET_THUMB_EDGE_PX = 32
-  private const val JPEG_QUALITY = 52
-  private const val MAX_ENCODED_BYTES = 6144
+  private const val TARGET_THUMB_EDGE_PX = 24
+  private const val JPEG_QUALITY = 42
+  private const val MAX_ENCODED_BYTES = 4096
   private const val BACKDROP_COLOR = 0xFF121A26.toInt()
 
   fun extractFromUri(

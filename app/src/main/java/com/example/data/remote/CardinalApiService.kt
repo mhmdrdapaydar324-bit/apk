@@ -543,5 +543,12 @@ interface CardinalApiService {
   suspend fun deleteAnimeBookmark(
     @Path("id") bookmarkId: Long,
   ): Response<ApiEnvelope<GenericActionResponseDto>>
+
+  // 5.11 Lightweight ~500-byte micro-thumbnail endpoint (Server v3.23.0)
+  @GET("media/thumb")
+  suspend fun getMediaThumb(
+    @Query("msg_id") msgId: Long,
+    @Query("format") format: String = "json",
+  ): Response<ApiEnvelope<MediaThumbResponseDto>>
 }
 

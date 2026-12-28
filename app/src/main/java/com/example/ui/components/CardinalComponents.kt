@@ -137,6 +137,7 @@ import com.example.data.media.CardinalVideoCache
 import com.example.data.media.DownloadCategory
 import com.example.data.media.DownloadState
 import com.example.data.media.MediaAspectRatioCache
+import com.example.data.media.RemoteMicroThumbFetcher
 import com.example.data.media.computeTelegramMediaBoxSize
 import com.example.data.media.DownloadedFileRecord
 import com.example.data.media.GifItem
@@ -1949,11 +1950,68 @@ fun LinkMediaCard(
   val downloadingInfo = taskState as? DownloadState.Downloading
   val failedInfo = taskState as? DownloadState.Failed
   val networkType by rememberCardinalNetworkType()
-  // Respect Wi-Fi vs Mobile Data + max MB limit strictly; never auto-open un-downloaded GIFs
-  var userTappedReveal by remember(safeMediaUrl) { mutableStateOf(false) }
+  val localFile =
+    remember(downloadedRecord?.localPath) {
+      downloadedRecord?.localPath?.let { File(it) }?.takeIf { it.exists() }
+    }
+  val isVideoGifFlag =
+    isGif &&
+      (media.type.equals("video", ignoreCase = true) ||
+        media.mime?.lowercase()?.startsWith("video/") == true)
+  // A photo is ONLY revealed when actually downloaded locally (or is an inline data: URI).
+  // NEVER fetch the full remote image URL directly inside AsyncImage before download!
+  val isInlineDataUri =
+    remember(safeMediaUrl) { safeMediaUrl.startsWith("data:image/", ignoreCase = true) }
   val canAutoDownloadImg =
     isImage && NetworkPolicyHelper.shouldAutoDownloadImage(downloadPrefs, networkType, media.sizeBytes)
-  val isRevealed = downloadedRecord != null || userTappedReveal || canAutoDownloadImg
+  val isRevealed = (downloadedRecord != null && localFile != null) || isInlineDataUri
+
+  var fetchedThumb by remember(safeMediaUrl, media.thumb) {
+    mutableStateOf(
+      media.thumb?.takeIf { it.startsWith("data:image/", ignoreCase = true) }
+        ?: BlurredThumbBitmapCache.getRawThumb(safeMediaUrl)
+    )
+  }
+  var fetchedRatio by remember(safeMediaUrl) { mutableFloatStateOf(0f) }
+  val effectiveThumb =
+    media.thumb?.takeIf { it.startsWith("data:image/", ignoreCase = true) } ?: fetchedThumb
+
+  LaunchedEffect(messageId, safeMediaUrl, effectiveThumb, isRevealed, isImage, isGif, isVideoGifFlag) {
+    val isEligibleForServerThumb =
+      (isImage || (isGif && !isVideoGifFlag)) &&
+        !isRevealed &&
+        effectiveThumb.isNullOrBlank() &&
+        messageId != null &&
+        messageId > 0L
+    if (isEligibleForServerThumb) {
+      val res =
+        RemoteMicroThumbFetcher.fetchIfNeeded(
+          context = context,
+          repo = app.repository,
+          msgId = messageId,
+          mediaUrl = safeMediaUrl,
+        )
+      if (res != null) {
+        if (!res.thumb.isNullOrBlank()) fetchedThumb = res.thumb
+        if (res.width != null && res.height != null && res.width > 0 && res.height > 0) {
+          fetchedRatio = res.width.toFloat() / res.height.toFloat()
+        }
+      }
+    }
+  }
+
+  LaunchedEffect(safeMediaUrl, isImage, canAutoDownloadImg, isRevealed, isDownloading, failedInfo) {
+    if (isImage && canAutoDownloadImg && !isRevealed && !isDownloading && failedInfo == null) {
+      downloadManager.download(
+        url = safeMediaUrl,
+        suggestedFileName = media.filename,
+        mimeType = media.mime,
+        category = category,
+        chatTitle = chatTitle,
+      )
+    }
+  }
+
   var showLightbox by remember { mutableStateOf(false) }
   var showVideoPlayer by remember { mutableStateOf(false) }
   var showWebView by remember { mutableStateOf(false) }
@@ -1974,22 +2032,14 @@ fun LinkMediaCard(
           category = category,
           chatTitle = chatTitle,
         )
-      if (result is DownloadState.Completed) {
-        if (isImage || isGif) userTappedReveal = true
-        if (autoOpenVideo && isVideo) showVideoPlayer = true
+      if (result is DownloadState.Completed && autoOpenVideo && isVideo) {
+        showVideoPlayer = true
       }
     }
   }
 
-  val localFile =
-    remember(downloadedRecord?.localPath) {
-      downloadedRecord?.localPath?.let { File(it) }?.takeIf { it.exists() }
-    }
-
   if (isGif) {
-    val isVideoGif =
-      media.type.equals("video", ignoreCase = true) ||
-        media.mime?.lowercase()?.startsWith("video/") == true
+    val isVideoGif = isVideoGifFlag
     val sizeText = Formatters.formatBytes(media.sizeBytes).ifBlank { null }
     val isGifSaved = isGifSavedState
     var userTappedToPlayGif by remember(safeMediaUrl, downloadPrefs.autoPlayGifs) { mutableStateOf(false) }
@@ -2017,7 +2067,12 @@ fun LinkMediaCard(
           isVideo = isVideoGif,
         )
       }
-    val resolvedGifRatio = if (gifNaturalRatio > 0f) gifNaturalRatio else syncGifRatio
+    val resolvedGifRatio =
+      when {
+        gifNaturalRatio > 0f -> gifNaturalRatio
+        fetchedRatio > 0f -> fetchedRatio
+        else -> syncGifRatio
+      }
     val gifBoxSize =
       remember(resolvedGifRatio) {
         computeTelegramMediaBoxSize(
@@ -2073,13 +2128,13 @@ fun LinkMediaCard(
         // STATE 1: Not downloaded — NEVER auto-play or fetch over network!
         downloadedGifFile == null -> {
           BlurredMediaBackdrop(
-            thumbDataUri = media.thumb,
+            thumbDataUri = effectiveThumb,
             mediaUrl = safeMediaUrl,
             fallbackBrush =
               Brush.linearGradient(
                 listOf(Color(0xFF182233), Color(0xFF233044), Color(0xFF141B26))
               ),
-            scrimAlpha = 0.34f,
+            scrimAlpha = 0.28f,
             modifier = Modifier.fillMaxSize(),
           )
           Column(
@@ -2150,7 +2205,7 @@ fun LinkMediaCard(
             contentAlignment = Alignment.Center,
           ) {
             BlurredMediaBackdrop(
-              thumbDataUri = media.thumb,
+              thumbDataUri = effectiveThumb,
               mediaUrl = safeMediaUrl,
               scrimAlpha = 0.08f,
               modifier = Modifier.fillMaxSize(),
@@ -2229,7 +2284,7 @@ fun LinkMediaCard(
               localFile = downloadedGifFile,
               allowRemoteFetch = false,
               initialAspectRatio = resolvedGifRatio,
-              thumbDataUri = media.thumb,
+              thumbDataUri = effectiveThumb,
               fillContainerCrop = true,
               onVideoAspectResolved = { r ->
                 MediaAspectRatioCache.put(safeMediaUrl, r)
@@ -2261,7 +2316,7 @@ fun LinkMediaCard(
               }
             }
             BlurredMediaBackdrop(
-              thumbDataUri = media.thumb,
+              thumbDataUri = effectiveThumb,
               mediaUrl = safeMediaUrl,
               scrimAlpha = 0.06f,
               modifier = Modifier.fillMaxSize(),
@@ -2419,11 +2474,12 @@ fun LinkMediaCard(
         )
       }
     val resolvedRatio =
-      remember(dataBitmap, naturalRatio, syncImgRatio) {
+      remember(dataBitmap, naturalRatio, fetchedRatio, syncImgRatio) {
         when {
           dataBitmap != null && dataBitmap.height > 0 ->
             dataBitmap.width.toFloat() / dataBitmap.height.toFloat()
           naturalRatio > 0f -> naturalRatio
+          fetchedRatio > 0f -> fetchedRatio
           syncImgRatio != null -> syncImgRatio
           else -> null
         }
@@ -2478,7 +2534,7 @@ fun LinkMediaCard(
         } else {
           if (imgLoading || imgError) {
             BlurredMediaBackdrop(
-              thumbDataUri = media.thumb,
+              thumbDataUri = effectiveThumb,
               mediaUrl = safeMediaUrl,
               scrimAlpha = 0.0f,
               modifier = Modifier.fillMaxSize(),
@@ -2639,13 +2695,13 @@ fun LinkMediaCard(
         contentAlignment = Alignment.Center,
       ) {
         BlurredMediaBackdrop(
-          thumbDataUri = media.thumb,
+          thumbDataUri = effectiveThumb,
           mediaUrl = safeMediaUrl,
           fallbackBrush =
             Brush.linearGradient(
               listOf(Color(0xFF1B2638), Color(0xFF283A52), Color(0xFF16202F))
             ),
-          scrimAlpha = 0.28f,
+          scrimAlpha = 0.22f,
           modifier = Modifier.fillMaxSize(),
         )
         Surface(
@@ -2794,7 +2850,7 @@ fun LinkMediaCard(
       contentAlignment = Alignment.Center,
     ) {
       BlurredMediaBackdrop(
-        thumbDataUri = media.thumb,
+        thumbDataUri = effectiveThumb,
         mediaUrl = safeMediaUrl,
         fallbackBrush =
           if (ultraLiteVideo) {
@@ -2804,7 +2860,7 @@ fun LinkMediaCard(
               listOf(Color(0xFF141B29), Color(0xFF233044), Color(0xFF111827))
             )
           },
-        scrimAlpha = if (skipRemoteVideoThumb || thumbFailed) 0.28f else 0.08f,
+        scrimAlpha = if (skipRemoteVideoThumb || thumbFailed) 0.22f else 0.08f,
         modifier = Modifier.fillMaxSize(),
       )
       if (!skipRemoteVideoThumb && thumbReq != null && !thumbFailed) {
@@ -3384,7 +3440,7 @@ fun BlurredMediaBackdrop(
   mediaUrl: String? = null,
   fallbackBrush: Brush =
     Brush.linearGradient(listOf(Color(0xFF1B2638), Color(0xFF283A52), Color(0xFF16202F))),
-  scrimAlpha: Float = 0.28f,
+  scrimAlpha: Float = 0.22f,
   modifier: Modifier = Modifier,
 ) {
   if (!thumbDataUri.isNullOrBlank() && !mediaUrl.isNullOrBlank()) {
@@ -3406,7 +3462,7 @@ fun BlurredMediaBackdrop(
         bitmap = blurredBitmap,
         contentDescription = null,
         contentScale = ContentScale.Crop,
-        filterQuality = FilterQuality.Medium,
+        filterQuality = FilterQuality.High,
         modifier = Modifier.fillMaxSize(),
       )
       if (scrimAlpha > 0f) {

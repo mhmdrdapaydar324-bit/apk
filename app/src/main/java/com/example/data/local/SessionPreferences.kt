@@ -23,7 +23,7 @@ enum class ThemeMode {
 }
 
 data class DownloadPreferences(
-  val autoDownloadImagesWifi: Boolean = true,
+  val autoDownloadImagesWifi: Boolean = false,
   val autoDownloadVoiceWifi: Boolean = true,
   val autoDownloadMobileData: Boolean = false,
   val autoDownloadMaxMb: Int = 5,
@@ -46,7 +46,7 @@ class SessionPreferences(private val context: Context) {
   private val imeHeightPxKey = intPreferencesKey("ime_height_px_v1")
   private val hiddenDefaultTabsKey = stringSetPreferencesKey("hidden_default_tabs_v1")
   private val homeTabOrderKey = stringPreferencesKey("home_tab_order_v1")
-  private val autoDownloadImagesWifiKey = booleanPreferencesKey("auto_download_images_wifi_v1")
+  private val autoDownloadImagesWifiKey = booleanPreferencesKey("auto_download_images_wifi_v2")
   private val autoDownloadVoiceWifiKey = booleanPreferencesKey("auto_download_voice_wifi_v1")
   private val autoDownloadMobileDataKey = booleanPreferencesKey("auto_download_mobile_data_v1")
   private val autoDownloadMaxMbKey = intPreferencesKey("auto_download_max_mb_v1")
@@ -149,7 +149,7 @@ class SessionPreferences(private val context: Context) {
     safeDataFlow
       .map { prefs ->
         DownloadPreferences(
-          autoDownloadImagesWifi = prefs[autoDownloadImagesWifiKey] ?: true,
+          autoDownloadImagesWifi = prefs[autoDownloadImagesWifiKey] ?: false,
           autoDownloadVoiceWifi = prefs[autoDownloadVoiceWifiKey] ?: true,
           autoDownloadMobileData = prefs[autoDownloadMobileDataKey] ?: false,
           autoDownloadMaxMb = (prefs[autoDownloadMaxMbKey] ?: 5).coerceIn(1, 200),
@@ -176,7 +176,7 @@ class SessionPreferences(private val context: Context) {
     return runCatching {
       val sp = context.getSharedPreferences(DL_PREFS_MIRROR_NAME, Context.MODE_PRIVATE)
       DownloadPreferences(
-        autoDownloadImagesWifi = sp.getBoolean("auto_img_wifi", true),
+        autoDownloadImagesWifi = sp.getBoolean("auto_img_wifi_v2", false),
         autoDownloadVoiceWifi = sp.getBoolean("auto_voice_wifi", true),
         autoDownloadMobileData = sp.getBoolean("auto_mobile", false),
         autoDownloadMaxMb = sp.getInt("auto_max_mb", 5).coerceIn(1, 200),
@@ -191,7 +191,7 @@ class SessionPreferences(private val context: Context) {
       context
         .getSharedPreferences(DL_PREFS_MIRROR_NAME, Context.MODE_PRIVATE)
         .edit()
-        .putBoolean("auto_img_wifi", prefs.autoDownloadImagesWifi)
+        .putBoolean("auto_img_wifi_v2", prefs.autoDownloadImagesWifi)
         .putBoolean("auto_voice_wifi", prefs.autoDownloadVoiceWifi)
         .putBoolean("auto_mobile", prefs.autoDownloadMobileData)
         .putInt("auto_max_mb", prefs.autoDownloadMaxMb.coerceIn(1, 200))
@@ -374,7 +374,7 @@ class SessionPreferences(private val context: Context) {
     context.dataStore.edit { it[autoDownloadImagesWifiKey] = enabled }
     runCatching {
       context.getSharedPreferences(DL_PREFS_MIRROR_NAME, Context.MODE_PRIVATE)
-        .edit().putBoolean("auto_img_wifi", enabled).apply()
+        .edit().putBoolean("auto_img_wifi_v2", enabled).apply()
     }
   }
 

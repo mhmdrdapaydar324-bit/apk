@@ -1892,4 +1892,9 @@ class CardinalRepository(context: Context) {
   ): ApiResult<GenericActionResponseDto> = safeCall {
     api.deleteAnimeBookmark(bookmarkId)
   }
+
+  // ==================== v4.8.5 Lightweight Micro-Thumbnail Fetcher ====================
+
+  suspend fun fetchMediaMicroThumb(msgId: Long): ApiResult<MediaThumbResponseDto> =
+    safeCall { api.getMediaThumb(msgId = msgId, format = "json") }
 }
