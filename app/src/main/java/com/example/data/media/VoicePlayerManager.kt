@@ -115,7 +115,7 @@ class VoicePlayerManager(
     stopInternal(keepSpeed = true)
     val speed = _state.value.playbackSpeed
     val existing = downloadManager.getDownloadedRecord(resolvedUrl)
-    if (existing != null && File(existing.localPath).exists()) {
+    if (existing != null && downloadManager.isFilePresentFast(existing.localPath)) {
       startMediaPlayer(File(existing.localPath), messageId, resolvedUrl, media.durationSec ?: 0)
       return
     }
@@ -294,8 +294,11 @@ class VoicePlayerManager(
           val mp = mediaPlayer ?: break
           if (!runCatching { mp.isPlaying }.getOrDefault(false)) break
           val pos = runCatching { mp.currentPosition }.getOrDefault(0)
-          val dur = runCatching { mp.duration }.getOrDefault(_state.value.durationMs)
-          _state.value = _state.value.copy(positionMs = pos, durationMs = dur.coerceAtLeast(0))
+          val cur = _state.value
+          val dur = runCatching { mp.duration }.getOrDefault(cur.durationMs).coerceAtLeast(0)
+          if (cur.positionMs != pos || cur.durationMs != dur) {
+            _state.value = cur.copy(positionMs = pos, durationMs = dur)
+          }
           delay(100L)
         }
       }

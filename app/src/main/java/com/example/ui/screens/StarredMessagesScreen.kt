@@ -128,18 +128,25 @@ fun StarredMessagesScreen(
                       maxLines = 1,
                       overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                      text =
+                    val previewText =
+                      remember(msg.id, msg.body, msg.media?.filename, msg.poll?.question) {
                         msg.body?.ifBlank { null }?.let { GlassButtonParser.formatPreview(it) }
                           ?: msg.media?.filename
                           ?: msg.poll?.question
-                          ?: "پیام",
+                          ?: "پیام"
+                      }
+                    val formattedTime =
+                      remember(msg.id, msg.createdAt) {
+                        Formatters.formatShortDateTime(msg.createdAt)
+                      }
+                    Text(
+                      text = previewText,
                       style = MaterialTheme.typography.bodyMedium,
                       maxLines = 3,
                       overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                      text = Formatters.formatShortDateTime(msg.createdAt),
+                      text = formattedTime,
                       style = MaterialTheme.typography.labelSmall,
                       color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

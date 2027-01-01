@@ -71,14 +71,41 @@ object OnDeviceAnimeEngine {
   private val sessionCookieJar = object : CookieJar {
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
       if (cookies.isEmpty()) return
-      val existing = sessionCookies[url.host].orEmpty().associateBy { it.name }.toMutableMap()
-      cookies.forEach { existing[it.name] = it }
-      sessionCookies[url.host] = existing.values.toList()
+      val now = System.currentTimeMillis()
+      val existing = sessionCookies[url.host].orEmpty()
+        .filter { it.expiresAt >= now }
+        .associateBy { it.name }
+        .toMutableMap()
+      cookies.forEach { cookie ->
+        if (cookie.expiresAt >= now) existing[cookie.name] = cookie else existing.remove(cookie.name)
+      }
+      if (existing.isEmpty()) {
+        sessionCookies.remove(url.host)
+      } else {
+        if (sessionCookies.size >= 64 && !sessionCookies.containsKey(url.host)) {
+          val iter = sessionCookies.entries.iterator()
+          while (iter.hasNext()) {
+            val entry = iter.next()
+            if (entry.value.none { it.expiresAt >= now }) iter.remove()
+          }
+          if (sessionCookies.size >= 64) {
+            sessionCookies.keys.firstOrNull()?.let { sessionCookies.remove(it) }
+          }
+        }
+        sessionCookies[url.host] = existing.values.toList()
+      }
     }
 
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
+      val list = sessionCookies[url.host] ?: return emptyList()
       val now = System.currentTimeMillis()
-      return sessionCookies[url.host].orEmpty().filter { it.expiresAt >= now }
+      val valid = list.filter { it.expiresAt >= now }
+      if (valid.isEmpty()) {
+        sessionCookies.remove(url.host)
+      } else if (valid.size != list.size) {
+        sessionCookies[url.host] = valid
+      }
+      return valid
     }
   }
 
@@ -112,6 +139,16 @@ object OnDeviceAnimeEngine {
         runCatching { dir.mkdirs() }
       }
       diskCacheDir = dir
+    }
+  }
+
+  fun trimMemoryCaches(aggressive: Boolean) {
+    if (aggressive) {
+      listCache.evictAll()
+      detailCache.evictAll()
+    } else {
+      listCache.trimToSize(10)
+      detailCache.trimToSize(10)
     }
   }
 

@@ -395,34 +395,6 @@ object DeviceMediaLoader {
         )
       vidByAdd.forEach { videoMap.putIfAbsent(it.id, it) }
 
-      // Fallback if union is smaller than pageSize (e.g., unusual clock devices)
-      if (imageMap.size + videoMap.size < pageSize) {
-        val (imgFallback, _) =
-          readMediaRows(
-            collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            projection = imageProjection,
-            isVideo = false,
-            selection = baseSelection,
-            selectionArgs = null,
-            sortColumns = arrayOf(MediaStore.MediaColumns._ID),
-            offset = 0,
-            limit = pageSize,
-          )
-        imgFallback.forEach { imageMap.putIfAbsent(it.id, it) }
-        val (vidFallback, _) =
-          readMediaRows(
-            collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-            projection = videoProjection,
-            isVideo = true,
-            selection = baseSelection,
-            selectionArgs = null,
-            sortColumns = arrayOf(MediaStore.MediaColumns._ID),
-            offset = 0,
-            limit = pageSize,
-          )
-        vidFallback.forEach { videoMap.putIfAbsent(it.id, it) }
-      }
-
       val combined = ArrayList<DeviceVisualMediaItem>(imageMap.size + videoMap.size)
       combined.addAll(imageMap.values)
       combined.addAll(videoMap.values)
@@ -532,15 +504,34 @@ object DeviceMediaLoader {
           MediaStore.Audio.Media.DURATION,
           MediaStore.Audio.Media.DATE_ADDED,
         )
-      resolver
-        .query(
-          MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-          projection,
-          null,
-          null,
-          "${MediaStore.Audio.Media.DATE_ADDED} DESC",
-        )
-        ?.use { cursor ->
+      val selection = "${MediaStore.Audio.Media.SIZE} > 0"
+      val cursor =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          val args =
+            Bundle().apply {
+              putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+              putInt(ContentResolver.QUERY_ARG_LIMIT, limit)
+              putInt(ContentResolver.QUERY_ARG_OFFSET, 0)
+              putStringArray(
+                ContentResolver.QUERY_ARG_SORT_COLUMNS,
+                arrayOf(MediaStore.Audio.Media.DATE_ADDED),
+              )
+              putInt(
+                ContentResolver.QUERY_ARG_SORT_DIRECTION,
+                ContentResolver.QUERY_SORT_DIRECTION_DESCENDING,
+              )
+            }
+          resolver.query(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, projection, args, null)
+        } else {
+          resolver.query(
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            selection,
+            null,
+            "${MediaStore.Audio.Media.DATE_ADDED} DESC",
+          )
+        }
+      cursor?.use { cursor ->
           val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
           val titleCol = cursor.getColumnIndex(MediaStore.Audio.Media.TITLE)
           val artistCol = cursor.getColumnIndex(MediaStore.Audio.Media.ARTIST)

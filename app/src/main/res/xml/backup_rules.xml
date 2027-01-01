@@ -8,4 +8,5 @@
 <full-backup-content>
     <exclude domain="database" path="." />
     <exclude domain="file" path="datastore/" />
+    <exclude domain="sharedpref" path="hushyar_ai_secure_prefs.xml" />
 </full-backup-content>

@@ -831,7 +831,7 @@ fun HomeScreen(
                     Box(contentAlignment = Alignment.Center) {
                       Icon(
                         Icons.Rounded.Home,
-                        contentDescription = "بخش خانه (انیمه)",
+                        contentDescription = "بخش خانه (هوش مصنوعی و انیمه)",
                         tint = PremiumRedStart,
                         modifier = Modifier.size(23.dp),
                       )
@@ -1229,10 +1229,14 @@ fun HomeScreen(
 
                   if (pageTab == ChatFilterTab.ALL && archivedChats.isNotEmpty()) {
                     item(key = "archived_banner", contentType = "archived_banner") {
+                      val previewNames =
+                        remember(archivedChats) {
+                          archivedChats.take(3).joinToString("، ") { Formatters.chatDisplayTitle(it) }
+                        }
                       ArchivedChatsBanner(
                         count = archivedChats.size,
                         unreadCount = archivedUnreadCount,
-                        previewNames = archivedChats.take(3).joinToString("، ") { Formatters.chatDisplayTitle(it) },
+                        previewNames = previewNames,
                         onClick = { viewModel.setShowArchived(true) },
                       )
                       CardinalRowDivider(startIndent = 81.dp)
@@ -1258,9 +1262,12 @@ fun HomeScreen(
                     val unreadReactionsCount =
                       rowMeta.unreadReactionsByChat[chat.id]?.count ?: chat.unreadReactionsCount
 
+                    val firstTyperName = typing.firstOrNull()?.fullName
                     val typingText =
-                      typing.firstOrNull()?.fullName?.takeIf { it.isNotBlank() }?.let {
-                        "${Formatters.bidiIsolate(it)} در حال نوشتن..."
+                      remember(firstTyperName) {
+                        firstTyperName?.takeIf { it.isNotBlank() }?.let {
+                          "${Formatters.bidiIsolate(it)} در حال نوشتن..."
+                        }
                       }
 
                     Column {

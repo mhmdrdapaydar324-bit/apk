@@ -178,7 +178,7 @@ fun VoiceMessageCard(
   var showMenu by remember { mutableStateOf(false) }
 
   Row(
-    modifier = modifier.widthIn(min = 216.dp, max = 280.dp).padding(vertical = 2.dp),
+    modifier = modifier.fillMaxWidth().widthIn(min = 216.dp).padding(vertical = 2.dp),
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.spacedBy(10.dp),
   ) {

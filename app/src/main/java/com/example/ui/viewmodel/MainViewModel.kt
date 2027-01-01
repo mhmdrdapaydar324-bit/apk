@@ -45,6 +45,8 @@ sealed interface HomeTabItem {
   }
 }
 
+private val USERNAME_SYNTAX_REGEX = Regex("""^[A-Za-z][A-Za-z0-9_]{1,31}$""")
+
 @Immutable
 data class HomeChatsSnapshot(
   val archivedChats: List<ChatDto> = emptyList(),
@@ -562,15 +564,17 @@ class MainViewModel(
         val sortedAll =
           rawChats
             .distinctBy { it.id }
+            .map { chat ->
+              val pinnedMs = if (chat.isPinned) Formatters.parseIsoMillis(chat.pinnedAt) ?: 0L else 0L
+              val lastMs = Formatters.parseIsoMillis(chat.lastMessageAt ?: chat.createdAt) ?: 0L
+              Triple(chat, pinnedMs, lastMs)
+            }
             .sortedWith(
-              compareByDescending<ChatDto> { it.isPinned }
-                .thenByDescending {
-                  if (it.isPinned) Formatters.parseIsoMillis(it.pinnedAt) ?: 0L else 0L
-                }
-                .thenByDescending {
-                  Formatters.parseIsoMillis(it.lastMessageAt ?: it.createdAt) ?: 0L
-                }
+              compareByDescending<Triple<ChatDto, Long, Long>> { it.first.isPinned }
+                .thenByDescending { it.second }
+                .thenByDescending { it.third }
             )
+            .map { it.first }
         val archived = sortedAll.filter { it.isArchived }
         val nonArchived = sortedAll.filter { !it.isArchived }
         fun isUnread(c: ChatDto): Boolean =
@@ -581,13 +585,6 @@ class MainViewModel(
         val groupList = nonArchived.filter { it.type == "group" }
         val channelList = nonArchived.filter { it.type == "channel" }
         val unreadList = nonArchived.filter(::isUnread)
-        val activeFolder = selectedFolderId?.let { fid -> folders.firstOrNull { it.id == fid } }
-        val folderList =
-          if (activeFolder == null) emptyList()
-          else {
-            val ids = activeFolder.chatIds.toSet()
-            nonArchived.filter { it.id in ids }
-          }
         val byFolderId = LinkedHashMap<Long, List<ChatDto>>(folders.size)
         val unreadByFolder = LinkedHashMap<Long, Int>(folders.size)
         folders.forEach { fld ->
@@ -596,6 +593,7 @@ class MainViewModel(
           byFolderId[fld.id] = list
           unreadByFolder[fld.id] = list.count(::isUnread)
         }
+        val folderList = selectedFolderId?.let { byFolderId[it] }.orEmpty()
         HomeChatsSnapshot(
           archivedChats = archived,
           archivedUnreadCount = archived.count(::isUnread),
@@ -1096,7 +1094,7 @@ class MainViewModel(
 
   fun resolveUsername(username: String, postId: Long? = null, onDirectPostOpen: ((Long, Long, Boolean) -> Unit)? = null) {
     val clean = username.trim().removePrefix("@")
-    val validSyntax = Regex("""^[A-Za-z][A-Za-z0-9_]{1,31}$""").matches(clean)
+    val validSyntax = USERNAME_SYNTAX_REGEX.matches(clean)
     if (!validSyntax) {
       _uiState.update {
         it.copy(

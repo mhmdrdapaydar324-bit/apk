@@ -24,7 +24,10 @@ object CardinalNotificationHelper {
   const val EXTRA_OPEN_CHAT_ID = "open_chat_id"
   const val EXTRA_JUMP_MESSAGE_ID = "jump_message_id"
 
+  @Volatile private var channelsEnsured = false
+
   fun ensureChannels(context: Context) {
+    if (channelsEnsured) return
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       runCatching {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -60,9 +63,12 @@ object CardinalNotificationHelper {
               }
           manager.createNotificationChannel(syncChannel)
         }
+        channelsEnsured = true
       }.onFailure { t ->
         Log.w("CardinalNotif", "ensureChannels failed safely: ${t.message}")
       }
+    } else {
+      channelsEnsured = true
     }
   }
 
@@ -75,10 +81,14 @@ object CardinalNotificationHelper {
     }
   }
 
-  private fun notificationIdForChat(chatId: Long): Int {
-    val raw = chatId.toInt()
-    return if (raw == 91001) 91002 else raw
-  }
+  private fun safeNotificationId(raw: Int): Int =
+    when (raw) {
+      91001 -> 91002
+      7401 -> 7403
+      else -> raw
+    }
+
+  private fun notificationIdForChat(chatId: Long): Int = safeNotificationId(chatId.toInt())
 
   fun cancelChatNotification(context: Context, chatId: Long) {
     runCatching { NotificationManagerCompat.from(context).cancel(notificationIdForChat(chatId)) }
@@ -127,9 +137,10 @@ object CardinalNotificationHelper {
         else -> formattedBody ?: "پیام جدید"
       }
 
+    val senderName = message.sender?.fullName
     val senderPrefix =
-      if (chat?.type == "group" && !message.sender?.fullName.isNullOrBlank()) {
-        "${message.sender?.fullName}: "
+      if (chat?.type == "group" && !senderName.isNullOrBlank()) {
+        "$senderName: "
       } else {
         ""
       }
@@ -196,7 +207,7 @@ object CardinalNotificationHelper {
         }
       }
 
-    val notificationId = (chatId * 31L + 70000L).toInt()
+    val notificationId = safeNotificationId((chatId * 31L + 70000L).toInt())
     val pendingIntent =
       PendingIntent.getActivity(
         context,

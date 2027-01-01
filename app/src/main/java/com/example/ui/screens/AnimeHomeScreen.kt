@@ -102,12 +102,6 @@ fun AnimeHomeScreen(
   val keyboardController = LocalSoftwareKeyboardController.current
   var shareTarget by remember { mutableStateOf<SharedAnimeCard?>(null) }
 
-  LaunchedEffect(Unit) {
-    if (state.hasAccess && state.sites.isNotEmpty()) {
-      viewModel.consumePendingSharedAnime()
-    }
-  }
-
   LaunchedEffect(state.hasAccess, state.isCheckingAccess, state.sites.size) {
     if (state.hasAccess && !state.isCheckingAccess) {
       viewModel.consumePendingSharedAnime()
@@ -478,7 +472,7 @@ fun AnimeHomeScreen(
         onDownloadIntercepted = { downloadUrl, suggestedName, mimeType ->
           scope.launch {
             val baseTitle = (state.selectedDetail?.title?.ifBlank { null } ?: stream.label)
-              .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+              .replace(INVALID_FILENAME_CHARS_REGEX, "_")
               .take(50)
             val ext = AnimeSiteHelpers.safeVideoFileExtension(downloadUrl, fallback = "mp4")
             val finalName = suggestedName?.takeIf { it.isNotBlank() } ?: "${baseTitle}.$ext"
@@ -615,7 +609,7 @@ fun AnimeHomeScreen(
               OutlinedButton(
                 onClick = {
                   val subUrl = info.subtitleUrl
-                  val safeName = info.animeTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(40)
+                  val safeName = info.animeTitle.replace(INVALID_FILENAME_CHARS_REGEX, "_").take(40)
                   val fileName = "${safeName}_S${info.stream.season}_E${info.stream.episode}_fa.vtt"
                   viewModel.dismissKeyProtectedNinja()
                   viewModel.showStatusMessage("دانلود زیرنویس فارسی آغاز شد.")

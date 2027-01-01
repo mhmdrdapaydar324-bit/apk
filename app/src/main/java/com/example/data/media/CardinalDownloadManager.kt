@@ -130,6 +130,7 @@ class CardinalDownloadManager(
   private val indexLock = Any()
   private val recordsByUrl = ConcurrentHashMap<String, DownloadedFileRecord>()
   private val recordsById = ConcurrentHashMap<String, DownloadedFileRecord>()
+  private val fileExistsCache = ConcurrentHashMap<String, Boolean>()
   private val activeCalls = ConcurrentHashMap<String, Call>()
 
   private val _recordsFlow = MutableStateFlow<List<DownloadedFileRecord>>(emptyList())
@@ -198,7 +199,9 @@ class CardinalDownloadManager(
           recordsByUrl[rawKey] = normalized
           recordsByUrl[normKey] = normalized
           recordsById[normalized.id] = normalized
+          fileExistsCache[normalized.localPath] = true
         } else {
+          fileExistsCache[rec.localPath] = false
           dirty = true
         }
       }
@@ -212,10 +215,11 @@ class CardinalDownloadManager(
 
   private fun persistIndexLocked(list: List<DownloadedFileRecord>) {
     runCatching {
+      val json = indexAdapter.toJson(list)
       val tmp = File(rootDir, "downloads_index.json.tmp")
-      tmp.writeText(indexAdapter.toJson(list), Charsets.UTF_8)
+      tmp.writeText(json, Charsets.UTF_8)
       if (!tmp.renameTo(indexFile)) {
-        indexFile.writeText(indexAdapter.toJson(list), Charsets.UTF_8)
+        indexFile.writeText(json, Charsets.UTF_8)
         tmp.delete()
       }
     }
@@ -228,6 +232,7 @@ class CardinalDownloadManager(
       recordsByUrl[rawKey] = record
       recordsByUrl[normKey] = record
       recordsById[record.id] = record
+      fileExistsCache[record.localPath] = true
       val updated = recordsById.values.sortedByDescending { it.downloadedAtMs }
       _recordsFlow.value = updated
       persistIndexLocked(updated)
@@ -242,6 +247,7 @@ class CardinalDownloadManager(
         if (rec != null) {
           recordsByUrl.remove(rec.url.trim())
           recordsByUrl.remove(normalizeLookupKey(rec.url))
+          fileExistsCache.remove(rec.localPath)
           runCatching { File(rec.localPath).delete() }
         }
       }
@@ -265,6 +271,16 @@ class CardinalDownloadManager(
     val trimmed = url.trim()
     val resolved = normalizeLookupKey(trimmed)
     return recordsByUrl[resolved] ?: recordsByUrl[trimmed]
+  }
+
+  /** Fast O(1) cached existence check avoiding repeated stat() syscalls on the UI thread during scroll. */
+  fun isFilePresentFast(path: String?): Boolean {
+    if (path.isNullOrBlank()) return false
+    fileExistsCache[path]?.let { return it }
+    if (fileExistsCache.size > 2000) fileExistsCache.clear()
+    val exists = runCatching { File(path).exists() }.getOrDefault(false)
+    fileExistsCache[path] = exists
+    return exists
   }
 
   /** Observes only the downloaded record for a specific URL so unrelated media cards don't recompose. */
@@ -489,7 +505,7 @@ class CardinalDownloadManager(
               return@use
             }
             if (code == 403) {
-              val errSnippet = runCatching { res.body?.string()?.take(2048).orEmpty() }.getOrDefault("")
+              val errSnippet = runCatching { res.peekBody(2048L).string() }.getOrDefault("")
               if (errSnippet.contains("VPN", ignoreCase = true) ||
                 errSnippet.contains("فیلترشکن") ||
                 errSnippet.contains("باکسرا")
@@ -904,7 +920,10 @@ class CardinalDownloadManager(
     removeRecordsInternal(ids)
     runCatching {
       File(rootDir, category.folderName).listFiles()?.forEach { f ->
-        if (f.isFile) f.delete()
+        if (f.isFile) {
+          fileExistsCache.remove(f.absolutePath)
+          f.delete()
+        }
       }
     }
   }
@@ -912,6 +931,7 @@ class CardinalDownloadManager(
   suspend fun clearAllDownloads() = withContext(Dispatchers.IO) {
     val ids = recordsById.keys.toSet()
     removeRecordsInternal(ids)
+    fileExistsCache.clear()
     DownloadCategory.entries.forEach { cat ->
       runCatching {
         File(rootDir, cat.folderName).listFiles()?.forEach { f ->

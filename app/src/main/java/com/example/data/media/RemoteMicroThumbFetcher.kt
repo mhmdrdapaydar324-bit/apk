@@ -20,10 +20,40 @@ import kotlinx.coroutines.withContext
 object RemoteMicroThumbFetcher {
   private val semaphore = Semaphore(permits = 3)
   private val attemptedIds = ConcurrentHashMap<Long, Boolean>()
+  private val uploadedIds = ConcurrentHashMap<Long, Boolean>()
+  private val localExtractAttemptedPaths = ConcurrentHashMap<String, Boolean>()
 
   private fun cacheFile(context: Context, msgId: Long): File {
     val dir = File(context.cacheDir, "micro_thumbs").apply { if (!exists()) mkdirs() }
     return File(dir, "$msgId.txt")
+  }
+
+  /** Marks this msgId as having attempted a write-once upload; returns true if first attempt in session. */
+  fun markUploadAttempted(msgId: Long): Boolean {
+    if (msgId <= 0L) return false
+    return uploadedIds.putIfAbsent(msgId, true) == null
+  }
+
+  /** Ensures broken/unsupported local files are not repeatedly decoded on every scroll-back. */
+  fun markLocalExtractAttempted(path: String): Boolean {
+    if (path.isBlank()) return false
+    if (localExtractAttemptedPaths.size > 1000) localExtractAttemptedPaths.clear()
+    return localExtractAttemptedPaths.putIfAbsent(path, true) == null
+  }
+
+  fun saveLocalCache(
+    context: Context,
+    msgId: Long,
+    thumb: String,
+    width: Int?,
+    height: Int?,
+  ) {
+    if (msgId <= 0L || !thumb.startsWith("data:image/", ignoreCase = true)) return
+    runCatching {
+      val w = width?.takeIf { it > 0 } ?: 0
+      val h = height?.takeIf { it > 0 } ?: 0
+      cacheFile(context, msgId).writeText("$w|$h|$thumb", Charsets.UTF_8)
+    }
   }
 
   suspend fun fetchIfNeeded(

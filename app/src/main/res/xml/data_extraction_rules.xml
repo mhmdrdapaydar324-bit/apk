@@ -7,6 +7,7 @@
     <cloud-backup>
         <exclude domain="database" path="." />
         <exclude domain="file" path="datastore/" />
+        <exclude domain="sharedpref" path="hushyar_ai_secure_prefs.xml" />
     </cloud-backup>
     <!--
     <device-transfer>

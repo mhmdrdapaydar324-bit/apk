@@ -544,11 +544,16 @@ interface CardinalApiService {
     @Path("id") bookmarkId: Long,
   ): Response<ApiEnvelope<GenericActionResponseDto>>
 
-  // 5.11 Lightweight ~500-byte micro-thumbnail endpoint (Server v3.23.0)
+  // 5.11 Lightweight ~500-byte micro-thumbnail endpoint (Server v3.23.0 / v3.24.0)
   @GET("media/thumb")
   suspend fun getMediaThumb(
     @Query("msg_id") msgId: Long,
     @Query("format") format: String = "json",
+  ): Response<ApiEnvelope<MediaThumbResponseDto>>
+
+  @POST("media/thumb")
+  suspend fun saveMediaThumb(
+    @Body body: SaveMediaThumbRequest,
   ): Response<ApiEnvelope<MediaThumbResponseDto>>
 }
 

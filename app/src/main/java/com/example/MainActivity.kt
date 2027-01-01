@@ -776,7 +776,7 @@ private fun CardinalMainNav(
         onOpenContacts = { navController.navigate("contacts") { launchSingleTop = true } },
         onOpenSettings = { navController.navigate("settings") { launchSingleTop = true } },
         onOpenStarred = { navController.navigate("starred") { launchSingleTop = true } },
-        onOpenAnimeHome = { navController.navigate("anime_home") { launchSingleTop = true } },
+        onOpenAnimeHome = { navController.navigate("red_home_hub") { launchSingleTop = true } },
         onPreviewChat = { chatId ->
           popTransitionFlag.skip = false
           navController.navigate("chat/$chatId?isPreview=true") { launchSingleTop = true }
@@ -930,7 +930,46 @@ private fun CardinalMainNav(
         mainViewModel = mainViewModel,
         onBack = { navController.popBackStack() },
         onOpenStarred = { navController.navigate("starred") { launchSingleTop = true } },
+        onOpenAnimeHome = { navController.navigate("red_home_hub") { launchSingleTop = true } },
+      )
+    }
+
+    composable("red_home_hub") {
+      com.example.ui.screens.HomeHubSelectorScreen(
+        repo = repo,
+        mainViewModel = mainViewModel,
+        onBack = { navController.popBackStack() },
+        onOpenAiHub = { navController.navigate("ai_hub") { launchSingleTop = true } },
         onOpenAnimeHome = { navController.navigate("anime_home") { launchSingleTop = true } },
+      )
+    }
+
+    composable("ai_hub") {
+      val app = LocalContext.current.applicationContext as CardinalApplication
+      val currentUser by mainViewModel.currentUserFlow.collectAsStateWithLifecycle()
+      val meBadges by mainViewModel.meBadgesFlow.collectAsStateWithLifecycle()
+      val initialRedActive =
+        Formatters.isRedBadgeActive(
+          (currentUser?.isPremiumRed == true) ||
+            (currentUser?.canAccessAnimeHome == true) ||
+            (meBadges?.isPremiumRed == true) ||
+            (meBadges?.canAccessAnimeHome == true),
+          meBadges?.redBadgeExpiresAt ?: currentUser?.redBadgeExpiresAt,
+        )
+      val initialDays =
+        Formatters.formatRemainingDays(meBadges?.redBadgeExpiresAt ?: currentUser?.redBadgeExpiresAt) ?: 0
+      val aiVm: com.example.ai.ui.HushyarAiViewModel =
+        viewModel(
+          factory = com.example.ai.ui.HushyarAiViewModel.Factory(
+            cardinalRepo = repo,
+            aiRepo = app.hushyarAiRepository,
+            initialHasRedBadge = initialRedActive,
+            initialRedBadgeDays = initialDays,
+          ),
+        )
+      com.example.ai.ui.HushyarAiScreen(
+        viewModel = aiVm,
+        onExitToHome = { navController.popBackStack() },
       )
     }
 

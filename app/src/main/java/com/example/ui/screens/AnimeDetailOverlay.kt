@@ -35,6 +35,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.CardinalApplication
 import com.example.data.anime.AnimeSiteHelpers
 import com.example.data.anime.ResolvedNinjaStream
+import com.example.data.media.CardinalDownloadManager
 import com.example.data.media.DownloadCategory
 import com.example.data.media.DownloadState
 import com.example.data.model.AnimeDetailResult
@@ -53,7 +54,12 @@ import com.example.ui.theme.PremiumRedStart
 import com.example.ui.viewmodel.AnimeHubUiState
 import com.example.ui.viewmodel.KeyProtectedNinjaInfo
 import com.example.util.Formatters
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+
+internal val INVALID_FILENAME_CHARS_REGEX = Regex("[\\\\/:*?\"<>|]")
+private val INVALID_QUALITY_CHARS_REGEX = Regex("[^a-zA-Z0-9._-]")
 
 private sealed class QualityRowItem(val key: String) {
   data class StreamRow(val stream: AnimeStreamLink) : QualityRowItem("st_${stream.url}")
@@ -116,7 +122,6 @@ fun AnimeDetailOverlay(
   val scope = rememberCoroutineScope()
   val app = remember(context) { context.applicationContext as CardinalApplication }
   val downloadManager = app.downloadManager
-  val activeDownloads by downloadManager.activeTasksFlow.collectAsStateWithLifecycle()
 
   val detail = state.selectedDetail
   val heroTitle = detail?.title?.ifBlank { null } ?: state.detailFallbackTitle
@@ -991,12 +996,12 @@ fun AnimeDetailOverlay(
               bucket = ep,
               heroTitle = heroTitle,
               siteBaseUrl = siteBaseUrl,
-              activeDownloads = activeDownloads,
+              downloadManager = downloadManager,
               onLaunchStream = ::launchStream,
               onStartDownload = { dl ->
                 scope.launch {
-                  val safeTitle = heroTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(50)
-                  val safeQuality = dl.quality.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                  val safeTitle = heroTitle.replace(INVALID_FILENAME_CHARS_REGEX, "_").take(50)
+                  val safeQuality = dl.quality.replace(INVALID_QUALITY_CHARS_REGEX, "_")
                   val ext = AnimeSiteHelpers.safeVideoFileExtension(dl.url, fallback = "mp4")
                   val fileName = "${safeTitle}_S${dl.season}_E${dl.episode}_${safeQuality}.$ext"
                   onShowMessage("دانلود آغاز شد: ${dl.quality}")
@@ -1046,7 +1051,7 @@ fun AnimeDetailOverlay(
                   if (directMp4 != null) {
                     onShowMessage("دانلود مستقیم آغاز شد.")
                     scope.launch {
-                      val safeTitle = heroTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(50)
+                      val safeTitle = heroTitle.replace(INVALID_FILENAME_CHARS_REGEX, "_").take(50)
                       val fileName = "${safeTitle}_S${stream.season}_E${stream.episode}.mp4"
                       val downloadReferer = (detail?.url?.ifBlank { siteBaseUrl } ?: siteBaseUrl)
                         .takeIf { it.startsWith("http", ignoreCase = true) }
@@ -1092,7 +1097,7 @@ private fun AnimeEpisodeBucketCard(
   bucket: AnimeEpisodeBucket,
   heroTitle: String,
   siteBaseUrl: String,
-  activeDownloads: Map<String, DownloadState>,
+  downloadManager: CardinalDownloadManager,
   onLaunchStream: (AnimeStreamLink) -> Unit,
   onStartDownload: (AnimeDownloadLink) -> Unit,
   onCancelDownload: (String) -> Unit,
@@ -1310,7 +1315,10 @@ private fun AnimeEpisodeBucketCard(
           }
           is QualityRowItem.DownloadRow -> {
             val dl = rowItem.dl
-            val dlState = activeDownloads[dl.url]
+            val dlState by
+              remember(dl.url, downloadManager) {
+                downloadManager.activeTasksFlow.map { it[dl.url] }.distinctUntilChanged()
+              }.collectAsStateWithLifecycle(initialValue = downloadManager.activeTasksFlow.value[dl.url])
             DownloadQualityRow(
               dl = dl,
               dlState = dlState,

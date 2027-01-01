@@ -165,6 +165,7 @@ class CardinalCallManager(
   }
 
   private var webrtcInitialized = false
+  private val sdpAptRegex = Regex("apt=(\\d+)")
 
   private fun List<CallParticipantDto>.onlyJoined(): List<CallParticipantDto> =
     filter { it.state.equals("joined", ignoreCase = true) }
@@ -178,11 +179,17 @@ class CardinalCallManager(
   fun getFirstRemoteVideoTrack(): VideoTrack? = remoteVideoTracks.values.firstOrNull()
 
   fun onSyncSnapshot(incomingCall: CallSummaryDto?, activeChatCalls: Map<Long, CallSummaryDto>) {
+    var shouldStartRingtone = false
+    var shouldStopRingtone = false
     _state.update { current ->
-      var next = current.copy(activeChatCalls = activeChatCalls)
+      shouldStartRingtone = false
+      shouldStopRingtone = false
+      var next =
+        if (current.activeChatCalls == activeChatCalls) current
+        else current.copy(activeChatCalls = activeChatCalls)
       if (current.phase == CallPhase.IDLE) {
         if (incomingCall != null && incomingCall.id != dismissedIncomingCallId) {
-          startRingtone()
+          shouldStartRingtone = true
           next =
             next.copy(
               phase = CallPhase.RINGING_INCOMING,
@@ -199,7 +206,7 @@ class CardinalCallManager(
         }
       } else if (current.phase == CallPhase.RINGING_INCOMING) {
         if (incomingCall == null || incomingCall.id != current.callId) {
-          stopRingtone()
+          shouldStopRingtone = true
           next =
             next.copy(
               phase = CallPhase.IDLE,
@@ -211,6 +218,8 @@ class CardinalCallManager(
       }
       next
     }
+    if (shouldStartRingtone) startRingtone()
+    else if (shouldStopRingtone) stopRingtone()
   }
 
   fun startCall(
@@ -1026,7 +1035,7 @@ class CardinalCallManager(
         val parts = line.removePrefix("a=fmtp:").split(" ", limit = 2)
         if (parts.size == 2) {
           val rtxPt = parts[0].trim()
-          val aptMatch = Regex("apt=(\\d+)").find(parts[1])
+          val aptMatch = sdpAptRegex.find(parts[1])
           if (aptMatch != null) {
             rtxToApt[rtxPt] = aptMatch.groupValues[1]
           }
@@ -1549,9 +1558,10 @@ class CardinalCallManager(
   }
 
   private fun stopRingtone() {
-    runCatching {
-      ringtone?.stop()
-      ringtone = null
+    val active = ringtone
+    ringtone = null
+    if (active != null) {
+      runCatching { active.stop() }
     }
   }
 

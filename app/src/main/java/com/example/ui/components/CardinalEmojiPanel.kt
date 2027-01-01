@@ -480,9 +480,11 @@ fun CardinalEmojiPanel(
                   contentDescription = "پاک کردن فیلتر",
                   tint = extColors.textSecondary,
                   modifier =
-                    Modifier.size(16.dp).clickable {
-                      gifSearchQuery = ""
-                    },
+                    Modifier.minimumInteractiveComponentSize()
+                      .size(16.dp)
+                      .clickable {
+                        gifSearchQuery = ""
+                      },
                 )
               }
             }
@@ -578,6 +580,16 @@ fun CardinalEmojiPanel(
             }
           }
         } else {
+          val isConstrainedPanel = CardinalApplication.effectiveLowRam
+          val networkType by rememberCardinalNetworkType()
+          val canPrefetchGif =
+            remember(downloadPrefs, networkType) {
+              NetworkPolicyHelper.shouldPrefetchMedia(
+                prefs = downloadPrefs,
+                networkType = networkType,
+                isWifiAllowed = downloadPrefs.autoPlayGifs && downloadPrefs.autoDownloadImagesWifi,
+              )
+            }
           LazyVerticalGrid(
             columns = GridCells.Fixed(3),
             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
@@ -595,14 +607,7 @@ fun CardinalEmojiPanel(
               var cachedFile by remember(displayUrl, context) {
                 mutableStateOf(GifStreamCache.peekCachedGifFile(context, displayUrl))
               }
-              val isConstrained = CardinalApplication.effectiveLowRam
-              val networkType by rememberCardinalNetworkType()
-              val canPrefetchGif =
-                NetworkPolicyHelper.shouldPrefetchMedia(
-                  prefs = downloadPrefs,
-                  networkType = networkType,
-                  isWifiAllowed = downloadPrefs.autoPlayGifs && downloadPrefs.autoDownloadImagesWifi,
-                )
+              val isConstrained = isConstrainedPanel
               LaunchedEffect(displayUrl, item.isVideo, canPrefetchGif) {
                 if (cachedFile == null) {
                   val onDisk = GifStreamCache.peekCachedGifFileAsync(context, displayUrl)

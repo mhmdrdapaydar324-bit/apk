@@ -63,7 +63,12 @@ class CardinalCallService : Service() {
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    when (intent?.action) {
+    if (intent == null) {
+      stopForegroundCompat()
+      stopSelf(startId)
+      return START_NOT_STICKY
+    }
+    when (intent.action) {
       ACTION_STOP -> {
         stopForegroundCompat()
         stopSelf()
@@ -76,9 +81,9 @@ class CardinalCallService : Service() {
         return START_NOT_STICKY
       }
       else -> {
-        val title = intent?.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "تماس کاردینال" }
-        val subtitle = intent?.getStringExtra(EXTRA_SUBTITLE).orEmpty().ifBlank { "تماس در حال انجام" }
-        val isVideoOn = intent?.getBooleanExtra(EXTRA_VIDEO_ON, false) == true
+        val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "تماس کاردینال" }
+        val subtitle = intent.getStringExtra(EXTRA_SUBTITLE).orEmpty().ifBlank { "تماس در حال انجام" }
+        val isVideoOn = intent.getBooleanExtra(EXTRA_VIDEO_ON, false)
         val notification = buildNotification(title, subtitle)
         val serviceType = resolveServiceType(isVideoOn)
         runCatching {

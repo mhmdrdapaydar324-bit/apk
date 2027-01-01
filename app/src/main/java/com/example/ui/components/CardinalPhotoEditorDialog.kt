@@ -812,26 +812,30 @@ private fun decodeSampledBitmap(context: Context, uri: Uri, maxDim: Int): Bitmap
         } ?: 0f
       }.getOrDefault(0f)
 
-    val oriented =
+    var oriented: Bitmap = decoded
+    try {
       if (exifRotation != 0f) {
         val m = Matrix().apply { postRotate(exifRotation) }
-        Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true).also {
-          if (it !== decoded) decoded.recycle()
-        }
-      } else {
-        decoded
+        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true)
+        if (rotated !== decoded) decoded.recycle()
+        oriented = rotated
       }
 
-    val longest = maxOf(oriented.width, oriented.height)
-    if (longest > maxDim) {
-      val ratio = maxDim.toFloat() / longest.toFloat()
-      val scaledW = (oriented.width * ratio).roundToInt().coerceAtLeast(1)
-      val scaledH = (oriented.height * ratio).roundToInt().coerceAtLeast(1)
-      Bitmap.createScaledBitmap(oriented, scaledW, scaledH, true).also {
-        if (it !== oriented) oriented.recycle()
+      val longest = maxOf(oriented.width, oriented.height)
+      if (longest > maxDim) {
+        val ratio = maxDim.toFloat() / longest.toFloat()
+        val scaledW = (oriented.width * ratio).roundToInt().coerceAtLeast(1)
+        val scaledH = (oriented.height * ratio).roundToInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(oriented, scaledW, scaledH, true)
+        if (scaled !== oriented) oriented.recycle()
+        scaled
+      } else {
+        oriented
       }
-    } else {
-      oriented
+    } catch (t: Throwable) {
+      if (!oriented.isRecycled) oriented.recycle()
+      if (decoded !== oriented && !decoded.isRecycled) decoded.recycle()
+      throw t
     }
   }.getOrNull()
 
@@ -849,54 +853,56 @@ private fun saveEditedBitmapToUri(
     val w = source.width
     val h = source.height
     val working = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-    val canvas = AndroidCanvas(working)
+    var finalBmp: Bitmap = working
+    try {
+      val canvas = AndroidCanvas(working)
 
-    val imgPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG or AndroidPaint.FILTER_BITMAP_FLAG)
-    filter.matrixValues?.let { vals ->
-      imgPaint.colorFilter = ColorMatrixColorFilter(AndroidColorMatrix(vals))
-    }
-    canvas.drawBitmap(source, 0f, 0f, imgPaint)
-
-    // Render freehand strokes in pixel coordinates
-    val minDim = min(w, h).toFloat()
-    val strokePaint =
-      AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-        style = AndroidPaint.Style.STROKE
-        strokeCap = AndroidPaint.Cap.ROUND
-        strokeJoin = AndroidPaint.Join.ROUND
+      val imgPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG or AndroidPaint.FILTER_BITMAP_FLAG)
+      filter.matrixValues?.let { vals ->
+        imgPaint.colorFilter = ColorMatrixColorFilter(AndroidColorMatrix(vals))
       }
-    strokes.forEach { st ->
-      if (st.points.size >= 2) {
-        strokePaint.color = st.color.toArgb()
-        strokePaint.strokeWidth = (minDim * st.widthFraction).coerceAtLeast(3f)
-        val path = AndroidPath()
-        path.moveTo(st.points[0].x * w, st.points[0].y * h)
-        for (i in 1 until st.points.size) {
-          path.lineTo(st.points[i].x * w, st.points[i].y * h)
+      canvas.drawBitmap(source, 0f, 0f, imgPaint)
+
+      // Render freehand strokes in pixel coordinates
+      val minDim = min(w, h).toFloat()
+      val strokePaint =
+        AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+          style = AndroidPaint.Style.STROKE
+          strokeCap = AndroidPaint.Cap.ROUND
+          strokeJoin = AndroidPaint.Join.ROUND
         }
-        canvas.drawPath(path, strokePaint)
-      }
-    }
-
-    // Apply crop rectangle
-    val x = (cropLeft * w).roundToInt().coerceIn(0, w - 1)
-    val y = (cropTop * h).roundToInt().coerceIn(0, h - 1)
-    val cw = ((cropRight - cropLeft) * w).roundToInt().coerceIn(1, w - x)
-    val ch = ((cropBottom - cropTop) * h).roundToInt().coerceIn(1, h - y)
-    val finalBmp =
-      if (x == 0 && y == 0 && cw == w && ch == h) {
-        working
-      } else {
-        Bitmap.createBitmap(working, x, y, cw, ch).also {
-          if (it !== working) working.recycle()
+      strokes.forEach { st ->
+        if (st.points.size >= 2) {
+          strokePaint.color = st.color.toArgb()
+          strokePaint.strokeWidth = (minDim * st.widthFraction).coerceAtLeast(3f)
+          val path = AndroidPath()
+          path.moveTo(st.points[0].x * w, st.points[0].y * h)
+          for (i in 1 until st.points.size) {
+            path.lineTo(st.points[i].x * w, st.points[i].y * h)
+          }
+          canvas.drawPath(path, strokePaint)
         }
       }
 
-    val dir = File(context.cacheDir, "cardinal_temp").apply { mkdirs() }
-    val outFile = File(dir, "edited_${System.currentTimeMillis()}.jpg")
-    FileOutputStream(outFile).use { out ->
-      finalBmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
+      // Apply crop rectangle
+      val x = (cropLeft * w).roundToInt().coerceIn(0, w - 1)
+      val y = (cropTop * h).roundToInt().coerceIn(0, h - 1)
+      val cw = ((cropRight - cropLeft) * w).roundToInt().coerceIn(1, w - x)
+      val ch = ((cropBottom - cropTop) * h).roundToInt().coerceIn(1, h - y)
+      if (!(x == 0 && y == 0 && cw == w && ch == h)) {
+        val cropped = Bitmap.createBitmap(working, x, y, cw, ch)
+        if (cropped !== working) working.recycle()
+        finalBmp = cropped
+      }
+
+      val dir = File(context.cacheDir, "cardinal_temp").apply { mkdirs() }
+      val outFile = File(dir, "edited_${System.currentTimeMillis()}.jpg")
+      FileOutputStream(outFile).use { out ->
+        finalBmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
+      }
+      FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+    } finally {
+      if (finalBmp !== source && !finalBmp.isRecycled) finalBmp.recycle()
+      if (working !== source && working !== finalBmp && !working.isRecycled) working.recycle()
     }
-    if (finalBmp !== source) finalBmp.recycle()
-    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
   }.getOrNull()

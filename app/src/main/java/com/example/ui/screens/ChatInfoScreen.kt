@@ -69,6 +69,11 @@ import com.example.util.isSavedChat
 import com.example.util.isSupportBotChat
 import kotlinx.coroutines.launch
 
+private val MEMBER_ROW_SINGLE_SHAPE = RoundedCornerShape(12.dp)
+private val MEMBER_ROW_TOP_SHAPE = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)
+private val MEMBER_ROW_BOTTOM_SHAPE = RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp)
+private val MEMBER_ROW_MIDDLE_SHAPE = RoundedCornerShape(0.dp)
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ChatInfoScreen(
@@ -1024,12 +1029,12 @@ fun ChatInfoScreen(
               val isFirst = idx == 0
               val isLast = idx == members.lastIndex && !infoState.isLoadingMoreMembers
               val rowShape =
-                RoundedCornerShape(
-                  topStart = if (isFirst) 12.dp else 0.dp,
-                  topEnd = if (isFirst) 12.dp else 0.dp,
-                  bottomStart = if (isLast) 12.dp else 0.dp,
-                  bottomEnd = if (isLast) 12.dp else 0.dp,
-                )
+                when {
+                  isFirst && isLast -> MEMBER_ROW_SINGLE_SHAPE
+                  isFirst -> MEMBER_ROW_TOP_SHAPE
+                  isLast -> MEMBER_ROW_BOTTOM_SHAPE
+                  else -> MEMBER_ROW_MIDDLE_SHAPE
+                }
               val canModerateMember =
                 member.id != currentUserId &&
                   member.role != "owner" &&

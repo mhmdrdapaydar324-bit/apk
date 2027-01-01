@@ -68,6 +68,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 private const val WEBVIEW_MOBILE_USER_AGENT =
   "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -169,21 +172,40 @@ fun CardinalMediaWebViewDialog(
     }
   }
 
-  DisposableEffect(Unit) {
+  val lifecycleOwner = LocalLifecycleOwner.current
+
+  fun destroyWebViewOnce(wv: WebView?) {
+    if (wv == null) return
+    if (webViewRef === wv) webViewRef = null
+    runCatching {
+      wv.stopLoading()
+      wv.onPause()
+      wv.setDownloadListener(null)
+      wv.webChromeClient = null
+      wv.webViewClient = WebViewClient()
+      wv.loadUrl("about:blank")
+      (wv.parent as? ViewGroup)?.removeView(wv)
+      wv.destroy()
+    }
+  }
+
+  DisposableEffect(lifecycleOwner) {
+    val obs = LifecycleEventObserver { _, event ->
+      val wv = webViewRef ?: return@LifecycleEventObserver
+      when (event) {
+        Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> runCatching { wv.onPause() }
+        Lifecycle.Event.ON_RESUME -> runCatching { wv.onResume() }
+        else -> Unit
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(obs)
     onDispose {
+      lifecycleOwner.lifecycle.removeObserver(obs)
       runCatching { customViewCallback?.onCustomViewHidden() }
       customFullscreenView = null
       customViewCallback = null
       runCatching { CookieManager.getInstance().flush() }
-      webViewRef?.let { wv ->
-        runCatching {
-          wv.stopLoading()
-          wv.setDownloadListener(null)
-          (wv.parent as? ViewGroup)?.removeView(wv)
-          wv.destroy()
-        }
-      }
-      webViewRef = null
+      destroyWebViewOnce(webViewRef)
     }
   }
 
@@ -394,16 +416,8 @@ fun CardinalMediaWebViewDialog(
                   customFullscreenView = null
                   customViewCallback?.onCustomViewHidden()
                   customViewCallback = null
-                  view.stopLoading()
-                  view.onPause()
-                  view.setDownloadListener(null)
-                  view.webChromeClient = null
-                  view.webViewClient = WebViewClient()
-                  view.loadUrl("about:blank")
-                  (view.parent as? ViewGroup)?.removeView(view)
-                  view.destroy()
                 }
-                if (webViewRef === view) webViewRef = null
+                destroyWebViewOnce(view)
               },
             )
 

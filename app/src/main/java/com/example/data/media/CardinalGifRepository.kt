@@ -43,11 +43,15 @@ data class GifItem(
   val durationSec: Int = 0,
   val isVideo: Boolean = false,
   val savedAt: Long = 0L,
+  val thumb: String? = null,
+  val width: Int? = null,
+  val height: Int? = null,
 )
 
 class CardinalGifRepository(context: Context) {
   private val storageFile = File(context.applicationContext.filesDir, "saved_gifs_v2.json")
   private val lock = Any()
+  private val diskWriteLock = Any()
   private val syncMutex = Mutex()
   private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -99,7 +103,15 @@ class CardinalGifRepository(context: Context) {
   fun isGifSaved(url: String): Boolean {
     val cleanUrl = normalizeGifUrl(url)
     if (cleanUrl.isBlank()) return false
-    return _savedGifsFlow.value.any { normalizeGifUrl(it.url) == cleanUrl }
+    return _savedGifsFlow.value.any { it.url == cleanUrl }
+  }
+
+  private fun scheduleWriteSavedToDisk(items: List<GifItem>) {
+    repoScope.launch {
+      synchronized(diskWriteLock) {
+        writeSavedToDisk(items)
+      }
+    }
   }
 
   fun saveGifLocal(item: GifItem): GifItem? {
@@ -121,38 +133,46 @@ class CardinalGifRepository(context: Context) {
         isVideo = inferredVideo,
         savedAt = if (item.savedAt > 0L) item.savedAt else System.currentTimeMillis(),
       )
+    val snapshotToPersist: List<GifItem>
+    val merged: GifItem
     synchronized(lock) {
       ensureDiskHydratedLocked()
       pendingDeletes.remove(cleanUrl)
-      val existing = _savedGifsFlow.value.firstOrNull { normalizeGifUrl(it.url) == cleanUrl }
-      val merged =
-        if (normalized.id == 0L && existing != null && existing.id > 0L) {
-          normalized.copy(id = existing.id)
-        } else {
-          normalized
-        }
+      val currentList = _savedGifsFlow.value
+      val existing = currentList.firstOrNull { it.url == cleanUrl }
+      merged =
+        normalized.copy(
+          id = if (normalized.id == 0L && existing != null && existing.id > 0L) existing.id else normalized.id,
+          thumb = normalized.thumb?.takeIf { it.isNotBlank() } ?: existing?.thumb?.takeIf { it.isNotBlank() },
+          width = normalized.width?.takeIf { it > 0 } ?: existing?.width?.takeIf { it > 0 },
+          height = normalized.height?.takeIf { it > 0 } ?: existing?.height?.takeIf { it > 0 },
+        )
       val updated =
-        (listOf(merged) + _savedGifsFlow.value.filterNot { normalizeGifUrl(it.url) == cleanUrl })
+        (listOf(merged) + currentList.filterNot { it.url == cleanUrl })
           .take(MAX_SAVED_GIFS)
       _savedGifsFlow.value = updated
-      writeSavedToDisk(updated)
-      return merged
+      snapshotToPersist = updated
     }
+    scheduleWriteSavedToDisk(snapshotToPersist)
+    return merged
   }
 
   fun removeSavedGifLocal(url: String): Long? {
     val cleanUrl = normalizeGifUrl(url)
     if (cleanUrl.isBlank()) return null
+    val snapshotToPersist: List<GifItem>
+    val removedId: Long?
     synchronized(lock) {
       ensureDiskHydratedLocked()
       pendingSaves.remove(cleanUrl)
-      val removedId =
-        _savedGifsFlow.value.firstOrNull { normalizeGifUrl(it.url) == cleanUrl }?.id?.takeIf { it > 0L }
-      val updated = _savedGifsFlow.value.filterNot { normalizeGifUrl(it.url) == cleanUrl }
+      val currentList = _savedGifsFlow.value
+      removedId = currentList.firstOrNull { it.url == cleanUrl }?.id?.takeIf { it > 0L }
+      val updated = currentList.filterNot { it.url == cleanUrl }
       _savedGifsFlow.value = updated
-      writeSavedToDisk(updated)
-      return removedId
+      snapshotToPersist = updated
     }
+    scheduleWriteSavedToDisk(snapshotToPersist)
+    return removedId
   }
 
   private fun buildSaveRequest(item: GifItem): SaveGifRequest {
@@ -180,6 +200,9 @@ class CardinalGifRepository(context: Context) {
       mediaSizeBytes = sizeVal,
       durationSec = durVal,
       isVideo = item.isVideo,
+      thumb = item.thumb?.takeIf { it.startsWith("data:image/", ignoreCase = true) },
+      width = item.width?.takeIf { it > 0 },
+      height = item.height?.takeIf { it > 0 },
     )
   }
 
@@ -189,17 +212,30 @@ class CardinalGifRepository(context: Context) {
       is ApiResult.Success -> {
         val serverDto = res.data.gif
         val mapped = serverDto?.toGifItem()
+        var snapshotToPersist: List<GifItem>? = null
         synchronized(lock) {
           ensureDiskHydratedLocked()
           pendingSaves.remove(saved.url)
           if (saved.url in pendingDeletes) return@synchronized
-          val resolvedItem = mapped ?: saved
+          val resolvedItem =
+            if (mapped != null) {
+              mapped.copy(
+                thumb = mapped.thumb?.takeIf { it.isNotBlank() } ?: saved.thumb?.takeIf { it.isNotBlank() },
+                width = mapped.width?.takeIf { it > 0 } ?: saved.width?.takeIf { it > 0 },
+                height = mapped.height?.takeIf { it > 0 } ?: saved.height?.takeIf { it > 0 },
+              )
+            } else {
+              saved
+            }
           val updated =
             (listOf(resolvedItem) +
-                _savedGifsFlow.value.filterNot { normalizeGifUrl(it.url) == resolvedItem.url })
+                _savedGifsFlow.value.filterNot { it.url == resolvedItem.url })
               .take(MAX_SAVED_GIFS)
           _savedGifsFlow.value = updated
-          writeSavedToDisk(updated)
+          snapshotToPersist = updated
+        }
+        snapshotToPersist?.let { items ->
+          synchronized(diskWriteLock) { writeSavedToDisk(items) }
         }
       }
       else -> Unit
@@ -227,33 +263,32 @@ class CardinalGifRepository(context: Context) {
             }
 
             val unsyncedToPush = ArrayList<GifItem>()
+            val finalSnapshot: List<GifItem>
             synchronized(lock) {
               ensureDiskHydratedLocked()
-              val now = System.currentTimeMillis()
               val serverUrls = serverItems.mapTo(HashSet(serverItems.size)) { it.url }
               val localPending = ArrayList<GifItem>()
               val seen = HashSet<String>()
 
-              // Keep in-flight pending saves at the top
+              // Keep in-flight/failed pending saves at the top and retry if missing on server
               for (pending in pendingSaves.values) {
                 val url = normalizeGifUrl(pending.url)
                 if (url.isNotBlank() && url !in pendingDeletes && seen.add(url)) {
-                  localPending.add(pending.copy(url = url))
+                  val normalizedPending = pending.copy(url = url)
+                  localPending.add(normalizedPending)
+                  if (url !in serverUrls) {
+                    unsyncedToPush.add(normalizedPending)
+                  }
                 }
               }
 
               // Keep recently saved local items (id == 0L) that haven't appeared on server yet
               for (local in _savedGifsFlow.value) {
-                val url = normalizeGifUrl(local.url)
+                val url = local.url
                 if (url.isBlank() || url in pendingDeletes) continue
-                if (local.id == 0L && url !in serverUrls) {
-                  if (seen.add(url)) {
-                    val normalizedLocal = local.copy(url = url)
-                    localPending.add(normalizedLocal)
-                    unsyncedToPush.add(normalizedLocal)
-                  } else if (now - local.savedAt < 60_000L && unsyncedToPush.none { it.url == url }) {
-                    unsyncedToPush.add(local.copy(url = url))
-                  }
+                if (local.id == 0L && url !in serverUrls && seen.add(url)) {
+                  localPending.add(local)
+                  unsyncedToPush.add(local)
                 }
               }
 
@@ -265,10 +300,10 @@ class CardinalGifRepository(context: Context) {
                 }
               }
 
-              val finalItems = merged.take(MAX_SAVED_GIFS)
-              _savedGifsFlow.value = finalItems
-              writeSavedToDisk(finalItems)
+              finalSnapshot = merged.take(MAX_SAVED_GIFS)
+              _savedGifsFlow.value = finalSnapshot
             }
+            synchronized(diskWriteLock) { writeSavedToDisk(finalSnapshot) }
 
             // Opportunistically re-push local unsynced items in the background
             for (item in unsyncedToPush.take(6)) {
@@ -334,6 +369,9 @@ class CardinalGifRepository(context: Context) {
       durationSec = effectiveDurationSec,
       isVideo = videoFlag,
       savedAt = System.currentTimeMillis(),
+      thumb = thumb?.takeIf { it.startsWith("data:image/", ignoreCase = true) },
+      width = width?.takeIf { it > 0 },
+      height = height?.takeIf { it > 0 },
     )
   }
 
@@ -359,6 +397,9 @@ class CardinalGifRepository(context: Context) {
             durationSec = obj.optInt("durationSec", 0),
             isVideo = isVid || fmt.lowercase(Locale.ROOT) in VIDEO_EXTENSIONS,
             savedAt = obj.optLong("savedAt", 0L),
+            thumb = obj.optString("thumb", "").takeIf { it.startsWith("data:image/", ignoreCase = true) },
+            width = obj.optInt("width", 0).takeIf { it > 0 },
+            height = obj.optInt("height", 0).takeIf { it > 0 },
           )
         )
       }
@@ -379,6 +420,9 @@ class CardinalGifRepository(context: Context) {
         obj.put("durationSec", item.durationSec)
         obj.put("isVideo", item.isVideo)
         obj.put("savedAt", item.savedAt)
+        item.thumb?.takeIf { it.startsWith("data:image/", ignoreCase = true) }?.let { obj.put("thumb", it) }
+        item.width?.takeIf { it > 0 }?.let { obj.put("width", it) }
+        item.height?.takeIf { it > 0 }?.let { obj.put("height", it) }
         arr.put(obj)
       }
       val parent = storageFile.parentFile

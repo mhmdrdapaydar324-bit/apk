@@ -131,12 +131,15 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import com.example.CardinalApplication
 import com.example.data.local.DownloadPreferences
+import com.example.data.media.BlurredThumbBitmapCache
 import com.example.data.media.DownloadState
 import com.example.data.media.DownloadedFileRecord
 import com.example.data.media.GifItem
+import com.example.data.media.MediaAspectRatioCache
 import com.example.data.media.RecordedVoiceFile
 import com.example.data.media.VoiceRecorderManager
 import com.example.data.media.VoiceStopResult
+import com.example.data.media.computeTelegramMediaBoxSize
 import com.example.data.model.BadgeStatusDto
 import com.example.data.model.CardinalConstants
 import com.example.data.model.ChatDto
@@ -170,6 +173,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -180,6 +184,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 private var secureChatWindowRefCount = 0
@@ -472,38 +477,49 @@ fun ChatDetailScreen(
   val localGifPicker =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
       if (uri != null) {
-        val mime = context.contentResolver.getType(uri).orEmpty()
-        val isVideo = mime.startsWith("video/", ignoreCase = true)
-        if (isVideo) {
-          val durationMs =
-            runCatching {
-              val retriever = MediaMetadataRetriever()
-              try {
-                retriever.setDataSource(context, uri)
-                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-              } finally {
-                runCatching { retriever.release() }
-              }
-            }.getOrDefault(0L)
-          if (durationMs >= 20_000L) {
+        val appContext = context.applicationContext
+        val currentChatTitle = chat?.let { Formatters.chatDisplayTitle(it) }
+        val shouldScrollToBottom = state.searchResults == null
+        scope.launch {
+          val (isVideo, durationMs) =
+            withContext(Dispatchers.IO) {
+              val mime = appContext.contentResolver.getType(uri).orEmpty()
+              val video = mime.startsWith("video/", ignoreCase = true)
+              val dur =
+                if (video) {
+                  runCatching {
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                      retriever.setDataSource(appContext, uri)
+                      retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                    } finally {
+                      runCatching { retriever.release() }
+                    }
+                  }.getOrDefault(0L)
+                } else {
+                  0L
+                }
+              video to dur
+            }
+          if (isVideo && durationMs >= 20_000L) {
             Toast.makeText(
               context,
               "ویدیوی انتخاب‌شده باید کمتر از ۲۰ ثانیه باشد.",
               Toast.LENGTH_SHORT,
             ).show()
-            return@rememberLauncherForActivityResult
+            return@launch
           }
-        }
-        viewModel.enqueueMediaUpload(
-          context = context,
-          uri = uri,
-          caption = null,
-          chatTitle = chat?.let { Formatters.chatDisplayTitle(it) },
-          sendAsFile = false,
-          sendAsGif = isVideo,
-        )
-        if (state.searchResults == null) {
-          scope.launch { listState.scrollToItem(0) }
+          viewModel.enqueueMediaUpload(
+            context = context,
+            uri = uri,
+            caption = null,
+            chatTitle = currentChatTitle,
+            sendAsFile = false,
+            sendAsGif = isVideo,
+          )
+          if (shouldScrollToBottom) {
+            listState.scrollToItem(0)
+          }
         }
       }
     }
@@ -3574,6 +3590,9 @@ fun ChatDetailScreen(
                           sizeBytes = gifMedia.sizeBytes ?: 0L,
                           durationSec = gifMedia.durationSec ?: 0,
                           isVideo = isVidGif,
+                          thumb = BlurredThumbBitmapCache.getRawThumb(safeGifUrl) ?: gifMedia.thumb,
+                          width = gifMedia.width,
+                          height = gifMedia.height,
                         ),
                       scope = scope,
                     )
@@ -5049,6 +5068,67 @@ private fun MessageBubbleItem(
                   vertical = if (isJumboEmoji) 2.dp else 7.dp,
                 )
           ) {
+            val bubbleInnerMaxWidth = (effectiveMaxWidth - 22.dp).coerceAtLeast(180.dp)
+            val isVisualPendingUpload =
+              pendingUpload != null &&
+                (pendingUpload.messageType == "image_link" ||
+                  pendingUpload.messageType == "video_link" ||
+                  pendingUpload.messageType == "gif_link" ||
+                  pendingUpload.isGif)
+            val mediaDto = message.media
+            val isVisualMediaBubble =
+              isVisualPendingUpload ||
+                (mediaDto != null &&
+                  !mediaDto.isAudioOrVoice &&
+                  !mediaDto.type.equals("file", ignoreCase = true))
+            val isAttachmentBubble =
+              !isVisualMediaBubble &&
+                (pendingUpload != null || mediaDto != null)
+            val hasCaptionOrHeader =
+              !message.body.isNullOrBlank() ||
+                message.replyTo != null ||
+                message.forwardedFrom != null ||
+                (showGroupAvatarSlot && isFirstInGroup && message.sender != null)
+
+            val lockedVisualMediaWidth: Dp? =
+              if (isVisualMediaBubble) {
+                val cappedMaxW = bubbleInnerMaxWidth.coerceAtMost(276.dp)
+                if (isVisualPendingUpload) {
+                  cappedMaxW
+                } else {
+                  val safeUrlForRatio =
+                    remember(mediaDto?.url) {
+                      mediaDto?.url?.let { Formatters.resolveMediaUrl(it) ?: it }.orEmpty()
+                    }
+                  val isVidLike =
+                    mediaDto?.type.equals("video", ignoreCase = true) ||
+                      mediaDto?.mime?.lowercase()?.startsWith("video/") == true
+                  val knownRatio =
+                    remember(safeUrlForRatio, mediaDto?.width, mediaDto?.height) {
+                      if (mediaDto != null && safeUrlForRatio.isNotBlank()) {
+                        MediaAspectRatioCache.resolveMemoryOnlyRatio(
+                          url = safeUrlForRatio,
+                          media = mediaDto,
+                        )
+                      } else null
+                    }
+                  computeTelegramMediaBoxSize(
+                    aspectRatio = knownRatio,
+                    maxWidth = cappedMaxW,
+                    maxHeight = 320.dp,
+                    minWidth = if (isVidLike || mediaDto?.isGifMedia == true) 156.dp else 144.dp,
+                    minHeight = 112.dp,
+                    defaultRatio = 4f / 3f,
+                    hasCaptionOrHeader = hasCaptionOrHeader,
+                  ).width
+                }
+              } else {
+                null
+              }
+            val isVoiceOrHasAttachmentCaption =
+              isAttachmentBubble &&
+                (hasCaptionOrHeader || mediaDto?.isAudioOrVoice == true || pendingUpload?.isVoice == true)
+
             val hasFullWidthChild =
               pendingUpload != null ||
                 message.media != null ||
@@ -5062,8 +5142,14 @@ private fun MessageBubbleItem(
                 !hasFullWidthChild
             Column(
               modifier =
-                Modifier.widthIn(min = 48.dp, max = effectiveMaxWidth)
-                  .then(if (useIntrinsicReplyWidth) Modifier.width(IntrinsicSize.Max) else Modifier)
+                when {
+                  lockedVisualMediaWidth != null -> Modifier.width(lockedVisualMediaWidth)
+                  isVoiceOrHasAttachmentCaption -> Modifier.width(bubbleInnerMaxWidth.coerceAtMost(284.dp))
+                  isAttachmentBubble -> Modifier.widthIn(min = 224.dp, max = bubbleInnerMaxWidth.coerceAtMost(292.dp))
+                  else ->
+                    Modifier.widthIn(min = 48.dp, max = effectiveMaxWidth)
+                      .then(if (useIntrinsicReplyWidth) Modifier.width(IntrinsicSize.Max) else Modifier)
+                }
             ) {
             if (showGroupAvatarSlot && isFirstInGroup && message.sender != null && !isJumboEmoji) {
               val senderColor =
@@ -5278,6 +5364,8 @@ private fun MessageBubbleItem(
                 isGifSavedOverride = isGifSavedOverride,
                 downloadPrefsOverride = downloadPrefsOverride,
                 useHoistedState = true,
+                forcedWidth = lockedVisualMediaWidth,
+                hasCaptionOrHeader = hasCaptionOrHeader,
                 modifier =
                   Modifier.padding(bottom = if (!message.body.isNullOrBlank()) 6.dp else 2.dp),
               )

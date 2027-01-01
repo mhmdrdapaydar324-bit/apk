@@ -215,25 +215,32 @@ class CardinalRepository(context: Context) {
     chatDao
       .observeChats(ownerUserId)
       .distinctUntilChanged { old, new ->
-        old.size == new.size &&
-          old.zip(new).all { (a, b) ->
-            a.chatId == b.chatId && a.sortTimestamp == b.sortTimestamp && a.chatJson == b.chatJson
+        if (old.size != new.size) return@distinctUntilChanged false
+        for (i in old.indices) {
+          val a = old[i]
+          val b = new[i]
+          if (a.chatId != b.chatId || a.sortTimestamp != b.sortTimestamp || a.chatJson != b.chatJson) {
+            return@distinctUntilChanged false
           }
+        }
+        true
       }
       .map { entities ->
         entities
           .mapNotNull { decodeChatCached(it.chatId, it.chatJson) }
           .filterNot { it.type == "private" && it.lastMessage == null }
           .distinctBy { it.id }
+          .map { chat ->
+            val pinnedMs = if (chat.isPinned) Formatters.parseIsoMillis(chat.pinnedAt) ?: 0L else 0L
+            val lastMs = Formatters.parseIsoMillis(chat.lastMessageAt ?: chat.createdAt) ?: 0L
+            Triple(chat, pinnedMs, lastMs)
+          }
           .sortedWith(
-            compareByDescending<ChatDto> { it.isPinned }
-              .thenByDescending {
-                if (it.isPinned) Formatters.parseIsoMillis(it.pinnedAt) ?: 0L else 0L
-              }
-              .thenByDescending {
-                Formatters.parseIsoMillis(it.lastMessageAt ?: it.createdAt) ?: 0L
-              }
+            compareByDescending<Triple<ChatDto, Long, Long>> { it.first.isPinned }
+              .thenByDescending { it.second }
+              .thenByDescending { it.third }
           )
+          .map { it.first }
       }
       .distinctUntilChanged()
       .flowOn(Dispatchers.Default)
@@ -1179,7 +1186,12 @@ class CardinalRepository(context: Context) {
           }
           return freshRes
         } else {
-          val toUpsert = data.updatedMessages + data.messages
+          val toUpsert =
+            when {
+              data.updatedMessages.isEmpty() -> data.messages
+              data.messages.isEmpty() -> data.updatedMessages
+              else -> data.updatedMessages + data.messages
+            }
           if (toUpsert.isNotEmpty()) {
             cacheMessages(uid, chatId, toUpsert)
           }
@@ -1893,8 +1905,20 @@ class CardinalRepository(context: Context) {
     api.deleteAnimeBookmark(bookmarkId)
   }
 
-  // ==================== v4.8.5 Lightweight Micro-Thumbnail Fetcher ====================
+  // ==================== v4.8.5 / v4.8.6 Lightweight Micro-Thumbnail Fetcher ====================
 
   suspend fun fetchMediaMicroThumb(msgId: Long): ApiResult<MediaThumbResponseDto> =
     safeCall { api.getMediaThumb(msgId = msgId, format = "json") }
+
+  suspend fun saveMediaMicroThumb(
+    msgId: Long,
+    thumb: String?,
+    width: Int?,
+    height: Int?,
+  ): ApiResult<MediaThumbResponseDto> =
+    safeCall {
+      api.saveMediaThumb(
+        SaveMediaThumbRequest(msgId = msgId, thumb = thumb, width = width, height = height)
+      )
+    }
 }

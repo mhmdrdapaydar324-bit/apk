@@ -392,6 +392,14 @@ fun ScheduledMessagesSheet(
   }
 }
 
+private val scheduleUtcIsoFormatter =
+  object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat =
+      SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+        timeZone = java.util.TimeZone.getTimeZone("UTC")
+      }
+  }
+
 @Composable
 fun ScheduleTimePickerDialog(
   onConfirmIso: (String) -> Unit,
@@ -417,10 +425,7 @@ fun ScheduleTimePickerDialog(
         options.forEach { (label, offsetMs) ->
           Surface(
             onClick = {
-              val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
-                timeZone = java.util.TimeZone.getTimeZone("UTC")
-              }
-              onConfirmIso(fmt.format(Date(System.currentTimeMillis() + offsetMs)))
+              onConfirmIso(scheduleUtcIsoFormatter.get()!!.format(Date(System.currentTimeMillis() + offsetMs)))
               onDismiss()
             },
             shape = RoundedCornerShape(10.dp),

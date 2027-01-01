@@ -120,6 +120,11 @@ class CardinalApplication : Application(), ImageLoaderFactory {
     CardinalGifRepository(this)
   }
 
+  val hushyarAiRepository: com.example.ai.data.repository.HushyarAiRepository by
+    lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+      com.example.ai.data.repository.HushyarAiRepository(this, appScope)
+    }
+
   private val _callOverlayNeededFlow = MutableStateFlow(false)
   val callOverlayNeededFlow: StateFlow<Boolean> = _callOverlayNeededFlow.asStateFlow()
 
@@ -220,6 +225,7 @@ class CardinalApplication : Application(), ImageLoaderFactory {
       trimDataUriBitmapCache(aggressive = true)
       BlurredThumbBitmapCache.trim(aggressive = true)
       trimRichTextCaches(aggressive = true)
+      com.example.data.anime.OnDeviceAnimeEngine.trimMemoryCaches(aggressive = true)
       if (::repository.isInitialized) repository.trimMemoryCaches(aggressive = true)
       runCatching { Coil.imageLoader(this).memoryCache?.trimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) }
     } else {
@@ -241,6 +247,7 @@ class CardinalApplication : Application(), ImageLoaderFactory {
         clearWallpaperPatternCache()
         clearAvatarRingBitmapCache()
         trimRichTextCaches(aggressive = true)
+        com.example.data.anime.OnDeviceAnimeEngine.trimMemoryCaches(aggressive = true)
         if (::repository.isInitialized) repository.trimMemoryCaches(aggressive = true)
         runCatching { Coil.imageLoader(this).memoryCache?.clear() }
       }
@@ -251,6 +258,7 @@ class CardinalApplication : Application(), ImageLoaderFactory {
         BlurredThumbBitmapCache.trim(aggressive = false)
         clearAvatarRingBitmapCache()
         trimRichTextCaches(aggressive = false)
+        com.example.data.anime.OnDeviceAnimeEngine.trimMemoryCaches(aggressive = false)
         if (::repository.isInitialized) repository.trimMemoryCaches(aggressive = false)
       }
       // UI_HIDDEN and RUNNING_MODERATE: keep caches so returning to the app is instant.
@@ -264,6 +272,7 @@ class CardinalApplication : Application(), ImageLoaderFactory {
     clearWallpaperPatternCache()
     clearAvatarRingBitmapCache()
     trimRichTextCaches(aggressive = true)
+    com.example.data.anime.OnDeviceAnimeEngine.trimMemoryCaches(aggressive = true)
     if (::repository.isInitialized) repository.trimMemoryCaches(aggressive = true)
     runCatching { Coil.imageLoader(this).memoryCache?.clear() }
   }

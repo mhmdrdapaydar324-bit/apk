@@ -186,6 +186,21 @@ object NetworkModule {
       .addLast(KotlinJsonAdapterFactory())
       .build()
 
+  private const val MAX_ERROR_BODY_BYTES = 65_536L
+
+  private val ERROR_LEAK_INDICATORS = listOf(
+    "/home/",
+    ".php",
+    "SQLSTATE",
+    "PDOException",
+    "Fatal error",
+    "Stack trace",
+    "Uncaught Exception",
+    "Warning:",
+    "Notice:",
+    "Deprecated:",
+  )
+
   private val errorEnvelopeAdapter by lazy {
     val type = Types.newParameterizedType(ApiEnvelope::class.java, Any::class.java)
     moshi.adapter<ApiEnvelope<Any>>(type)
@@ -285,7 +300,15 @@ object NetworkModule {
       )
     }
 
-    val rawError = response.errorBody()?.string()
+    val rawError =
+      runCatching {
+        response.errorBody()?.use { errBody ->
+          val src = errBody.source()
+          src.request(MAX_ERROR_BODY_BYTES)
+          val bytes = src.buffer.snapshot(minOf(src.buffer.size, MAX_ERROR_BODY_BYTES).toInt())
+          bytes.utf8()
+        }
+      }.getOrNull()
     if (!rawError.isNullOrBlank()) {
       try {
         val parsed = errorEnvelopeAdapter.fromJson(rawError)
@@ -326,19 +349,7 @@ object NetworkModule {
     }
     val trimmed = raw?.trim().orEmpty()
     if (trimmed.isEmpty()) return defaultMessageForCode(httpCode)
-    val leakIndicators = listOf(
-      "/home/",
-      ".php",
-      "SQLSTATE",
-      "PDOException",
-      "Fatal error",
-      "Stack trace",
-      "Uncaught Exception",
-      "Warning:",
-      "Notice:",
-      "Deprecated:",
-    )
-    if (leakIndicators.any { trimmed.contains(it, ignoreCase = true) }) {
+    if (ERROR_LEAK_INDICATORS.any { trimmed.contains(it, ignoreCase = true) }) {
       return if (httpCode in 500..599) {
         "خطای موقت در سرور کاردینال رخ داد."
       } else {

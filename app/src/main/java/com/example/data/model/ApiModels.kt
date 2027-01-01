@@ -1080,6 +1080,14 @@ data class MediaThumbResponseDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class SaveMediaThumbRequest(
+  @Json(name = "msg_id") val msgId: Long,
+  val thumb: String? = null,
+  val width: Int? = null,
+  val height: Int? = null,
+)
+
+@JsonClass(generateAdapter = true)
 data class ClearHistoryRequest(@Json(name = "for_both") val forBoth: Boolean = false)
 
 @JsonClass(generateAdapter = true)
@@ -1337,6 +1345,9 @@ data class SavedGifDto(
   @Json(name = "media_size_bytes") val mediaSizeBytes: Long? = null,
   @Json(name = "duration_sec") val durationSec: Double? = null,
   @Json(name = "is_video") val isVideo: Boolean? = null,
+  val thumb: String? = null,
+  val width: Int? = null,
+  val height: Int? = null,
   @Json(name = "created_at") val createdAt: String? = null,
 ) {
   val effectiveUrl: String
@@ -1393,6 +1404,9 @@ data class SaveGifRequest(
   @Json(name = "media_size_bytes") val mediaSizeBytes: Long? = null,
   @Json(name = "duration_sec") val durationSec: Double? = null,
   @Json(name = "is_video") val isVideo: Boolean = false,
+  val thumb: String? = null,
+  val width: Int? = null,
+  val height: Int? = null,
 )
 
 @JsonClass(generateAdapter = true)

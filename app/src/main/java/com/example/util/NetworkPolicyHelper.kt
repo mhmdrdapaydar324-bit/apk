@@ -24,10 +24,11 @@ object NetworkPolicyHelper {
   private val registerLock = Any()
   @Volatile private var isCallbackRegistered = false
   private val _networkTypeFlow = MutableStateFlow(CardinalNetworkType.OFFLINE)
+  private val networkTypeReadOnlyFlow: StateFlow<CardinalNetworkType> = _networkTypeFlow.asStateFlow()
 
   fun networkTypeFlow(context: Context): StateFlow<CardinalNetworkType> {
     ensureCallbackRegistered(context.applicationContext)
-    return _networkTypeFlow.asStateFlow()
+    return networkTypeReadOnlyFlow
   }
 
   private fun ensureCallbackRegistered(appContext: Context) {

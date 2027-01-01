@@ -6,6 +6,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.UserDto
 import com.example.data.remote.NetworkModule
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -62,6 +63,8 @@ class SessionPreferences(private val context: Context) {
   @Volatile private var syncCursorHydrated: Boolean = false
   @Volatile private var lastCursorPersistMs: Long = 0L
   @Volatile private var cursorDirty: Boolean = false
+  private val cursorLock = Any()
+  private val sessionGeneration = AtomicLong(0L)
 
   private val userAdapter = NetworkModule.moshi.adapter(UserDto::class.java)
 
@@ -255,29 +258,40 @@ class SessionPreferences(private val context: Context) {
 
   suspend fun updateSyncCursor(latestMessageId: Long, syncTime: String?) {
     ensureSyncCursorHydrated()
-    var messageIdAdvanced = false
-    if (latestMessageId > cachedSinceMessageId) {
-      cachedSinceMessageId = latestMessageId
-      messageIdAdvanced = true
-      cursorDirty = true
-    }
-    if (!syncTime.isNullOrBlank() && cachedSinceEditedAt != syncTime) {
-      cachedSinceEditedAt = syncTime
-      cursorDirty = true
-    }
-    val now = android.os.SystemClock.elapsedRealtime()
-    if (cursorDirty && (messageIdAdvanced || now - lastCursorPersistMs >= 30_000L)) {
+    val shouldFlush =
+      synchronized(cursorLock) {
+        var messageIdAdvanced = false
+        if (latestMessageId > cachedSinceMessageId) {
+          cachedSinceMessageId = latestMessageId
+          messageIdAdvanced = true
+          cursorDirty = true
+        }
+        if (!syncTime.isNullOrBlank() && cachedSinceEditedAt != syncTime) {
+          cachedSinceEditedAt = syncTime
+          cursorDirty = true
+        }
+        val now = android.os.SystemClock.elapsedRealtime()
+        cursorDirty && (messageIdAdvanced || now - lastCursorPersistMs >= 30_000L)
+      }
+    if (shouldFlush) {
       flushSyncCursor()
     }
   }
 
   suspend fun flushSyncCursor() {
-    if (!syncCursorHydrated || !cursorDirty) return
-    val idToSave = cachedSinceMessageId
-    val editedToSave = cachedSinceEditedAt
-    cursorDirty = false
-    lastCursorPersistMs = android.os.SystemClock.elapsedRealtime()
+    val gen: Long
+    val idToSave: Long
+    val editedToSave: String?
+    synchronized(cursorLock) {
+      if (!syncCursorHydrated || !cursorDirty) return
+      gen = sessionGeneration.get()
+      idToSave = cachedSinceMessageId
+      editedToSave = cachedSinceEditedAt
+      cursorDirty = false
+      lastCursorPersistMs = android.os.SystemClock.elapsedRealtime()
+    }
     context.dataStore.edit { prefs ->
+      if (sessionGeneration.get() != gen) return@edit
       val current = prefs[sinceMessageIdKey] ?: 0L
       if (idToSave > current) {
         prefs[sinceMessageIdKey] = idToSave
@@ -437,13 +451,16 @@ class SessionPreferences(private val context: Context) {
     }
 
   suspend fun clearSession() {
-    cachedToken = null
-    cachedUserId = null
-    cachedSinceMessageId = 0L
-    cachedSinceEditedAt = null
-    syncCursorHydrated = false
-    cursorDirty = false
-    lastCursorPersistMs = 0L
+    synchronized(cursorLock) {
+      sessionGeneration.incrementAndGet()
+      cachedToken = null
+      cachedUserId = null
+      cachedSinceMessageId = 0L
+      cachedSinceEditedAt = null
+      syncCursorHydrated = false
+      cursorDirty = false
+      lastCursorPersistMs = 0L
+    }
     context.dataStore.edit { prefs ->
       val savedTheme = prefs[themeModeKey]
       val savedWallpaper = prefs[wallpaperKey]

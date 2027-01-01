@@ -25,22 +25,28 @@ data class MediaBoxSize(val width: Dp, val height: Dp)
  */
 fun computeTelegramMediaBoxSize(
   aspectRatio: Float?,
-  maxWidth: Dp = 256.dp,
+  maxWidth: Dp = 264.dp,
   maxHeight: Dp = 320.dp,
-  minWidth: Dp = 128.dp,
-  minHeight: Dp = 104.dp,
+  minWidth: Dp = 144.dp,
+  minHeight: Dp = 112.dp,
   defaultRatio: Float = 4f / 3f,
+  hasCaptionOrHeader: Boolean = false,
 ): MediaBoxSize {
+  val effectiveMinW =
+    if (hasCaptionOrHeader) maxOf(minWidth, 224.dp).coerceAtMost(maxWidth)
+    else minWidth.coerceAtMost(maxWidth)
   val rawRatio = (aspectRatio?.takeIf { it.isFinite() && it > 0.05f } ?: defaultRatio)
-  val clampedRatio = rawRatio.coerceIn(0.45f, 2.35f)
+  // Prevent ultra-tall portrait photos from collapsing narrower than caption width
+  val minAllowedRatio = if (hasCaptionOrHeader) 0.68f else 0.50f
+  val clampedRatio = rawRatio.coerceIn(minAllowedRatio, 2.30f)
   var w = maxWidth
   var h = w / clampedRatio
   if (h > maxHeight) {
     h = maxHeight
     w = h * clampedRatio
   }
-  if (w < minWidth) {
-    w = minWidth
+  if (w < effectiveMinW) {
+    w = effectiveMinW
     h = (w / clampedRatio).coerceAtMost(maxHeight)
   }
   if (h < minHeight) {
@@ -91,6 +97,22 @@ object MediaAspectRatioCache {
     if (url.isNullOrBlank()) return null
     val key = normalizeKey(url)
     return ratios[key] ?: ratios[url.trim()]
+  }
+
+  /** Pure O(1) in-memory aspect ratio lookup safe for frame-0 Compose layout and LazyColumn scroll. */
+  fun resolveMemoryOnlyRatio(
+    url: String,
+    media: MediaDto,
+  ): Float? {
+    media.declaredAspectRatio?.let { declared ->
+      val clamped = declared.coerceIn(0.2f, 5f)
+      val raw = url.trim()
+      if (raw.isNotEmpty() && ratios[raw] != clamped) {
+        put(raw, declared)
+      }
+      return declared
+    }
+    return get(url)
   }
 
   fun resolveSyncRatio(

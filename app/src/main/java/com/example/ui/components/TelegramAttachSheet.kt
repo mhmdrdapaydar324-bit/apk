@@ -437,6 +437,19 @@ fun TelegramStyleAttachSheet(
                       if (ultraLite) with(density) { 100.dp.roundToPx() }.coerceIn(110, 150)
                       else with(density) { 140.dp.roundToPx() }.coerceIn(180, 280)
                     }
+                  val selectedIndexByUri =
+                    remember(selectedGalleryUris) {
+                      if (selectedGalleryUris.isEmpty()) emptyMap()
+                      else HashMap<Uri, Int>(selectedGalleryUris.size * 2).apply {
+                        selectedGalleryUris.forEachIndexed { idx, uri -> put(uri, idx) }
+                      }
+                    }
+                  val galleryTileShape = remember { RoundedCornerShape(8.dp) }
+                  val videoBadgeShape = remember { RoundedCornerShape(6.dp) }
+                  val tilePlaceholderBg =
+                    remember(extColors.isDark) {
+                      if (extColors.isDark) Color(0xFF1F2633) else Color(0xFFEDF1F5)
+                    }
                   LazyVerticalGrid(
                     state = galleryGridState,
                     columns = GridCells.Fixed(3),
@@ -455,7 +468,7 @@ fun TelegramStyleAttachSheet(
                       Box(
                         modifier =
                           Modifier.aspectRatio(1f)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(galleryTileShape)
                             .background(camBrush)
                             .clickable {
                               val granted =
@@ -554,14 +567,14 @@ fun TelegramStyleAttachSheet(
                       key = { it.id },
                       contentType = { if (it.isVideo) "vid" else "img" },
                     ) { item ->
-                      val selIdx = selectedGalleryUris.indexOf(item.uri)
+                      val selIdx = selectedIndexByUri[item.uri] ?: -1
                       val isSelected = selIdx >= 0
                       val tileScale = if (isSelected) 0.94f else 1f
                       Box(
                         modifier =
                           Modifier.aspectRatio(1f)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (extColors.isDark) Color(0xFF1F2633) else Color(0xFFEDF1F5))
+                            .clip(galleryTileShape)
+                            .background(tilePlaceholderBg)
                             .clickable {
                               selectedGalleryUris =
                                 if (isSelected) {
@@ -606,7 +619,7 @@ fun TelegramStyleAttachSheet(
                           Box(
                             modifier =
                               Modifier.fillMaxSize()
-                                .border(2.5.dp, extColors.accent, RoundedCornerShape(8.dp))
+                                .border(2.5.dp, extColors.accent, galleryTileShape)
                           )
                         }
 
@@ -615,7 +628,7 @@ fun TelegramStyleAttachSheet(
                             modifier =
                               Modifier.align(Alignment.BottomStart)
                                 .padding(4.dp)
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(videoBadgeShape)
                                 .background(Color.Black.copy(alpha = 0.62f))
                                 .padding(horizontal = 5.dp, vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,

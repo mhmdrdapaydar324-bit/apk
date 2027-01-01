@@ -583,7 +583,7 @@ class ChatViewModel(
           return@launch
         }
 
-        if (needsLargeJump && preCursor != null) {
+        if (needsLargeJump) {
           val detailRes = repo.getChatDetail(targetChatId, membersLimit = 1)
           val loadedChat = if (detailRes is ApiResult.Success) detailRes.data.chat else cachedChat
           if (loadedChat != null) {
@@ -1345,10 +1345,15 @@ class ChatViewModel(
     }
   }
 
-  private fun nowUtcIso(): String =
-    SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
-      .apply { timeZone = TimeZone.getTimeZone("UTC") }
-      .format(Date())
+  private val utcIsoFormat =
+    object : ThreadLocal<SimpleDateFormat>() {
+      override fun initialValue(): SimpleDateFormat =
+        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+          timeZone = TimeZone.getTimeZone("UTC")
+        }
+    }
+
+  private fun nowUtcIso(): String = utcIsoFormat.get()!!.format(Date())
 
   fun sendMediaLink(
     mediaUrl: String,
@@ -1414,7 +1419,9 @@ class ChatViewModel(
           mediaSizeBytes = gif.sizeBytes.takeIf { it > 0L },
           isGif = true,
           durationSec = gif.durationSec.takeIf { it > 0 },
-          mediaThumb = BlurredThumbBitmapCache.getRawThumb(cleanUrl),
+          mediaThumb = gif.thumb?.takeIf { it.isNotBlank() } ?: BlurredThumbBitmapCache.getRawThumb(cleanUrl),
+          mediaWidth = gif.width?.takeIf { it > 0 },
+          mediaHeight = gif.height?.takeIf { it > 0 },
           replyToId = _uiState.value.replyTo?.id,
           isSilent = isSilent,
           clientMsgId = nextClientMsgId(),
@@ -1671,113 +1678,128 @@ class ChatViewModel(
       )
     }
 
-    uris.forEachIndexed { index, uri ->
-      val info = app.pomfUploadService.inspectUri(context.applicationContext, uri)
-      if (info.validation is PomfValidationResult.Rejected) {
-        _uiState.update { it.copy(errorMessage = info.validation.message) }
-        return@forEachIndexed
-      }
-      val capForItem = if (index == 0) cleanCaption else null
-      val isImageGifFile =
-        !sendAsFile &&
-          (info.extension.equals("gif", ignoreCase = true) ||
-            info.mimeType?.equals("image/gif", ignoreCase = true) == true)
-      val isVideoItem =
-        info.mimeType?.startsWith("video/", ignoreCase = true) == true ||
-          info.extension.lowercase(Locale.ROOT) in setOf("mp4", "webm", "mov", "m4v", "mkv")
-      val videoDurationMs =
-        if (!sendAsFile && sendAsGif && isVideoItem) {
-          runCatching {
-            val retriever = MediaMetadataRetriever()
-            try {
-              retriever.setDataSource(context.applicationContext, uri)
-              retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-            } finally {
-              runCatching { retriever.release() }
+    val appContext = context.applicationContext
+    viewModelScope.launch {
+      uris.forEachIndexed { index, uri ->
+        val prepared =
+          withContext(Dispatchers.IO) {
+            val info = app.pomfUploadService.inspectUri(appContext, uri)
+            if (info.validation is PomfValidationResult.Rejected) {
+              return@withContext info to 0L
             }
-          }.getOrDefault(0L)
-        } else {
-          0L
-        }
-      val isVideoAsGif = !sendAsFile && sendAsGif && isVideoItem && videoDurationMs in 1L..19_999L
-      val gifDurationSec =
-        if (isVideoAsGif) ((videoDurationMs + 500L) / 1000L).toInt().coerceAtLeast(1) else null
-      val isGifFlag = !sendAsFile && (isImageGifFile || isVideoAsGif)
-      val msgType =
-        when {
-          sendAsFile -> "file_link"
-          isGifFlag -> "gif_link"
-          else -> resolveMessageTypeFromExtension(info.extension, isVoice = false)
-        }
-      val mediaKind =
-        when {
-          sendAsFile -> "file"
-          isVideoAsGif -> "video"
-          else -> mediaKindFromMessageType(msgType)
-        }
-      val tempId = pendingIdCounter.getAndDecrement()
-      val uploadState =
-        PendingMediaUploadState(
-          tempMessageId = tempId,
-          chatId = currentChatId,
-          progress = 0.02f,
-          localUri = uri,
-          filename = info.displayName,
-          sizeBytes = info.sizeBytes,
-          messageType = msgType,
-          mimeType = info.mimeType,
-          extension = info.extension,
-          caption = capForItem,
-          replyToId = if (index == 0) replyTarget?.id else null,
-          isSilent = isSilent,
-          isVoice = false,
-          sendAsFile = sendAsFile,
-          sendAsGif = isVideoAsGif,
-          isGif = isGifFlag,
-          durationSec = gifDurationSec,
-        )
-      val pendingMsg =
-        MessageDto(
-          id = tempId,
-          chatId = currentChatId,
-          messageType = msgType,
-          body = capForItem,
-          replyToId = uploadState.replyToId,
-          replyTo =
-            if (index == 0) {
-              replyTarget?.let {
-                ReplyPreviewDto(
-                  id = it.id,
-                  senderId = it.senderId,
-                  senderName = it.sender?.fullName,
-                  messageType = it.messageType,
-                  body = it.body,
-                )
+            val isVideoItem =
+              info.mimeType?.startsWith("video/", ignoreCase = true) == true ||
+                info.extension.lowercase(Locale.ROOT) in setOf("mp4", "webm", "mov", "m4v", "mkv")
+            val durationMs =
+              if (!sendAsFile && sendAsGif && isVideoItem) {
+                runCatching {
+                  val retriever = MediaMetadataRetriever()
+                  try {
+                    retriever.setDataSource(appContext, uri)
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                  } finally {
+                    runCatching { retriever.release() }
+                  }
+                }.getOrDefault(0L)
+              } else {
+                0L
               }
-            } else null,
-          media =
-            MediaDto(
-              url = uri.toString(),
-              type = mediaKind,
-              format = info.extension.ifBlank { null },
-              mime = info.mimeType,
-              sizeBytes = info.sizeBytes.takeIf { it > 0L },
-              filename = info.displayName,
-              blurByDefault = false,
-              isGif = isGifFlag,
-              durationSec = gifDurationSec,
-            ),
-          isMine = true,
-          isSilent = isSilent,
-          deliveryStatus = "sending",
-          createdAt = nowUtcIso(),
-        )
-      _pendingMediaUploadsFlow.update { it + (tempId to uploadState) }
-      pendingMessagesFlow.update { listOf(pendingMsg) + it }
-      if (!cacheObserverStarted) {
-        _uiState.update { it.copy(messages = listOf(pendingMsg) + it.messages) }
+            info to durationMs
+          }
+        val info = prepared.first
+        val videoDurationMs = prepared.second
+        if (info.validation is PomfValidationResult.Rejected) {
+          _uiState.update { it.copy(errorMessage = info.validation.message) }
+          return@forEachIndexed
+        }
+        val capForItem = if (index == 0) cleanCaption else null
+        val isImageGifFile =
+          !sendAsFile &&
+            (info.extension.equals("gif", ignoreCase = true) ||
+              info.mimeType?.equals("image/gif", ignoreCase = true) == true)
+        val isVideoItem =
+          info.mimeType?.startsWith("video/", ignoreCase = true) == true ||
+            info.extension.lowercase(Locale.ROOT) in setOf("mp4", "webm", "mov", "m4v", "mkv")
+        val isVideoAsGif = !sendAsFile && sendAsGif && isVideoItem && videoDurationMs in 1L..19_999L
+        val gifDurationSec =
+          if (isVideoAsGif) ((videoDurationMs + 500L) / 1000L).toInt().coerceAtLeast(1) else null
+        val isGifFlag = !sendAsFile && (isImageGifFile || isVideoAsGif)
+        val msgType =
+          when {
+            sendAsFile -> "file_link"
+            isGifFlag -> "gif_link"
+            else -> resolveMessageTypeFromExtension(info.extension, isVoice = false)
+          }
+        val mediaKind =
+          when {
+            sendAsFile -> "file"
+            isVideoAsGif -> "video"
+            else -> mediaKindFromMessageType(msgType)
+          }
+        val tempId = pendingIdCounter.getAndDecrement()
+        val uploadState =
+          PendingMediaUploadState(
+            tempMessageId = tempId,
+            chatId = currentChatId,
+            progress = 0.02f,
+            localUri = uri,
+            filename = info.displayName,
+            sizeBytes = info.sizeBytes,
+            messageType = msgType,
+            mimeType = info.mimeType,
+            extension = info.extension,
+            caption = capForItem,
+            replyToId = if (index == 0) replyTarget?.id else null,
+            isSilent = isSilent,
+            isVoice = false,
+            sendAsFile = sendAsFile,
+            sendAsGif = isVideoAsGif,
+            isGif = isGifFlag,
+            durationSec = gifDurationSec,
+          )
+        val pendingMsg =
+          MessageDto(
+            id = tempId,
+            chatId = currentChatId,
+            messageType = msgType,
+            body = capForItem,
+            replyToId = uploadState.replyToId,
+            replyTo =
+              if (index == 0) {
+                replyTarget?.let {
+                  ReplyPreviewDto(
+                    id = it.id,
+                    senderId = it.senderId,
+                    senderName = it.sender?.fullName,
+                    messageType = it.messageType,
+                    body = it.body,
+                  )
+                }
+              } else null,
+            media =
+              MediaDto(
+                url = uri.toString(),
+                type = mediaKind,
+                format = info.extension.ifBlank { null },
+                mime = info.mimeType,
+                sizeBytes = info.sizeBytes.takeIf { it > 0L },
+                filename = info.displayName,
+                blurByDefault = false,
+                isGif = isGifFlag,
+                durationSec = gifDurationSec,
+              ),
+            isMine = true,
+            isSilent = isSilent,
+            deliveryStatus = "sending",
+            createdAt = nowUtcIso(),
+          )
+        _pendingMediaUploadsFlow.update { it + (tempId to uploadState) }
+        pendingMessagesFlow.update { listOf(pendingMsg) + it }
+        if (!cacheObserverStarted) {
+          _uiState.update { it.copy(messages = listOf(pendingMsg) + it.messages) }
+        }
+        launchMediaUploadJob(appContext, uploadState, chatTitle)
       }
-      launchMediaUploadJob(context.applicationContext, uploadState, chatTitle)
     }
   }
 
@@ -1872,11 +1894,15 @@ class ChatViewModel(
           uploadSemaphore.withPermit {
             val previewMetaDeferred =
               if (!uploadState.isVoice && !uploadState.sendAsFile && uploadState.localUri != null) {
+                val extLow = uploadState.extension.lowercase(Locale.US)
+                val mimeLow = uploadState.mimeType?.lowercase(Locale.US).orEmpty()
+                val isClassicImageGif = mimeLow == "image/gif" || extLow == "gif"
                 val isVideoPreview =
-                  uploadState.mimeType?.startsWith("video/", ignoreCase = true) == true ||
-                    uploadState.sendAsGif ||
-                    uploadState.messageType.equals("video_link", ignoreCase = true) ||
-                    uploadState.extension.lowercase(Locale.US) in setOf("mp4", "webm", "mov", "mkv", "m4v")
+                  !isClassicImageGif &&
+                    (mimeLow.startsWith("video/") ||
+                      uploadState.messageType.equals("video_link", ignoreCase = true) ||
+                      extLow in setOf("mp4", "webm", "mov", "mkv", "m4v", "3gp") ||
+                      (uploadState.sendAsGif && !mimeLow.startsWith("image/")))
                 async(Dispatchers.IO) {
                   MediaThumbnailGenerator.extractFromUri(
                     context = appContext,
@@ -1929,11 +1955,15 @@ class ChatViewModel(
                     uploadState.isGif -> "gif_link"
                     else -> uploadResult.messageType
                   }
+                val extLowFinal = uploadState.extension.lowercase(Locale.US)
+                val mimeLowFinal = (uploadResult.mimeType ?: uploadState.mimeType).orEmpty().lowercase(Locale.US)
+                val isClassicGifFinal = mimeLowFinal == "image/gif" || extLowFinal == "gif"
                 val isVideoGif =
                   uploadState.isGif &&
-                    (uploadState.sendAsGif ||
-                      uploadState.mimeType?.startsWith("video/", ignoreCase = true) == true ||
-                      uploadResult.mimeType?.startsWith("video/", ignoreCase = true) == true)
+                    !isClassicGifFinal &&
+                    (mimeLowFinal.startsWith("video/") ||
+                      extLowFinal in setOf("mp4", "webm", "mov", "mkv", "m4v", "3gp") ||
+                      (uploadState.sendAsGif && !mimeLowFinal.startsWith("image/")))
                 val finalMediaType =
                   when {
                     uploadState.sendAsFile -> "file"
@@ -1974,6 +2004,9 @@ class ChatViewModel(
                             sizeBytes = uploadResult.sizeBytes.coerceAtLeast(uploadState.sizeBytes),
                             durationSec = uploadState.durationSec ?: 0,
                             isVideo = isVideoGif,
+                            thumb = previewMeta.thumbDataUri,
+                            width = previewMeta.width,
+                            height = previewMeta.height,
                           ),
                         scope = viewModelScope,
                       )

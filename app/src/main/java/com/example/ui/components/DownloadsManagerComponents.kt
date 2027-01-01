@@ -861,12 +861,17 @@ private fun DownloadedFileRow(
             .background(catColor.copy(alpha = 0.16f)),
         contentAlignment = Alignment.Center,
       ) {
+        val ctx = LocalContext.current
+        val app = remember(ctx) { ctx.applicationContext as CardinalApplication }
         val localImageFile =
-          remember(record.localPath, record.category) {
-            if (record.category == DownloadCategory.IMAGE) File(record.localPath).takeIf { it.exists() } else null
+          remember(record.localPath, record.category, app) {
+            if (record.category == DownloadCategory.IMAGE && app.downloadManager.isFilePresentFast(record.localPath)) {
+              File(record.localPath)
+            } else {
+              null
+            }
           }
         if (localImageFile != null) {
-          val ctx = LocalContext.current
           val thumbReq =
             remember(localImageFile, ctx) {
               ImageRequest.Builder(ctx)

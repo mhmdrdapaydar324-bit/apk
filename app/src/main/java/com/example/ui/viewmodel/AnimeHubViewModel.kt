@@ -116,6 +116,8 @@ class AnimeHubViewModel(
       Regex("""zardfilm""", RegexOption.IGNORE_CASE) to "zardfilm",
       Regex("""hexdl""", RegexOption.IGNORE_CASE) to "hexdl",
     )
+    private val TITLE_PARENS_REGEX = Regex("""\(.*?\)""")
+    private val TITLE_TAIL_REGEX = Regex("""[•|—–].*$""")
 
     private fun extractHost(rawUrl: String): String {
       return runCatching {
@@ -1204,8 +1206,8 @@ class AnimeHubViewModel(
       seg.replace('-', ' ').trim()
     }.getOrDefault("")
     val cleaned = rawTitle
-      .replace(Regex("""\(.*?\)"""), " ")
-      .replace(Regex("""[•|—–].*$"""), " ")
+      .replace(TITLE_PARENS_REGEX, " ")
+      .replace(TITLE_TAIL_REGEX, " ")
       .trim()
       .ifBlank { slugQuery }
     _uiState.update {

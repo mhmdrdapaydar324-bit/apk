@@ -39,6 +39,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -164,6 +167,9 @@ fun AnimeVideoPlayerDialog(
 
   var retryNonce by remember(streamUrl) { mutableIntStateOf(0) }
   var stripRefererOnRetry by remember(streamUrl) { mutableStateOf(false) }
+  var resumePositionMs by remember(streamUrl) { mutableLongStateOf(0L) }
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val latestIsLandscape by rememberUpdatedState(isLandscape)
 
   val isNinjaStream = remember(streamUrl, guestKeyBytes) {
     guestKeyBytes.isNotEmpty() ||
@@ -259,13 +265,31 @@ fun AnimeVideoPlayerDialog(
           itemBuilder.setSubtitleConfigurations(listOf(subConfig))
         }
         setMediaItem(itemBuilder.build())
+        if (resumePositionMs > 0L) {
+          seekTo(resumePositionMs)
+        }
         playWhenReady = true
         prepare()
       }
   }
 
-  DisposableEffect(exoPlayer) {
+  DisposableEffect(activity) {
     activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    onDispose {
+      activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      if (latestIsLandscape) {
+        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+      }
+    }
+  }
+
+  DisposableEffect(exoPlayer, lifecycleOwner) {
+    val lifecycleObserver = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+        runCatching { exoPlayer.pause() }
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
     val listener = object : Player.Listener {
       override fun onPlaybackStateChanged(state: Int) {
         isBuffering = state == Player.STATE_BUFFERING
@@ -292,6 +316,7 @@ fun AnimeVideoPlayerDialog(
             error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED)
         ) {
           // Retry once cleanly without Referer for CDNs that reject cross-site referers
+          resumePositionMs = runCatching { exoPlayer.currentPosition.coerceAtLeast(0L) }.getOrDefault(0L)
           isBuffering = true
           playerError = null
           stripRefererOnRetry = true
@@ -317,12 +342,9 @@ fun AnimeVideoPlayerDialog(
     }
     exoPlayer.addListener(listener)
     onDispose {
+      lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
       exoPlayer.removeListener(listener)
-      exoPlayer.release()
-      activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-      if (isLandscape) {
-        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-      }
+      runCatching { exoPlayer.release() }
     }
   }
 

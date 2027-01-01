@@ -226,7 +226,7 @@ class PomfUploadService {
     return runCatching {
       val dir = File(context.cacheDir, "cardinal_temp").apply { mkdirs() }
       val ext = displayName.substringAfterLast('.', "").lowercase(Locale.US).takeIf { it.isNotBlank() }
-      val temp = File(dir, "upload_${System.currentTimeMillis()}${if (ext != null) ".$ext" else ""}")
+      val temp = File.createTempFile("upload_", if (ext != null) ".$ext" else ".tmp", dir)
       val input = context.contentResolver.openInputStream(uri) ?: return null
       input.use { src ->
         temp.outputStream().use { dst ->
@@ -343,7 +343,6 @@ class PomfUploadService {
                 )
               )
             } else {
-              val desc = parsed?.description?.takeIf { it.isNotBlank() }
               val errCode = parsed?.errorcode ?: httpCode
               val message =
                 when (errCode) {

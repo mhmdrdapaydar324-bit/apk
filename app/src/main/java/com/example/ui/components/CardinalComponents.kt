@@ -137,6 +137,8 @@ import com.example.data.media.CardinalVideoCache
 import com.example.data.media.DownloadCategory
 import com.example.data.media.DownloadState
 import com.example.data.media.MediaAspectRatioCache
+import com.example.data.media.MediaBoxSize
+import com.example.data.media.MediaThumbnailGenerator
 import com.example.data.media.RemoteMicroThumbFetcher
 import com.example.data.media.computeTelegramMediaBoxSize
 import com.example.data.media.DownloadedFileRecord
@@ -842,9 +844,7 @@ private fun CardinalAvatarInner(
       )
     }
 
-    val hasValidDataBitmap =
-      dataBitmap != null && dataBitmap.width > 1 && dataBitmap.height > 1
-    if (shouldLoadImage && hasValidDataBitmap && dataBitmap != null) {
+    if (shouldLoadImage && dataBitmap != null && dataBitmap.width > 1 && dataBitmap.height > 1) {
       Image(
         bitmap = dataBitmap,
         contentDescription = title,
@@ -1495,7 +1495,11 @@ fun UploadingMediaBubbleCard(
 ) {
   val context = LocalContext.current
   val extColors = LocalCardinalColors.current
-  val isVisual = uploadState.messageType == "image_link" || uploadState.messageType == "video_link"
+  val isVisual =
+    uploadState.messageType == "image_link" ||
+      uploadState.messageType == "video_link" ||
+      uploadState.messageType == "gif_link" ||
+      uploadState.isGif
   val isVideo = uploadState.messageType == "video_link"
   val animatedProgress by
     animateFloatAsState(
@@ -1859,6 +1863,8 @@ fun LinkMediaCard(
   isGifSavedOverride: Boolean? = null,
   downloadPrefsOverride: DownloadPreferences? = null,
   useHoistedState: Boolean = false,
+  forcedWidth: Dp? = null,
+  hasCaptionOrHeader: Boolean = false,
 ) {
   if (media.isAudioOrVoice) {
     VoiceMessageCard(
@@ -1951,8 +1957,8 @@ fun LinkMediaCard(
   val failedInfo = taskState as? DownloadState.Failed
   val networkType by rememberCardinalNetworkType()
   val localFile =
-    remember(downloadedRecord?.localPath) {
-      downloadedRecord?.localPath?.let { File(it) }?.takeIf { it.exists() }
+    remember(downloadedRecord?.localPath, downloadManager) {
+      downloadedRecord?.localPath?.takeIf { downloadManager.isFilePresentFast(it) }?.let { File(it) }
     }
   val isVideoGifFlag =
     isGif &&
@@ -1976,13 +1982,13 @@ fun LinkMediaCard(
   val effectiveThumb =
     media.thumb?.takeIf { it.startsWith("data:image/", ignoreCase = true) } ?: fetchedThumb
 
-  LaunchedEffect(messageId, safeMediaUrl, effectiveThumb, isRevealed, isImage, isGif, isVideoGifFlag) {
+  LaunchedEffect(messageId, safeMediaUrl, effectiveThumb, isRevealed, isImage, isVideo, isGif) {
     val isEligibleForServerThumb =
-      (isImage || (isGif && !isVideoGifFlag)) &&
-        !isRevealed &&
+      (isImage || isVideo || isGif) &&
         effectiveThumb.isNullOrBlank() &&
         messageId != null &&
-        messageId > 0L
+        messageId > 0L &&
+        (!isRevealed || isVideo || isGif)
     if (isEligibleForServerThumb) {
       val res =
         RemoteMicroThumbFetcher.fetchIfNeeded(
@@ -1996,6 +2002,47 @@ fun LinkMediaCard(
         if (res.width != null && res.height != null && res.width > 0 && res.height > 0) {
           fetchedRatio = res.width.toFloat() / res.height.toFloat()
         }
+      }
+    }
+  }
+
+  LaunchedEffect(localFile?.absolutePath, messageId, effectiveThumb, isVideo, isGif, isImage, isVideoGifFlag) {
+    val file = localFile ?: return@LaunchedEffect
+    val path = file.absolutePath
+    if (effectiveThumb.isNullOrBlank() && (isVideo || isGif || isImage)) {
+      if (RemoteMicroThumbFetcher.markLocalExtractAttempted(path)) {
+        val meta =
+          withContext(Dispatchers.IO) {
+            MediaThumbnailGenerator.extractFromFile(file, isVideo = isVideo || isVideoGifFlag)
+          }
+        if (meta.width != null && meta.height != null && meta.width > 0 && meta.height > 0) {
+          MediaAspectRatioCache.putDimensions(safeMediaUrl, meta.width, meta.height)
+          fetchedRatio = meta.width.toFloat() / meta.height.toFloat()
+        }
+        val thumbUri = meta.thumbDataUri
+        if (!thumbUri.isNullOrBlank()) {
+          fetchedThumb = thumbUri
+          BlurredThumbBitmapCache.putRawThumb(safeMediaUrl, thumbUri)
+          if (messageId != null && messageId > 0L) {
+            RemoteMicroThumbFetcher.saveLocalCache(context, messageId, thumbUri, meta.width, meta.height)
+            if (RemoteMicroThumbFetcher.markUploadAttempted(messageId)) {
+              app.repository.saveMediaMicroThumb(messageId, thumbUri, meta.width, meta.height)
+            }
+          }
+        }
+      }
+    } else if (!isVideo && !isVideoGifFlag && MediaAspectRatioCache.get(safeMediaUrl) == null) {
+      val localRatio =
+        withContext(Dispatchers.IO) {
+          MediaAspectRatioCache.resolveSyncRatio(
+            url = safeMediaUrl,
+            media = media,
+            localFile = file,
+            isVideo = false,
+          )
+        }
+      if (localRatio != null && localRatio > 0f) {
+        fetchedRatio = localRatio
       }
     }
   }
@@ -2059,12 +2106,10 @@ fun LinkMediaCard(
     }
     var gifNaturalRatio by remember(safeMediaUrl) { mutableFloatStateOf(0f) }
     val syncGifRatio =
-      remember(safeMediaUrl, media.width, media.height, downloadedGifFile?.absolutePath, isVideoGif) {
-        MediaAspectRatioCache.resolveSyncRatio(
+      remember(safeMediaUrl, media.width, media.height) {
+        MediaAspectRatioCache.resolveMemoryOnlyRatio(
           url = safeMediaUrl,
           media = media,
-          localFile = downloadedGifFile,
-          isVideo = isVideoGif,
         )
       }
     val resolvedGifRatio =
@@ -2074,15 +2119,22 @@ fun LinkMediaCard(
         else -> syncGifRatio
       }
     val gifBoxSize =
-      remember(resolvedGifRatio) {
-        computeTelegramMediaBoxSize(
-          aspectRatio = resolvedGifRatio,
-          maxWidth = 256.dp,
-          maxHeight = 320.dp,
-          minWidth = 148.dp,
-          minHeight = 120.dp,
-          defaultRatio = 4f / 3f,
-        )
+      remember(resolvedGifRatio, forcedWidth, hasCaptionOrHeader) {
+        if (forcedWidth != null) {
+          val minR = if (hasCaptionOrHeader) 0.68f else 0.50f
+          val r = (resolvedGifRatio?.takeIf { it.isFinite() && it > 0.05f } ?: (4f / 3f)).coerceIn(minR, 2.30f)
+          MediaBoxSize(width = forcedWidth, height = (forcedWidth / r).coerceIn(112.dp, 320.dp))
+        } else {
+          computeTelegramMediaBoxSize(
+            aspectRatio = resolvedGifRatio,
+            maxWidth = 264.dp,
+            maxHeight = 320.dp,
+            minWidth = 148.dp,
+            minHeight = 120.dp,
+            defaultRatio = 4f / 3f,
+            hasCaptionOrHeader = hasCaptionOrHeader,
+          )
+        }
       }
     val isLowRam = CardinalApplication.effectiveLowRam
     val activeInlineGifUrl: String? =
@@ -2134,7 +2186,7 @@ fun LinkMediaCard(
               Brush.linearGradient(
                 listOf(Color(0xFF182233), Color(0xFF233044), Color(0xFF141B26))
               ),
-            scrimAlpha = 0.28f,
+            scrimAlpha = 0.20f,
             modifier = Modifier.fillMaxSize(),
           )
           Column(
@@ -2298,21 +2350,46 @@ fun LinkMediaCard(
               onDispose { ActiveInlineGifController.deactivate(safeMediaUrl) }
             }
             val scrollQuery = LocalIsChatScrolling.current
+            val gifLifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
             var isChatScrolling by remember { mutableStateOf(scrollQuery()) }
+            var isLifecycleResumed by remember {
+              mutableStateOf(
+                gifLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+              )
+            }
             var gifAnimatable by remember(downloadedGifFile.absolutePath, retryKey) {
               mutableStateOf<android.graphics.drawable.Animatable?>(null)
+            }
+            DisposableEffect(gifLifecycleOwner) {
+              val obs = LifecycleEventObserver { _, event ->
+                when (event) {
+                  Lifecycle.Event.ON_RESUME -> isLifecycleResumed = true
+                  Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> isLifecycleResumed = false
+                  else -> Unit
+                }
+              }
+              gifLifecycleOwner.lifecycle.addObserver(obs)
+              onDispose { gifLifecycleOwner.lifecycle.removeObserver(obs) }
+            }
+            DisposableEffect(gifAnimatable) {
+              onDispose {
+                val anim = gifAnimatable
+                if (anim != null && anim.isRunning) {
+                  runCatching { anim.stop() }
+                }
+              }
             }
             LaunchedEffect(scrollQuery) {
               snapshotFlow { scrollQuery() }
                 .distinctUntilChanged()
                 .collect { isChatScrolling = it }
             }
-            LaunchedEffect(isChatScrolling, gifAnimatable) {
+            LaunchedEffect(isChatScrolling, isLifecycleResumed, gifAnimatable) {
               val anim = gifAnimatable ?: return@LaunchedEffect
-              if (isChatScrolling) {
-                if (anim.isRunning) anim.stop()
+              if (isChatScrolling || !isLifecycleResumed) {
+                if (anim.isRunning) runCatching { anim.stop() }
               } else if (!anim.isRunning) {
-                anim.start()
+                runCatching { anim.start() }
               }
             }
             BlurredMediaBackdrop(
@@ -2363,13 +2440,7 @@ fun LinkMediaCard(
             )
           }
 
-          if (gifLoading && !isVideoGif && downloadedGifFile == null) {
-            CircularProgressIndicator(
-              color = Color.White,
-              strokeWidth = 2.5.dp,
-              modifier = Modifier.size(28.dp),
-            )
-          } else if (gifError) {
+          if (gifError) {
             Column(
               horizontalAlignment = Alignment.CenterHorizontally,
               verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -2426,6 +2497,9 @@ fun LinkMediaCard(
                 sizeBytes = media.sizeBytes ?: 0L,
                 durationSec = media.durationSec ?: 0,
                 isVideo = isVideoGif,
+                thumb = effectiveThumb,
+                width = media.width,
+                height = media.height,
               ),
             scope = scope,
           )
@@ -2465,12 +2539,10 @@ fun LinkMediaCard(
     val density = LocalDensity.current
     var naturalRatio by remember(safeMediaUrl) { mutableFloatStateOf(0f) }
     val syncImgRatio =
-      remember(safeMediaUrl, media.width, media.height, localFile?.absolutePath) {
-        MediaAspectRatioCache.resolveSyncRatio(
+      remember(safeMediaUrl, media.width, media.height) {
+        MediaAspectRatioCache.resolveMemoryOnlyRatio(
           url = safeMediaUrl,
           media = media,
-          localFile = localFile,
-          isVideo = false,
         )
       }
     val resolvedRatio =
@@ -2485,15 +2557,22 @@ fun LinkMediaCard(
         }
       }
     val imgBoxSize =
-      remember(resolvedRatio) {
-        computeTelegramMediaBoxSize(
-          aspectRatio = resolvedRatio,
-          maxWidth = 256.dp,
-          maxHeight = 320.dp,
-          minWidth = 128.dp,
-          minHeight = 104.dp,
-          defaultRatio = 4f / 3f,
-        )
+      remember(resolvedRatio, forcedWidth, hasCaptionOrHeader) {
+        if (forcedWidth != null) {
+          val minR = if (hasCaptionOrHeader) 0.68f else 0.50f
+          val r = (resolvedRatio?.takeIf { it.isFinite() && it > 0.05f } ?: (4f / 3f)).coerceIn(minR, 2.30f)
+          MediaBoxSize(width = forcedWidth, height = (forcedWidth / r).coerceIn(112.dp, 320.dp))
+        } else {
+          computeTelegramMediaBoxSize(
+            aspectRatio = resolvedRatio,
+            maxWidth = 264.dp,
+            maxHeight = 320.dp,
+            minWidth = 144.dp,
+            minHeight = 112.dp,
+            defaultRatio = 4f / 3f,
+            hasCaptionOrHeader = hasCaptionOrHeader,
+          )
+        }
       }
     if (isRevealed) {
       var imgError by remember(safeMediaUrl) { mutableStateOf(false) }
@@ -2506,7 +2585,8 @@ fun LinkMediaCard(
           isLowRamImg -> 540
           else -> 720
         }
-      val maxWpx = remember(density, mediaCapPx) { with(density) { 256.dp.roundToPx() }.coerceIn(240, mediaCapPx) }
+      val targetWidthDp = forcedWidth ?: 264.dp
+      val maxWpx = remember(density, mediaCapPx, targetWidthDp) { with(density) { targetWidthDp.roundToPx() }.coerceIn(240, mediaCapPx) }
       val maxHpx = remember(density, mediaCapPx) { with(density) { 320.dp.roundToPx() }.coerceIn(240, mediaCapPx) }
       val stableCacheKey = remember(safeMediaUrl, maxWpx, maxHpx) { "media_img_${safeMediaUrl}_${maxWpx}x${maxHpx}" }
       val isInMemoryCache =
@@ -2785,24 +2865,34 @@ fun LinkMediaCard(
     var videoNaturalRatio by remember(safeMediaUrl) { mutableFloatStateOf(0f) }
     val syncVideoRatio =
       remember(safeMediaUrl, media.width, media.height) {
-        MediaAspectRatioCache.resolveSyncRatio(
+        MediaAspectRatioCache.resolveMemoryOnlyRatio(
           url = safeMediaUrl,
           media = media,
-          localFile = localFile,
-          isVideo = true,
         )
       }
-    val resolvedVideoRatio = if (videoNaturalRatio > 0f) videoNaturalRatio else syncVideoRatio
+    val resolvedVideoRatio =
+      when {
+        videoNaturalRatio > 0f -> videoNaturalRatio
+        fetchedRatio > 0f -> fetchedRatio
+        else -> syncVideoRatio
+      }
     val videoBoxSize =
-      remember(resolvedVideoRatio) {
-        computeTelegramMediaBoxSize(
-          aspectRatio = resolvedVideoRatio,
-          maxWidth = 256.dp,
-          maxHeight = 320.dp,
-          minWidth = 148.dp,
-          minHeight = 112.dp,
-          defaultRatio = 4f / 3f,
-        )
+      remember(resolvedVideoRatio, forcedWidth, hasCaptionOrHeader) {
+        if (forcedWidth != null) {
+          val minR = if (hasCaptionOrHeader) 0.68f else 0.50f
+          val r = (resolvedVideoRatio?.takeIf { it.isFinite() && it > 0.05f } ?: (4f / 3f)).coerceIn(minR, 2.30f)
+          MediaBoxSize(width = forcedWidth, height = (forcedWidth / r).coerceIn(112.dp, 320.dp))
+        } else {
+          computeTelegramMediaBoxSize(
+            aspectRatio = resolvedVideoRatio,
+            maxWidth = 264.dp,
+            maxHeight = 320.dp,
+            minWidth = 148.dp,
+            minHeight = 112.dp,
+            defaultRatio = 4f / 3f,
+            hasCaptionOrHeader = hasCaptionOrHeader,
+          )
+        }
       }
     val thumbData: Any = localFile ?: safeMediaUrl
     val thumbReq =
@@ -3347,6 +3437,9 @@ fun LinkMediaCard(
                   sizeBytes = media.sizeBytes ?: 0L,
                   durationSec = media.durationSec ?: 0,
                   isVideo = isVideoGifForLightbox,
+                  thumb = effectiveThumb,
+                  width = media.width,
+                  height = media.height,
                 ),
               scope = scope,
             )
@@ -3567,6 +3660,7 @@ fun LoopingGifVideoBox(
   }
 
   val targetFile = resolvedFile
+  val targetFileExists = remember(targetFile?.absolutePath) { targetFile?.exists() == true }
   val boxMod = if (fillContainerCrop) modifier else modifier.aspectRatio(videoAspect)
   Box(
     modifier = boxMod,
@@ -3580,7 +3674,7 @@ fun LoopingGifVideoBox(
         modifier = Modifier.fillMaxSize(),
       )
     }
-    if (targetFile != null && targetFile.exists() && !loadFailed) {
+    if (targetFile != null && targetFileExists && !loadFailed) {
       val showStaticPreview = !mountPlayer || !firstFrameRendered
       if (mountPlayer) {
         val uri = remember(targetFile.absolutePath) { Uri.fromFile(targetFile) }
@@ -3661,10 +3755,8 @@ fun LoopingGifVideoBox(
                           prepareAsync()
                         }
                         GifVideoPlayerCoordinator.register(playerKey) {
-                          runCatching {
-                            mp.stop()
-                            mp.release()
-                          }
+                          runCatching { mp.stop() }
+                          runCatching { mp.release() }
                           if (playerRef === mp) {
                             playerRef = null
                             isPrepared = false
@@ -3693,13 +3785,14 @@ fun LoopingGifVideoBox(
 
                     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
                       GifVideoPlayerCoordinator.unregister(playerKey)
-                      runCatching {
-                        playerRef?.stop()
-                        playerRef?.release()
-                      }
+                      val mp = playerRef
                       playerRef = null
                       isPrepared = false
                       firstFrameRendered = false
+                      if (mp != null) {
+                        runCatching { mp.stop() }
+                        runCatching { mp.release() }
+                      }
                       surfaceRef?.let { old -> runCatching { old.release() } }
                       surfaceRef = null
                       return true
@@ -3715,13 +3808,14 @@ fun LoopingGifVideoBox(
             },
             onRelease = {
               GifVideoPlayerCoordinator.unregister(playerKey)
-              runCatching {
-                playerRef?.stop()
-                playerRef?.release()
-              }
+              val mp = playerRef
               playerRef = null
               isPrepared = false
               firstFrameRendered = false
+              if (mp != null) {
+                runCatching { mp.stop() }
+                runCatching { mp.release() }
+              }
               surfaceRef?.let { old -> runCatching { old.release() } }
               surfaceRef = null
             },
@@ -3905,8 +3999,15 @@ fun CardinalVideoPlayerDialog(
       }
     }
 
-  DisposableEffect(exoPlayer) {
+  val playerLifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+  DisposableEffect(exoPlayer, playerLifecycleOwner) {
     val playerInstance = exoPlayer ?: return@DisposableEffect onDispose {}
+    val lifecycleObserver = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+        runCatching { playerInstance.pause() }
+      }
+    }
+    playerLifecycleOwner.lifecycle.addObserver(lifecycleObserver)
     val listener =
       object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -4003,6 +4104,7 @@ fun CardinalVideoPlayerDialog(
       }
     playerInstance.addListener(listener)
     onDispose {
+      playerLifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
       playerInstance.removeListener(listener)
       runCatching { playerInstance.release() }
     }

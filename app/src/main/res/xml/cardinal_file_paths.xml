@@ -2,4 +2,5 @@
 <paths>
     <files-path name="cardinal_downloads" path="cardinal_downloads/" />
     <cache-path name="cardinal_temp" path="cardinal_temp/" />
+    <cache-path name="hushyar_exports" path="hushyar_exports/" />
 </paths>

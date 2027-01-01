@@ -31,6 +31,8 @@ import com.example.ui.theme.LocalCardinalColors
 import com.example.ui.viewmodel.MainViewModel
 import com.example.util.Formatters
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -84,8 +86,12 @@ fun SearchAndDiscoverScreen(
             }
           }
         } else {
-          val uRes = repo.searchUsers(null)
-          val cRes = repo.discoverChannels(query = null, type = filter.apiType)
+          val (uRes, cRes) =
+            coroutineScope {
+              val uDef = async { repo.searchUsers(null) }
+              val cDef = async { repo.discoverChannels(query = null, type = filter.apiType) }
+              uDef.await() to cDef.await()
+            }
           var nextUsers = users
           var nextGroups = groups
           var nextChannels = channels

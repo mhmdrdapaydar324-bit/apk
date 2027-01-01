@@ -132,6 +132,7 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
   private var heartbeatJob: Job? = null
 
   fun setForeground(foreground: Boolean) {
+    if (_isForeground.value == foreground) return
     _isForeground.value = foreground
     if (foreground) {
       startForegroundLoops()
@@ -596,11 +597,16 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
                 } else state.activeChatPolls,
               activeChatPinnedMessage =
                 if (sameActiveChat) {
-                  val deletedHere =
-                    sync.deletedMessages.filter { it.chatId == activeId }.map { it.id }.toSet() +
-                      sync.deletedMessageIds.toSet()
                   val syncedPin = sync.activeChatPinnedMessage
-                  if (syncedPin != null && syncedPin.id in deletedHere) null else syncedPin
+                  if (syncedPin == null || (sync.deletedMessages.isEmpty() && sync.deletedMessageIds.isEmpty())) {
+                    syncedPin
+                  } else {
+                    val isPinDeleted =
+                      syncedPin.id in deletedIdSet &&
+                        (syncedPin.id in sync.deletedMessageIds ||
+                          sync.deletedMessages.any { it.chatId == activeId && it.id == syncedPin.id })
+                    if (isPinDeleted) null else syncedPin
+                  }
                 } else state.activeChatPinnedMessage,
               activeChatHasPinnedSnapshot = sameActiveChat,
               activeChatSenderBadges =
@@ -659,11 +665,9 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
                 val nowElapsed = SystemClock.elapsedRealtime()
                 val expiredLocks = mutableListOf<Long>()
                 val mergedUnread = HashMap<Long, Int>(state.unreadOverrides.size + nextUnreadOverridesRaw.size)
-                // Preserve explicit zero entries for previously tracked non-zero chats omitted by server
-                state.unreadOverrides.forEach { (cid, prevCount) ->
-                  if (cid !in nextUnreadOverridesRaw && prevCount > 0) {
-                    mergedUnread[cid] = 0
-                  } else if (cid !in nextUnreadOverridesRaw) {
+                // Preserve explicit zero entries for previously tracked chats omitted by server
+                state.unreadOverrides.forEach { (cid, _) ->
+                  if (cid !in nextUnreadOverridesRaw) {
                     mergedUnread[cid] = 0
                   }
                 }
@@ -718,8 +722,11 @@ class CardinalSyncEngine(private val repo: CardinalRepository) {
                 }
                 for (existingChatId in state.unreadReactionsByChat.keys) {
                   if (existingChatId !in nextUnreadReactions) {
-                    merged[existingChatId] = UnreadReactionInfoDto(count = 0, messageIds = emptyList())
-                    clearReactionKeysForChat(existingChatId)
+                    val prev = state.unreadReactionsByChat[existingChatId]
+                    if (prev == null || prev.count != 0 || prev.messageIds.isNotEmpty()) {
+                      merged[existingChatId] = UnreadReactionInfoDto(count = 0, messageIds = emptyList())
+                      clearReactionKeysForChat(existingChatId)
+                    }
                   } else if (deletedIdSet.isNotEmpty()) {
                     val prev = merged[existingChatId]
                     if (prev != null) {

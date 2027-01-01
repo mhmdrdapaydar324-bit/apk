@@ -160,6 +160,15 @@ object OnDeviceAnimeParsers {
   private val VIDEO_EXT_RE = Regex("""\.(?:mkv|mp4|webm|mov|m3u8)(?:\?|$)""", RegexOption.IGNORE_CASE)
   private val M3U8_IN_HTML_RE = Regex("""https?://[^"'\\s<>]+\.m3u8[^"'\\s<>]*""", RegexOption.IGNORE_CASE)
   private val MP4_IN_HTML_RE = Regex("""https?://[^"'\\s<>]+\.(?:mp4|mkv)(?:\?[^"'\\s<>]*)?""", RegexOption.IGNORE_CASE)
+  private val HEXDL_DOWNLOAD_HOST_RE = Regex(
+    """/dl/|/download/|dl\.hexdl|s\d+\.hexdl|hxdl\.ir|h3x\.ir|hexdownload\.|upera\.tv""",
+    RegexOption.IGNORE_CASE,
+  )
+  private val RES_1080_720_480_RE = Regex("""(?:1080|720|480)""")
+  private val PLAYONLINE_ID_RE = Regex("""playonline\?id=(\d+)""", RegexOption.IGNORE_CASE)
+  private val PARAM_ROW_RE = Regex("""[?&]row=""", RegexOption.IGNORE_CASE)
+  private val PARAM_EP_RE = Regex("""[?&]ep=(\d+)""", RegexOption.IGNORE_CASE)
+  private val PARAM_SEASON_RE = Regex("""[?&]season=(\d+)""")
 
   private fun extractLazyImgSrc(img: Element?, baseUrl: String): String {
     if (img == null) return ""
@@ -1960,10 +1969,6 @@ object OnDeviceAnimeParsers {
     }
 
     // Pass 1: Downloads -> populate rowMetaMap + maxEpPerSeasonQuality (skip trailers)
-    val hexdlDownloadHostRe = Regex(
-      """/dl/|/download/|dl\.hexdl|s\d+\.hexdl|hxdl\.ir|h3x\.ir|hexdownload\.|upera\.tv""",
-      RegexOption.IGNORE_CASE,
-    )
     for (a in doc.select("a[href]")) {
       val cleanRaw = AnimeSiteHelpers.decodeHtmlEntitiesInUrl(a.attr("href"))
       if (cleanRaw.isBlank() || cleanRaw == "#" || cleanRaw.startsWith("javascript:", true)) continue
@@ -1975,8 +1980,8 @@ object OnDeviceAnimeParsers {
       val aText = a.text().trim()
       val isBoxDownload = inDownloadBox && !href.contains("/player/", ignoreCase = true) && (
         a.hasAttr("download") ||
-          hexdlDownloadHostRe.containsMatchIn(href) ||
-          (aText.contains("دانلود") && Regex("""(?:1080|720|480)""").containsMatchIn("$aText ${a.closest("li, tr, .hexbox-row, .hexbox-quality, .hexbox-card")?.text().orEmpty()}"))
+          HEXDL_DOWNLOAD_HOST_RE.containsMatchIn(href) ||
+          (aText.contains("دانلود") && RES_1080_720_480_RE.containsMatchIn("$aText ${a.closest("li, tr, .hexbox-row, .hexbox-quality, .hexbox-card")?.text().orEmpty()}"))
         )
       if (!isVideoExt && !isBoxDownload) continue
       if (!seenDl.add(href)) continue
@@ -2378,16 +2383,16 @@ object OnDeviceAnimeParsers {
     val streams = mutableListOf<AnimeStreamLink>()
     val seenDl = HashSet<String>()
     val seenSt = HashSet<String>()
-    val playOnlineId = Regex("""playonline\?id=(\d+)""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1).orEmpty()
+    val playOnlineId = PLAYONLINE_ID_RE.find(html)?.groupValues?.get(1).orEmpty()
 
     for (a in doc.select("a[href]")) {
       val href = AnimeSiteHelpers.resolveUrl(base, a.attr("href"))
       if (href.contains("/playonline", ignoreCase = true)) {
         // Ignore broken /playonline?id=XXX&row=1 links without valid ep >= 1
-        val hasRow = Regex("""[?&]row=""", RegexOption.IGNORE_CASE).containsMatchIn(href)
-        val hasEpParam = Regex("""[?&]ep=(\d+)""", RegexOption.IGNORE_CASE).find(href)?.groupValues?.get(1)?.toIntOrNull()
+        val hasRow = PARAM_ROW_RE.containsMatchIn(href)
+        val hasEpParam = PARAM_EP_RE.find(href)?.groupValues?.get(1)?.toIntOrNull()
         if (hasRow && hasEpParam == null) continue
-        val season = Regex("""[?&]season=(\d+)""").find(href)?.groupValues?.get(1)?.toIntOrNull()
+        val season = PARAM_SEASON_RE.find(href)?.groupValues?.get(1)?.toIntOrNull()
           ?: AnimeSiteHelpers.extractSeason(a.text(), 1)
         val ep = hasEpParam ?: AnimeSiteHelpers.extractEpisode(a.text(), 0)
         if (ep <= 0) continue

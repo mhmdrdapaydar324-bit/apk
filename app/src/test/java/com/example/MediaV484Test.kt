@@ -69,8 +69,8 @@ class MediaV484Test {
   @Test
   fun computeTelegramMediaBoxSizePreservesRatioWithinBounds() {
     val landscape = computeTelegramMediaBoxSize(aspectRatio = 16f / 9f)
-    assertEquals(256f, landscape.width.value, 0.01f)
-    assertEquals(144f, landscape.height.value, 0.5f)
+    assertEquals(264f, landscape.width.value, 0.01f)
+    assertEquals(148.5f, landscape.height.value, 0.5f)
 
     val portrait = computeTelegramMediaBoxSize(aspectRatio = 9f / 16f)
     assertEquals(320f, portrait.height.value, 0.01f)
@@ -78,15 +78,15 @@ class MediaV484Test {
 
     val ultraTall = computeTelegramMediaBoxSize(aspectRatio = 0.1f)
     assertEquals(320f, ultraTall.height.value, 0.01f)
-    assertTrue(ultraTall.width.value >= 128f)
+    assertTrue(ultraTall.width.value >= 144f)
 
     val ultraWide = computeTelegramMediaBoxSize(aspectRatio = 10f)
-    assertEquals(256f, ultraWide.width.value, 0.01f)
-    assertTrue(ultraWide.height.value >= 104f)
+    assertEquals(264f, ultraWide.width.value, 0.01f)
+    assertTrue(ultraWide.height.value >= 112f)
 
     val fallback = computeTelegramMediaBoxSize(aspectRatio = null)
-    assertEquals(256f, fallback.width.value, 0.01f)
-    assertEquals(192f, fallback.height.value, 0.5f)
+    assertEquals(264f, fallback.width.value, 0.01f)
+    assertEquals(198f, fallback.height.value, 0.5f)
   }
 
   @Test

@@ -116,19 +116,25 @@ object AvatarUploadHelper {
       } ?: return false
 
     val orientation = readExifOrientation(context, uri)
-    val transformed = applyExifAndScale(decoded, orientation)
-    if (transformed !== decoded) {
-      decoded.recycle()
-    }
-
+    var transformed: Bitmap? = null
     return try {
+      val result = applyExifAndScale(decoded, orientation)
+      transformed = result
+      if (result !== decoded && !decoded.isRecycled) {
+        decoded.recycle()
+      }
       FileOutputStream(outputFile).use { fos ->
-        transformed.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)
+        result.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)
         fos.flush()
       }
       true
     } finally {
-      transformed.recycle()
+      if (transformed != null && !transformed.isRecycled) {
+        transformed.recycle()
+      }
+      if (decoded !== transformed && !decoded.isRecycled) {
+        decoded.recycle()
+      }
     }
   }
 

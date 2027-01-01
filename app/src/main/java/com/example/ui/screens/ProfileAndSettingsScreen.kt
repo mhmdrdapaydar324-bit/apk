@@ -115,9 +115,13 @@ fun ProfileAndSettingsScreen(
   val downloadPrefs by mainViewModel.downloadPreferencesFlow.collectAsStateWithLifecycle()
   val app = remember(context) { context.applicationContext as CardinalApplication }
   val downloadRecords by app.downloadManager.recordsFlow.collectAsStateWithLifecycle()
+  val downloadStorageSignature =
+    remember(downloadRecords) {
+      downloadRecords.size to downloadRecords.sumOf { it.sizeBytes }
+    }
   var storageSummary by remember { mutableStateOf(StorageSummary()) }
 
-  LaunchedEffect(downloadRecords, currentPage) {
+  LaunchedEffect(downloadStorageSignature, currentPage) {
     if (currentPage == SettingsSubPage.MAIN || currentPage == SettingsSubPage.STORAGE_DATA) {
       storageSummary = app.downloadManager.computeStorageSummary(context)
     }
@@ -527,7 +531,7 @@ fun ProfileAndSettingsScreen(
                                   meIsPremiumRed && redDays != null && redDays > 0 ->
                                     "فعال • ${Formatters.formatInt(redDays)} روز باقی‌مانده"
                                   meIsPremiumRed -> "فعال • دسترسی نامحدود به بخش خانه"
-                                  else -> "برای دسترسی به بخش خانه (انیمه) فعال نیست"
+                                  else -> "برای دسترسی به بخش خانه (هوش مصنوعی و انیمه) فعال نیست"
                                 },
                               style = MaterialTheme.typography.labelSmall,
                               color =
